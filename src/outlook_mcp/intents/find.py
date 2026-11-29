@@ -240,5 +240,11 @@ async def find_items(
         capped=capped,
     )
     return with_coverage(
-        env, coverage.find(env, loaded_tools, task_lists=understood.get("task_lists_read"))
+        env,
+        coverage.find(
+            env,
+            loaded_tools,
+            task_lists=understood.get("task_lists_read"),
+            sources=resolution.sources if result.status == "ok" else (),
+        ),
     )

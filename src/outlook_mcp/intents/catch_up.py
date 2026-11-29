@@ -303,6 +303,8 @@ async def read_catch_up(
         next=build_next(_order_offers(offers), loaded_tools),
         capped=len(understood["not_covered"]) > len(NOT_COVERED)
         or bool(understood.get("flags_beyond_first_page"))
+        or bool(understood.get("flags_not_checked"))
+        or bool(understood.get("reply_checks_failed"))
         or bool(understood.get("replies_unconfirmed"))
         or bool((understood.get("arrivals") or {}).get("has_more")),
     )
@@ -527,6 +529,13 @@ async def _mail_sections(
     answered: set[str] = set()  # arrivals shown on a flag's item, and nowhere else
     clearable: set[str] = set()  # flags a known person's checked reply settled
     unconfirmed: list[str] = []
+    # A check that was due and did not come back is not "no reply" (review M1, PR 288):
+    # the follow-up stays, and the answer is partial and says so, as open_loops does.
+    failed_checks = [
+        str(row.get("id"))
+        for _, row in checked
+        if not getattr(checks.get(str(row.get("id"))), "checked", False)
+    ]
     follow_rows: list[tuple[dict, list[dict]]] = []
     for due, row in due_flags:
         reasons = flag_reasons(row, now)
@@ -691,6 +700,8 @@ async def _mail_sections(
         understood["flags_not_checked"] = len(due_flags) - FLAG_CHECKS
     if unconfirmed:
         understood["replies_unconfirmed"] = unconfirmed
+    if failed_checks:
+        understood["reply_checks_failed"] = failed_checks
     not_covered: list[str] = []
     if not flags.exact:
         # P-D3a's fallback ran: flags older than its scan are not seen (review D4).

@@ -43,6 +43,7 @@ from outlook_mcp.folder_resolver import (
 )
 from outlook_mcp.intents.budget import NotSupported, RequestBudget
 from outlook_mcp.intents.envelope import (
+    OTHERS_WROTE_CAPS,
     has_blocking_warning,
     others_wrote,
     sender_auth_result,
@@ -914,7 +915,13 @@ def _phones(row: dict) -> str | None:
         *([row["mobilePhone"]] if row.get("mobilePhone") else []),
         *(row.get("homePhones") or []),
     ]
-    return ", ".join(str(n) for n in numbers if n) or None
+    # Whole numbers only, as many as fit the cap: never one cut in the middle.
+    kept: list[str] = []
+    for number in (str(n) for n in numbers if n):
+        if len(", ".join([*kept, number])) > OTHERS_WROTE_CAPS["phones"]:
+            break
+        kept.append(number)
+    return ", ".join(kept) or None
 
 
 def _person_candidate(
