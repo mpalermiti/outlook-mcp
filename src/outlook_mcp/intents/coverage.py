@@ -48,6 +48,8 @@ READ_MESSAGE = "outlook_read_message"
 LIST_INBOX = "outlook_list_inbox"
 LIST_TASKS = "outlook_list_tasks"
 LIST_EVENTS = "outlook_list_events"
+LIST_THREAD = "outlook_list_thread"
+SEARCH_MAIL = "outlook_search_mail"
 AGENDA = "outlook_agenda"
 OPEN_LOOPS = "outlook_open_loops"
 FIND = "outlook_find"
@@ -93,6 +95,7 @@ _CUT_WORDS = [
     (r"flags_beyond_first_page", "flags past the first page were not read"),
     (r"deletions_at_roll", "deletions while the calendar rolled forward are not known"),
     (r"searched_conversations_unread", "some matching conversations were not read"),
+    (r"related_mail_not_searched", "the meeting's subject has no words to search by"),
 ]
 
 # `understood` keys that say part of an answer is unproven, in words. A count, or a
@@ -170,8 +173,36 @@ def _cut_words(code: str) -> str:
 def _route(facts: Facts, key: str) -> str:
     for prefix, route in facts.cuts.items():
         if key.startswith(prefix):
-            return route
+            return route or NO_ROUTE
     return NO_ROUTE
+
+
+def _common_cuts(loaded: Collection[str]) -> dict[str, str | None]:
+    """The step for each code any read tool may give, from the tools this process loads;
+    ``None`` when none of them reaches it (re-review R3: never "no loaded tool" while one
+    does). A tool's own ``cuts`` take precedence."""
+    tasks = _tool(loaded, LIST_TASKS, f"{LIST_TASKS} with a list_id reads the rest")
+    return {
+        "task_lists_beyond": tasks,
+        "tasks_beyond": tasks,
+        "events_beyond": _tool(loaded, AGENDA, f"{AGENDA} with a shorter window reads them"),
+        "calendars_beyond": _tool(loaded, AGENDA, f"{AGENDA}(calendars=…) reads the others"),
+        "day_events": _tool(loaded, LIST_EVENTS, f"{LIST_EVENTS} for that day lists them"),
+        "flags_not_checked": _tool(
+            loaded, LIST_THREAD, f"{LIST_THREAD} on a flag's conversation shows any reply"
+        ),
+        "sent_beyond": _tool(
+            loaded, LIST_THREAD, f"{LIST_THREAD} on a conversation shows whether you answered"
+        ),
+        "senders_not_checked": _tool(
+            loaded, READ_MESSAGE, f"{READ_MESSAGE}(include_sender_auth=True) checks one"
+        ),
+        "files_beyond": _tool(loaded, FIND, f"{FIND}(kind=file) lists more"),
+        "related_mail_not_searched": _tool(
+            loaded, FIND, f"{FIND}(kind=message) with words from the meeting finds it"
+        ),
+        "attachments_unread": "call again",
+    }
 
 
 def _ok(env: dict, names: tuple[str, ...]) -> bool:
@@ -219,7 +250,8 @@ def _gaps(env: dict, facts: Facts) -> dict[str, list[str]]:
             if isinstance(i.get("events_total"), int)
             and i["events_total"] > len(i.get("events") or [])
         ]
-        if days and not env.get("trimmed"):
+        capped_days = any(c.startswith("day_events_beyond") for c in facts.codes)
+        if days and not env.get("trimmed") and not capped_days:
             gaps["shown"].append(
                 f"{len(days)} day{'s' if len(days) > 1 else ''} list fewer events than "
                 f"events_total ({facts.rest.get('day_events') or NO_ROUTE})"
@@ -336,13 +368,6 @@ def _split(codes: Collection[str], scope: Collection[str]) -> tuple[list[str], l
     return [c for c in codes if c in scope], [c for c in codes if c not in scope]
 
 
-def _sender_route(loaded: Collection[str]) -> str:
-    return (
-        _tool(loaded, READ_MESSAGE, f"{READ_MESSAGE}(include_sender_auth=True) checks one")
-        or NO_ROUTE
-    )
-
-
 # ── Per tool: facts only ──────────────────────────────────────────────────
 
 
@@ -389,8 +414,8 @@ def catch_up(env: dict, loaded: Collection[str], *, task_lists: int | None) -> s
         if v
     }
     facts.cuts = {
+        **_common_cuts(loaded),
         "calendar_round_unfinished": again,
-        "senders_not_checked": _sender_route(loaded),
         "reply_checks_failed": again,
     }
     facts.retry = again
@@ -455,7 +480,11 @@ def agenda(
         proven=True,
     )
     events = "a shorter window reads them"
-    facts.cuts = {"calendars_beyond": "pass calendars to choose", "events_beyond": events}
+    facts.cuts = {
+        **_common_cuts(loaded),
+        "calendars_beyond": "pass calendars to choose",
+        "events_beyond": events,
+    }
     # A day's events past its cap: no shorter window shows them, a listing does.
     day = _tool(loaded, LIST_EVENTS, f"{LIST_EVENTS} for that day lists them") or NO_ROUTE
     facts.rest["day_events"] = facts.cuts["day_events"] = day
@@ -496,9 +525,10 @@ def open_loops(env: dict, loaded: Collection[str]) -> str:
         ],
         rest={"waiting_on_me": narrow, "waiting_on_them": narrow},
         cuts={
+            **_common_cuts(loaded),
             "search_hits": "fewer, more exact words or a shorter window",
-            "senders_not_checked": _sender_route(loaded),
             "conversations_not_judged": narrow,
+            "searched_conversations": narrow,
         },
         proven=True,
     )
@@ -544,17 +574,26 @@ def brief(env: dict, loaded: Collection[str]) -> str:
         if s["name"] in ("recent", "mail") and since:
             words += f" since {since}"
         facts.reads.append((words, (s["name"],)))
-    search = _tool(loaded, FIND, f"{FIND}(kind=message) with after or before reads more")
-    them = (
-        _tool(loaded, FIND, f"{FIND}(kind=message, sender={person}) reads further back")
-        if person
-        else search
+    search = _tool(
+        loaded, FIND, f"{FIND}(kind=message) with the same words and after or before reads more"
     )
+    # Mail from them past the newest few: a search that takes the address alone reads
+    # it all (re-review R4: find needs words, and reads further back only with before).
+    them = to_them = None
+    if person:
+        them = _tool(
+            loaded, SEARCH_MAIL, f'{SEARCH_MAIL}(query="from:{person}") reads it all'
+        ) or _tool(loaded, LIST_INBOX, f"{LIST_INBOX}(from_address={person}) lists the Inbox's")
+        to_them = _tool(
+            loaded,
+            SEARCH_MAIL,
+            f'{SEARCH_MAIL}(query="to:{person}", folder="sentitems") reads them',
+        )
     facts.cuts = {
-        "mail_from_them": them or NO_ROUTE,
-        "letters_to_them": search or NO_ROUTE,
-        "search_hits": search or NO_ROUTE,
-        "files_beyond": _tool(loaded, FIND, f"{FIND}(kind=file) lists more") or NO_ROUTE,
+        **_common_cuts(loaded),
+        "mail_from_them": them,
+        "letters_to_them": to_them,
+        "search_hits": search,
     }
     facts.rest = {
         k: v
@@ -662,7 +701,17 @@ def find(
         )
         if env["outcome"] == "incomplete":
             facts.cut = f"the search stopped early; {narrow}, then call again"
-    facts.cuts = {"contacts": narrow, "received_mail": narrow, "sent_mail": narrow}
+    # Older letters are searched only when nothing matched, so more words never reach
+    # them: a search of Sent Items does (re-review R4).
+    older = _tool(
+        loaded, SEARCH_MAIL, f'{SEARCH_MAIL}(query="to:…", folder="sentitems") searches them'
+    ) or _tool(loaded, FIND, f"{FIND}(kind=message, folder=sentitems) with the name searches them")
+    facts.cuts = {
+        **_common_cuts(loaded),
+        "contacts": narrow,
+        "received_mail": narrow,
+        "sent_mail": older,
+    }
     limit = u.get("limit")
     facts.rest = {"matches": narrow if limit == 10 else "raise limit, up to 10"}
     if env["outcome"] == "nothing_found" and not sender_unresolved:

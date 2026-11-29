@@ -351,6 +351,26 @@ def _mine(row: dict, table: SentTable) -> bool:
     return table.sent_folder is not None and row.get("parentFolderId") == table.sent_folder
 
 
+def _unchecked(sections: list[dict], table: SentTable) -> int:
+    """Shown messages of someone else's whose sender check did not run or failed: the
+    answer says so rather than reading as whole (PR 288 re-review R1). The owner's own
+    letters (in Sent Items) have nothing to check."""
+    seen: set[str] = set()
+    for s in sections:
+        if s["status"] != "ok":
+            continue
+        for item in s["items"]:
+            if s["name"] in ("recent", "mail") and item.get("kind") == "message":
+                mine = table.sent_folder is not None and item.get("folder_id") == table.sent_folder
+                result = item["from"]["sender_auth"]["result"]
+                if not mine and result == "not_checked":
+                    seen.add(str(item.get("id")))
+            elif s["name"] == "open_loops" and item.get("waits_on") == "me":
+                if item["sender_auth"]["result"] == "not_checked":
+                    seen.add(str(item.get("last_message_id")))
+    return len(seen)
+
+
 def _when(row: dict, table: SentTable) -> datetime | None:
     return parse_time(row.get("sentDateTime" if _mine(row, table) else "receivedDateTime"))
 
@@ -671,6 +691,8 @@ async def _person(ctx: _Context, words: str):
     }
     sections, failed = _sections_from(PERSON_SECTIONS, results, build)
     understood = {"person": address, "matched": resolution.outcome, "not_covered": not_covered}
+    if _unchecked(sections, table):
+        understood["senders_not_checked"] = _unchecked(sections, table)
     offers = []
     loops = next(s for s in sections if s["name"] == "open_loops")["items"]
     waiting = [i for i in loops if i["waits_on"] == "me" and not has_blocking_warning(i)]
@@ -751,6 +773,8 @@ async def _meeting(ctx: _Context, words: str):
         row, table = await details_once.get()
         subject_words = " ".join(kql_words(str(row.get("subject") or "")).split()[:SUBJECT_WORDS])
         if not subject_words:
+            # No words to search by: say so, never "related mail" (re-review N1).
+            not_covered.append("related_mail_not_searched")
             return []
         query = f'"{subject_words}"'
         # Built from the subject, which someone else may have written: it is searched,
@@ -862,6 +886,11 @@ async def _meeting(ctx: _Context, words: str):
         "queries_not_echoed": len(from_others),
         "not_covered": not_covered,
     }
+    meeting_table = (
+        results["details"].value[1] if results["details"].status == "ok" else SentTable()
+    )
+    if _unchecked(sections, meeting_table):
+        understood["senders_not_checked"] = _unchecked(sections, meeting_table)
     understood["_drop_queries"] = sorted(from_others)
     return sections, failed, understood, offers
 
@@ -1054,6 +1083,9 @@ async def _topic(ctx: _Context, words: str):
             suggestion("open", "outlook_read_message", {"message_id": mail_items[0]["id"]})
         )
     understood = {"not_covered": not_covered}
+    topic_table = results["mail"].value[1] if results["mail"].status == "ok" else SentTable()
+    if _unchecked(sections, topic_table):
+        understood["senders_not_checked"] = _unchecked(sections, topic_table)
     return sections, failed, understood, offers
 
 

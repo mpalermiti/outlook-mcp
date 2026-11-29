@@ -658,6 +658,9 @@ async def _waiting_on_them(
         older.append((row, at))
     older.sort(key=lambda pair: (_due_key(pair[0]), pair[1]))
     notes: dict = {"not_covered": []}
+    if not flags.exact:
+        # The fallback scan found them, not a filter: name it (PR 288 re-review N4).
+        notes["not_covered"].append("flags_fallback_scan")
     if flags.beyond_first_page:
         notes["not_covered"].append("flags_beyond_first_page")
     if len(older) > FLAG_CHECKS:

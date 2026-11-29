@@ -329,7 +329,16 @@ async def test_brief_says_what_it_read_for_a_person(fake):
     env = await brief_t.run(fake, person=brief_t.SAM, tools=INTENTS_ALONE)
     line = _line(env, INTENTS_ALONE)
     assert line.startswith("Read who they are; mail both ways since 2026-10-27; waits either way")
-    assert "Complete: no other tool needs to check this." in line
+    # A person brief checks the sender of at most two messages: the rest are said.
+    n = env["understood"]["senders_not_checked"]
+    assert f"the sender was not checked on {n} shown messages" in line
+    _never_whole(line)
+
+
+async def test_a_brief_with_nothing_left_unread_or_unchecked_is_complete(fake):
+    env = await brief_t.run(fake, topic="zebra", tools=INTENTS_ALONE)
+    line = _line(env, INTENTS_ALONE)
+    assert line.endswith("Complete: no other tool needs to check this."), line
 
 
 async def test_brief_for_a_meeting_and_a_topic(fake):

@@ -710,8 +710,10 @@ async def _mail_sections(
     if unchecked:
         understood["senders_not_checked"] = unchecked
     not_covered: list[str] = []
-    if lookup.sent_capped:
-        # Threads you answered are told by your newest letters only (PR 288 review).
+    if lookup.sent_capped and (lookup.sent_oldest is None or lookup.sent_oldest > read.since):
+        # Threads you answered are told by your newest letters only (PR 288 review): a
+        # gap only when those letters don't reach back past the arrivals (re-review R2).
+        # A mailbox with years of letters is read whole for any window they cover.
         not_covered.append(f"sent_beyond_{SENT_PAGES * 100}")
     if not flags.exact:
         # P-D3a's fallback ran: flags older than its scan are not seen (review D4).

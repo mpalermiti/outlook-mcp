@@ -230,8 +230,10 @@ class Lookup:
     zone: str
     signed_in: str | None
     _sent: SentTable | None = None
-    # Whether the sent table stopped with letters left unread (its pages ran out).
+    # Whether the sent table stopped with letters left unread (its pages ran out), and
+    # the oldest letter it did read: a bound matters only for what is older than that.
     sent_capped: bool = False
+    sent_oldest: datetime | None = None
 
     async def sent_table(self, pages: int = SENT_PAGES) -> SentTable:
         """Q1, once per call and never kept after it (house rule; decision D6 is open).
@@ -255,6 +257,8 @@ class Lookup:
                 rows += body.get("value") or []
             left = body.get("@odata.nextLink")
             self.sent_capped = isinstance(left, str) and bool(left)
+            times = [t for t in (parse_time(r.get("sentDateTime")) for r in rows) if t]
+            self.sent_oldest = min(times) if times else None
             self._sent = build_sent_table(rows, signed_in=self.signed_in)
         return self._sent
 
