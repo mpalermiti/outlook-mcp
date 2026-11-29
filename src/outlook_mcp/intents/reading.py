@@ -327,8 +327,9 @@ async def read_view(
 
 async def open_tasks(
     lookup: Lookup, *, lists_max: int, params: dict | None = None
-) -> tuple[list[tuple[dict, str]], list[str]]:
-    """The owner's open To Do tasks: ``(task, list id)`` pairs, and what was not read.
+) -> tuple[list[tuple[dict, str]], list[str], dict[str, str]]:
+    """The owner's open To Do tasks: ``(task, list id)`` pairs, what was not read, and
+    each list read, by id, with its name (the owner's words: ``others_wrote`` only).
 
     The flagged-email list is skipped: it mirrors flagged mail (§8.3). At most
     ``lists_max`` lists, ``TASK_TOP`` tasks each; more of either goes into the second
@@ -340,6 +341,7 @@ async def open_tasks(
     if len(lists) > lists_max:
         not_covered.append(f"task_lists_beyond_{lists_max}")
     pairs: list[tuple[dict, str]] = []
+    names = {t.id: t.display_name or "" for t in lists[:lists_max]}
     filtered = True
     for task_list in lists[:lists_max]:
         path = f"/me/todo/lists/{quote(task_list.id, safe='')}/tasks"
@@ -368,7 +370,7 @@ async def open_tasks(
         ):
             not_covered.append("tasks_beyond_100")
         pairs += [(row, task_list.id) for row in rows if row.get("status") != "completed"]
-    return pairs, not_covered
+    return pairs, not_covered, names
 
 
 def due_date(row: dict) -> date | None:
@@ -376,8 +378,16 @@ def due_date(row: dict) -> date | None:
     return _due(row)
 
 
-def task_item(row: dict, list_id: str, *, today: date, in_window: bool = False) -> dict:
-    """The task item of §1.4, with its due reasons."""
+def task_item(
+    row: dict,
+    list_id: str,
+    *,
+    today: date,
+    in_window: bool = False,
+    list_name: str | None = None,
+) -> dict:
+    """The task item of §1.4, with its due reasons, and its list's name when known
+    (the step-6 eval: agents listed every task list to name the one a task is on)."""
     due = due_date(row)
     reasons: list[dict] = []
     if due is not None:
@@ -397,7 +407,7 @@ def task_item(row: dict, list_id: str, *, today: date, in_window: bool = False) 
         "linked_message_id": None,
         "why": reasons,
         "warnings": [],
-        "others_wrote": others_wrote(title=row.get("title")),
+        "others_wrote": others_wrote(title=row.get("title"), task_list=list_name),
     }
 
 

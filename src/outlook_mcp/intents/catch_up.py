@@ -32,9 +32,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from outlook_mcp.errors import GraphAPIError
-from outlook_mcp.intents import budget
+from outlook_mcp.intents import budget, coverage
 from outlook_mcp.intents import cursor as cursors
 from outlook_mcp.intents.budget import RequestBudget, run_sections
+from outlook_mcp.intents.coverage import with_coverage
 from outlook_mcp.intents.cursor import CalState, CursorState, MailState
 from outlook_mcp.intents.envelope import (
     build_envelope,
@@ -201,15 +202,20 @@ async def read_catch_up(
             return await _calendar_sections(lookup, state, table, tz, zone, end_of_today)
 
         async def tasks() -> list[dict]:
-            pairs, missed = await open_tasks(lookup, lists_max=TASK_LISTS)
+            pairs, missed, names = await open_tasks(lookup, lists_max=TASK_LISTS)
             today = moment.astimezone(tz).date()
             last = (horizon - timedelta(microseconds=1)).astimezone(tz).date()
             items = []
             for row, list_id in pairs:
                 due = _due(row)
                 if due is not None and due <= last:
-                    items.append(task_item(row, list_id, today=today, in_window=True))
-            return {"items": sorted(items, key=task_order), "not_covered": missed}
+                    items.append(
+                        task_item(
+                            row, list_id, today=today, in_window=True, list_name=names.get(list_id)
+                        )
+                    )
+            items.sort(key=task_order)
+            return {"items": items, "not_covered": missed, "lists": len(names)}
 
         runs = []
         if wants_mail:
@@ -226,6 +232,7 @@ async def read_catch_up(
     offers: list[dict] = []
     mail_state = None
     cal_state = None
+    task_lists = None
 
     if wants_mail:
         result = results["mail"]
@@ -259,6 +266,7 @@ async def read_catch_up(
         if result.status == "ok":
             sections.append(section("tasks_due", result.value["items"], cap=CAPS["tasks_due"]))
             understood["not_covered"] += result.value["not_covered"]
+            task_lists = result.value["lists"]
         else:
             sections.append(section("tasks_due", [], cap=CAPS["tasks_due"], status=result.status))
             failed.append(result.failure)
@@ -295,11 +303,16 @@ async def read_catch_up(
         next=build_next(_order_offers(offers), loaded_tools),
         capped=len(understood["not_covered"]) > len(NOT_COVERED)
         or bool(understood.get("flags_beyond_first_page"))
+        or bool(understood.get("flags_not_checked"))
+        or bool(understood.get("calendar_round_unfinished"))
+        or bool(understood.get("gap"))
+        or str(understood.get("cursor") or "").startswith("reset")
+        or bool(understood.get("reply_checks_failed"))
         or bool(understood.get("replies_unconfirmed"))
         or bool((understood.get("arrivals") or {}).get("has_more")),
     )
     env["cursor"] = token
-    return env
+    return with_coverage(env, coverage.catch_up(env, loaded_tools, task_lists=task_lists))
 
 
 def _due(row: dict):
@@ -519,6 +532,13 @@ async def _mail_sections(
     answered: set[str] = set()  # arrivals shown on a flag's item, and nowhere else
     clearable: set[str] = set()  # flags a known person's checked reply settled
     unconfirmed: list[str] = []
+    # A check that was due and did not come back is not "no reply" (review M1, PR 288):
+    # the follow-up stays, and the answer is partial and says so, as open_loops does.
+    failed_checks = [
+        str(row.get("id"))
+        for _, row in checked
+        if not getattr(checks.get(str(row.get("id"))), "checked", False)
+    ]
     follow_rows: list[tuple[dict, list[dict]]] = []
     for due, row in due_flags:
         reasons = flag_reasons(row, now)
@@ -622,6 +642,8 @@ async def _mail_sections(
         item["warnings"] += marks(row)
         need_items.append(item)
 
+    shown_items = reply_items[: CAPS["replies_to_you"]] + need_items[: CAPS["needs_reply"]]
+    unchecked = sum(1 for i in shown_items if i["from"]["sender_auth"]["result"] == "not_checked")
     follow_items = []
     for row, reasons in follow_rows:
         mine = sent_folder is not None and row.get("parentFolderId") == sent_folder
@@ -683,7 +705,16 @@ async def _mail_sections(
         understood["flags_not_checked"] = len(due_flags) - FLAG_CHECKS
     if unconfirmed:
         understood["replies_unconfirmed"] = unconfirmed
+    if failed_checks:
+        understood["reply_checks_failed"] = failed_checks
+    if unchecked:
+        understood["senders_not_checked"] = unchecked
     not_covered: list[str] = []
+    if lookup.sent_capped and (lookup.sent_oldest is None or lookup.sent_oldest > read.since):
+        # Threads you answered are told by your newest letters only (PR 288 review): a
+        # gap only when those letters don't reach back past the arrivals (re-review R2).
+        # A mailbox with years of letters is read whole for any window they cover.
+        not_covered.append(f"sent_beyond_{SENT_PAGES * 100}")
     if not flags.exact:
         # P-D3a's fallback ran: flags older than its scan are not seen (review D4).
         not_covered.append("flags_fallback_scan")
@@ -848,6 +879,9 @@ async def _calendar_sections(
         suggestion("answer", "outlook_answer_invites", {"event_ids": [i["id"]]}, ["answer"])
         for i in [i for i in invites if not has_blocking_warning(i)][:1]
     ]
+    if more and state is not None:
+        # The round stopped with pages left: more changes are owed (PR 288 review).
+        understood["calendar_round_unfinished"] = True
     state_out = CalState(
         link=link or (state.cal.link if state is not None else ""),
         start=utc(start),

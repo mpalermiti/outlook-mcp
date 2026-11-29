@@ -43,6 +43,7 @@ from outlook_mcp.folder_resolver import (
 )
 from outlook_mcp.intents.budget import NotSupported, RequestBudget
 from outlook_mcp.intents.envelope import (
+    OTHERS_WROTE_CAPS,
     has_blocking_warning,
     others_wrote,
     sender_auth_result,
@@ -97,8 +98,11 @@ SENT_SELECT_PLAIN = (
 SENT_SELECT = SENT_SELECT_PLAIN + ",microsoft.graph.eventMessage/meetingMessageType"
 SENT_PAGES = 3
 RECIPIENTS_SELECT = "toRecipients,ccRecipients,bccRecipients,sentDateTime,subject"
-CONTACT_SEARCH_SELECT = "id,displayName,givenName,surname,emailAddresses"
-CONTACT_EXACT_SELECT = "id,displayName,emailAddresses"
+# The phones too (the step-6 eval: "what's Sam's number?" took a contact read per
+# candidate after find had already read each contact).
+CONTACT_PHONES = "businessPhones,mobilePhone,homePhones"
+CONTACT_SEARCH_SELECT = f"id,displayName,givenName,surname,emailAddresses,{CONTACT_PHONES}"
+CONTACT_EXACT_SELECT = f"id,displayName,emailAddresses,{CONTACT_PHONES}"
 SEARCH_TOP = 25
 # The candidates that get the per-person reads (Q5-Q7), in one batch.
 ENRICHED = 5
@@ -226,6 +230,10 @@ class Lookup:
     zone: str
     signed_in: str | None
     _sent: SentTable | None = None
+    # Whether the sent table stopped with letters left unread (its pages ran out), and
+    # the oldest letter it did read: a bound matters only for what is older than that.
+    sent_capped: bool = False
+    sent_oldest: datetime | None = None
 
     async def sent_table(self, pages: int = SENT_PAGES) -> SentTable:
         """Q1, once per call and never kept after it (house rule; decision D6 is open).
@@ -247,6 +255,10 @@ class Lookup:
                     break
                 body = await self.graph.follow(link)
                 rows += body.get("value") or []
+            left = body.get("@odata.nextLink")
+            self.sent_capped = isinstance(left, str) and bool(left)
+            times = [t for t in (parse_time(r.get("sentDateTime")) for r in rows) if t]
+            self.sent_oldest = min(times) if times else None
             self._sent = build_sent_table(rows, signed_in=self.signed_in)
         return self._sent
 
@@ -584,6 +596,7 @@ class _Person:
     name_kind: str | None = None
     contact_id: str | None = None
     contact_name: str | None = None
+    contact_phones: str | None = None  # the saved contact's, as the owner typed them
     sent_name: str | None = None
     received_name: str | None = None
     written: tuple[int, datetime | None, str] | None = None  # count, last, basis
@@ -657,6 +670,8 @@ async def _people(lookup: Lookup, words: str, limit: int, *, light: bool) -> _Fo
     people: dict[str, _Person] = {}
     contacts: list[tuple[str, str]] = []
     sources = ["sent mail"]
+    # The reads that may have stopped early, for the answer's coverage line (PR 288).
+    capped_reads: list[str] = []
 
     def person(address: str) -> _Person:
         found = people.get(address)
@@ -685,6 +700,7 @@ async def _people(lookup: Lookup, words: str, limit: int, *, light: bool) -> _Fo
             for row in body.get("value") or []:
                 target.contact_id = row.get("id") if isinstance(row.get("id"), str) else None
                 target.contact_name = row.get("displayName")
+                target.contact_phones = contact_phones(row)
                 break
             await _enrich(lookup, [target], words)
         return _Found(
@@ -707,6 +723,8 @@ async def _people(lookup: Lookup, words: str, limit: int, *, light: bool) -> _Fo
             "/me/contacts",
             {"$search": search, "$select": CONTACT_SEARCH_SELECT, "$top": SEARCH_TOP},
         )
+        if _came_back_full(body, SEARCH_TOP):
+            capped_reads.append(f"contacts_beyond_{SEARCH_TOP}")
         for row in await _immutable(lookup, body.get("value") or []):
             display = row.get("displayName") if isinstance(row.get("displayName"), str) else None
             given_surname = " ".join(
@@ -725,6 +743,7 @@ async def _people(lookup: Lookup, words: str, limit: int, *, light: bool) -> _Fo
                     found.take_name(*best, trusted=True)
                     found.contact_id = row.get("id") if isinstance(row.get("id"), str) else None
                     found.contact_name = display
+                    found.contact_phones = contact_phones(row)
                     from_contacts = True
 
     if search and not light and len(people) < limit:
@@ -734,6 +753,8 @@ async def _people(lookup: Lookup, words: str, limit: int, *, light: bool) -> _Fo
             "/me/messages",
             {"$search": _q(words, "from:"), "$select": "from,receivedDateTime", "$top": SEARCH_TOP},
         )
+        if _came_back_full(body, SEARCH_TOP):
+            capped_reads.append(f"received_mail_beyond_{SEARCH_TOP}")
         for row in body.get("value") or []:
             address, name = sender_of(row)
             if not address or address in table.me or not is_valid_address(address):
@@ -780,12 +801,15 @@ async def _people(lookup: Lookup, words: str, limit: int, *, light: bool) -> _Fo
     ordered = sorted(people.values(), key=lambda p: p.sort_key(lookup.now))
     if not light:
         await _enrich(lookup, ordered[:ENRICHED], words)
+    if lookup.sent_capped and "older sent mail" not in sources:
+        capped_reads.insert(0, f"sent_mail_beyond_{SENT_PAGES * 100}")
     return _Found(
         ranked=[
             _person_candidate(p, table, contacts, lookup.now, checked=not light)
             for p in people.values()
         ],
         sources=sources,
+        notes={"person_reads_capped": capped_reads} if capped_reads else {},
     )
 
 
@@ -901,6 +925,27 @@ async def _enrich(lookup: Lookup, chosen: list[_Person], words: str) -> None:
             p.first_seen, p.first_seen_basis = p.first_sent, "sent"
 
 
+def _came_back_full(body: dict, top: int) -> bool:
+    """A ``$top``-bounded read that came back full or with a nextLink: it may have more."""
+    return bool(body.get("@odata.nextLink")) or len(body.get("value") or []) >= top
+
+
+def contact_phones(row: dict) -> str | None:
+    """A contact's phone numbers, business first, as one line, or ``None``."""
+    numbers = [
+        *(row.get("businessPhones") or []),
+        *([row["mobilePhone"]] if row.get("mobilePhone") else []),
+        *(row.get("homePhones") or []),
+    ]
+    # Whole numbers only, as many as fit the cap: never one cut in the middle.
+    kept: list[str] = []
+    for number in (str(n) for n in numbers if n):
+        if len(", ".join([*kept, number])) > OTHERS_WROTE_CAPS["phones"]:
+            break
+        kept.append(number)
+    return ", ".join(kept) or None
+
+
 def _person_candidate(
     p: _Person,
     table: SentTable,
@@ -951,7 +996,7 @@ def _person_candidate(
         },
         "why": reasons,
         "warnings": list(warnings.values()),
-        "others_wrote": others_wrote(name=names[0] if names else None),
+        "others_wrote": others_wrote(name=names[0] if names else None, phones=p.contact_phones),
     }
     return Candidate(
         item=item,
@@ -1607,7 +1652,11 @@ async def _tasks(lookup: Lookup, words: str, filters: Filters) -> _Found:
                     raise
                 continue
             return _Found(
-                ranked=[_task_candidate(row, task_list.id, words, filters, lookup)],
+                ranked=[
+                    _task_candidate(
+                        row, task_list.id, words, filters, lookup, task_list.display_name
+                    )
+                ],
                 exact=True,
                 sources=["your task lists"],
             )
@@ -1633,8 +1682,16 @@ async def _tasks(lookup: Lookup, words: str, filters: Filters) -> _Found:
                 continue
             if filters.window and not _due_in(row, filters.window, lookup.zone):
                 continue
-            ranked.append(_task_candidate(row, task_list.id, words, filters, lookup))
-    return _Found(ranked=ranked, sources=["your task lists"], not_searched=not_searched)
+            ranked.append(
+                _task_candidate(row, task_list.id, words, filters, lookup, task_list.display_name)
+            )
+    # How many lists were read, for the answer's coverage line.
+    return _Found(
+        ranked=ranked,
+        sources=["your task lists"],
+        notes={"task_lists_read": len(lists)},
+        not_searched=not_searched,
+    )
 
 
 def _due(row: dict) -> date | None:
@@ -1660,7 +1717,12 @@ def _due_in(row: dict, window: tuple[datetime, datetime], zone_name: str) -> boo
 
 
 def _task_candidate(
-    row: dict, list_id: str, words: str, filters: Filters, lookup: Lookup
+    row: dict,
+    list_id: str,
+    words: str,
+    filters: Filters,
+    lookup: Lookup,
+    list_name: str | None = None,
 ) -> Candidate:
     due = _due(row)
     zone = ZoneInfo(lookup.zone) if lookup.zone != "UTC" else timezone.utc
@@ -1685,7 +1747,9 @@ def _task_candidate(
         "signals": {"score": score, "name_match": None, "saved_contact": False},
         "why": reasons,
         "warnings": [],
-        "others_wrote": others_wrote(title=row.get("title")),
+        # The list's name is its owner's words (the step-6 eval: agents listed every
+        # task list to name the one a match is on).
+        "others_wrote": others_wrote(title=row.get("title"), task_list=list_name),
     }
     return Candidate(
         item=item,

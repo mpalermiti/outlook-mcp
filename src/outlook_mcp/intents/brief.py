@@ -28,8 +28,9 @@ from urllib.parse import quote
 
 from outlook_mcp.calendar_resolver import fetch_all_calendars
 from outlook_mcp.errors import GraphAPIError
-from outlook_mcp.intents import budget
+from outlook_mcp.intents import budget, coverage
 from outlook_mcp.intents.budget import INTENT_DEADLINE_S, RequestBudget, run_sections
+from outlook_mcp.intents.coverage import with_coverage
 from outlook_mcp.intents.envelope import (
     build_envelope,
     build_next,
@@ -78,6 +79,7 @@ from outlook_mcp.intents.resolver import (
     _immutable,
     _literal,
     check_words,
+    contact_phones,
     label_score,
     open_lookup,
     resolve,
@@ -154,12 +156,40 @@ async def read_brief(
     loaded_tools: frozenset[str] = frozenset(),
     now: datetime | None = None,
 ) -> dict:
-    """A brief on one person, meeting or topic (§12.5), in the envelope.
+    """A brief on one person, meeting or topic (§12.5), in the envelope, with its
+    ``coverage`` line (every return path of ``_read_brief`` gets one).
 
     ``zone`` (the config's time zone) reads the window; ``signed_in`` is one of the
     owner's addresses; ``loaded_tools`` is what ``next`` may name. ``now`` is fixed
     by tests.
     """
+    env = await _read_brief(
+        graph_client,
+        person=person,
+        meeting=meeting,
+        topic=topic,
+        window=window,
+        zone=zone,
+        signed_in=signed_in,
+        loaded_tools=loaded_tools,
+        now=now,
+    )
+    return with_coverage(env, coverage.brief(env, loaded_tools))
+
+
+async def _read_brief(
+    graph_client: Any,
+    *,
+    person: str | None,
+    meeting: str | None,
+    topic: str | None,
+    window: str,
+    zone: str,
+    signed_in: str | None,
+    loaded_tools: frozenset[str],
+    now: datetime | None,
+) -> dict:
+    """``read_brief`` before its coverage line."""
     moment = now or datetime.now(timezone.utc)
     started = time.monotonic()
 
@@ -247,14 +277,23 @@ def _sections_from(
 # ── Shared reads ──────────────────────────────────────────────────────────
 
 
+def _full(body: dict, top: int) -> bool:
+    """Whether a ``$top``-bounded read may have stopped before the end: it came back
+    full, or with a nextLink (PR 288 review: such a read is never called whole)."""
+    return bool(body.get("@odata.nextLink")) or len(body.get("value") or []) >= top
+
+
 async def _files(
-    lookup: Lookup, rows: list[dict], most: int, table: SentTable
+    lookup: Lookup, rows: list[dict], most: int, table: SentTable, missed: list[str]
 ) -> tuple[list[dict], int]:
     """The attachments (not inline ones) of up to ``most`` messages with files, in one
-    batch, and how many of those messages' lists could not be read (review E3)."""
+    batch, and how many of those messages' lists could not be read (review E3). More
+    messages with files than ``most`` adds ``files_beyond_<most>_messages`` to ``missed``."""
     with_files = [
         r for r in rows if r.get("hasAttachments") is True and isinstance(r.get("id"), str)
     ]
+    if len(with_files) > most:
+        missed.append(f"files_beyond_{most}_messages")
     with_files = with_files[:most]
     if not with_files:
         return [], 0
@@ -310,6 +349,26 @@ def _file_item(row: dict, attachment: dict, table: SentTable) -> dict:
 def _mine(row: dict, table: SentTable) -> bool:
     """The owner's own letter: in Sent Items (never decided by the From address)."""
     return table.sent_folder is not None and row.get("parentFolderId") == table.sent_folder
+
+
+def _unchecked(sections: list[dict], table: SentTable) -> int:
+    """Shown messages of someone else's whose sender check did not run or failed: the
+    answer says so rather than reading as whole (PR 288 re-review R1). The owner's own
+    letters (in Sent Items) have nothing to check."""
+    seen: set[str] = set()
+    for s in sections:
+        if s["status"] != "ok":
+            continue
+        for item in s["items"]:
+            if s["name"] in ("recent", "mail") and item.get("kind") == "message":
+                mine = table.sent_folder is not None and item.get("folder_id") == table.sent_folder
+                result = item["from"]["sender_auth"]["result"]
+                if not mine and result == "not_checked":
+                    seen.add(str(item.get("id")))
+            elif s["name"] == "open_loops" and item.get("waits_on") == "me":
+                if item["sender_auth"]["result"] == "not_checked":
+                    seen.add(str(item.get("last_message_id")))
+    return len(seen)
 
 
 def _when(row: dict, table: SentTable) -> datetime | None:
@@ -396,9 +455,17 @@ def _linked_ids(row: dict) -> set[str]:
     return found
 
 
-def _task_items(pairs, *, today, message_ids: set[str], name_words: str | None, words: str | None):
+def _task_items(
+    pairs,
+    *,
+    today,
+    message_ids: set[str],
+    name_words: str | None,
+    words: str | None,
+    names: dict[str, str],
+):
     """Open tasks linked to one of ``message_ids``, or whose title holds ``name_words``
-    (a person) or every one of ``words`` (a topic)."""
+    (a person) or every one of ``words`` (a topic), each naming its list (``names``)."""
     items = []
     for row, list_id in pairs:
         linked = bool(_linked_ids(row) & message_ids)
@@ -407,7 +474,7 @@ def _task_items(pairs, *, today, message_ids: set[str], name_words: str | None, 
         matched = bool(words) and label_score(words, row.get("title")) >= 30
         if not (linked or named or matched):
             continue
-        item = task_item(row, list_id, today=today)
+        item = task_item(row, list_id, today=today, list_name=names.get(list_id))
         if linked:
             item["why"].append(why("linked_to_message"))
             item["linked_message_id"] = sorted(_linked_ids(row) & message_ids)[0]
@@ -469,6 +536,11 @@ async def _person(ctx: _Context, words: str):
             SENT_PATH,
             {"$search": f'"recipients:{address}"', "$select": LETTER_SELECT, "$top": MAIL_TOP},
         )
+        # Only the newest MAIL_TOP each way are read: say so when there may be more.
+        if _full(received, MAIL_TOP):
+            not_covered.append(f"mail_from_them_beyond_{MAIL_TOP}")
+        if _full(letters, MAIL_TOP):
+            not_covered.append(f"letters_to_them_beyond_{MAIL_TOP}")
         excluded = await folder_ids(lookup, NOT_THEIR_MAIL)
         rows = [
             r
@@ -500,7 +572,7 @@ async def _person(ctx: _Context, words: str):
     async def files() -> list[dict]:
         rows, _ = await mail_once.get()
         theirs = [r for r in rows if not _mine(r, table)]
-        items, unread = await _files(lookup, theirs, PERSON_FILES, table)
+        items, unread = await _files(lookup, theirs, PERSON_FILES, table, not_covered)
         if unread:
             not_covered.append("attachments_unread")
         return items
@@ -528,7 +600,9 @@ async def _person(ctx: _Context, words: str):
 
     async def tasks() -> list[dict]:
         # P6: open tasks linked to the recent mail, or naming the person.
-        pairs, missed = await open_tasks(lookup, lists_max=PERSON_TASK_LISTS, params=TASK_EXPAND)
+        pairs, missed, names = await open_tasks(
+            lookup, lists_max=PERSON_TASK_LISTS, params=TASK_EXPAND
+        )
         not_covered.extend(missed)
         try:
             ids = {str(r.get("id")) for r in (await mail_once.get())[0]}
@@ -541,6 +615,7 @@ async def _person(ctx: _Context, words: str):
             message_ids=ids,
             name_words=name or None,
             words=None,
+            names=names,
         )
 
     runs = [
@@ -555,17 +630,12 @@ async def _person(ctx: _Context, words: str):
     def who_section(contact_row) -> dict:
         item = dict(who)
         if contact_row:
-            phones = [
-                *(contact_row.get("businessPhones") or []),
-                *([contact_row["mobilePhone"]] if contact_row.get("mobilePhone") else []),
-                *(contact_row.get("homePhones") or []),
-            ]
             item["others_wrote"] = {
                 **who["others_wrote"],
                 **others_wrote(
                     company=contact_row.get("companyName"),
                     job_title=contact_row.get("jobTitle"),
-                    phones=", ".join(str(p) for p in phones) or None,
+                    phones=contact_phones(contact_row),
                     birthday=str(contact_row.get("birthday") or "")[:10] or None,
                 ),
             }
@@ -621,6 +691,8 @@ async def _person(ctx: _Context, words: str):
     }
     sections, failed = _sections_from(PERSON_SECTIONS, results, build)
     understood = {"person": address, "matched": resolution.outcome, "not_covered": not_covered}
+    if _unchecked(sections, table):
+        understood["senders_not_checked"] = _unchecked(sections, table)
     offers = []
     loops = next(s for s in sections if s["name"] == "open_loops")["items"]
     waiting = [i for i in loops if i["waits_on"] == "me" and not has_blocking_warning(i)]
@@ -701,6 +773,8 @@ async def _meeting(ctx: _Context, words: str):
         row, table = await details_once.get()
         subject_words = " ".join(kql_words(str(row.get("subject") or "")).split()[:SUBJECT_WORDS])
         if not subject_words:
+            # No words to search by: say so, never "related mail" (re-review N1).
+            not_covered.append("related_mail_not_searched")
             return []
         query = f'"{subject_words}"'
         # Built from the subject, which someone else may have written: it is searched,
@@ -710,6 +784,8 @@ async def _meeting(ctx: _Context, words: str):
         body = await lookup.graph.get(
             "/me/messages", {"$search": query, "$select": MESSAGE_SELECT, "$top": MAIL_TOP}
         )
+        if _full(body, MAIL_TOP):
+            not_covered.append(f"search_hits_beyond_{MAIL_TOP}")
         people = {a for a, _ in recipients(row, ("attendees",))}
         organizer = sender_of({"from": row.get("organizer")})[0]
         if organizer:
@@ -748,7 +824,7 @@ async def _meeting(ctx: _Context, words: str):
             messages = await recent_once.get()
         except GraphAPIError:
             messages = []
-        found, unread = await _files(lookup, messages, MEETING_FILES, table)
+        found, unread = await _files(lookup, messages, MEETING_FILES, table, not_covered)
         if unread:
             not_covered.append("attachments_unread")
         return items + found
@@ -773,7 +849,12 @@ async def _meeting(ctx: _Context, words: str):
 
     def recent_section(rows) -> dict:
         table = results["details"].value[1] if results["details"].status == "ok" else SentTable()
-        return section("recent", _recent_items(rows, table), cap=CAPS["recent"], total_exact=False)
+        return section(
+            "recent",
+            _recent_items(rows, table),
+            cap=CAPS["recent"],
+            total_exact=False,
+        )
 
     build = {
         "meeting": ("details", meeting_section),
@@ -805,6 +886,11 @@ async def _meeting(ctx: _Context, words: str):
         "queries_not_echoed": len(from_others),
         "not_covered": not_covered,
     }
+    meeting_table = (
+        results["details"].value[1] if results["details"].status == "ok" else SentTable()
+    )
+    if _unchecked(sections, meeting_table):
+        understood["senders_not_checked"] = _unchecked(sections, meeting_table)
     understood["_drop_queries"] = sorted(from_others)
     return sections, failed, understood, offers
 
@@ -880,6 +966,8 @@ async def _topic(ctx: _Context, words: str):
             "/me/messages",
             {"$search": search_kql(selection), "$select": MESSAGE_SELECT, "$top": TOPIC_TOP},
         )
+        if _full(body, TOPIC_TOP):
+            topic_missed.append(f"search_hits_beyond_{TOPIC_TOP}")
         rows = [r for r in body.get("value") or [] if matches_locally(r, selection)]
         # As built: the sent table (Q1), so a sender's `known` and the lookalike checks
         # are real, beyond §12.5's arithmetic. Its list reply also sets the id family
@@ -919,13 +1007,13 @@ async def _topic(ctx: _Context, words: str):
 
     async def files() -> list[dict]:
         rows, table = await mail_once.get()
-        items, unread = await _files(lookup, rows, TOPIC_FILES, table)
+        items, unread = await _files(lookup, rows, TOPIC_FILES, table, topic_missed)
         if unread:
             topic_missed.append("attachments_unread")
         return items
 
     async def tasks() -> list[dict]:
-        pairs, missed = await open_tasks(lookup, lists_max=TASK_LISTS)
+        pairs, missed, names = await open_tasks(lookup, lists_max=TASK_LISTS)
         topic_missed.extend(missed)
         return _task_items(
             pairs,
@@ -933,6 +1021,7 @@ async def _topic(ctx: _Context, words: str):
             message_ids=set(),
             name_words=None,
             words=words,
+            names=names,
         )
 
     topic_missed: list[str] = []
@@ -994,6 +1083,9 @@ async def _topic(ctx: _Context, words: str):
             suggestion("open", "outlook_read_message", {"message_id": mail_items[0]["id"]})
         )
     understood = {"not_covered": not_covered}
+    topic_table = results["mail"].value[1] if results["mail"].status == "ok" else SentTable()
+    if _unchecked(sections, topic_table):
+        understood["senders_not_checked"] = _unchecked(sections, topic_table)
     return sections, failed, understood, offers
 
 

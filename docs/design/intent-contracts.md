@@ -50,6 +50,7 @@ Envelope
   v: 1
   tool: string                      registered tool name
   outcome: Outcome                  see 1.2
+  coverage: string                  the read tools: what was read, whether whole, the call for the rest (below)
   as_of: utc                        "YYYY-MM-DDTHH:MM:SSZ", when Graph was read
   understood: object                every input as resolved (per contract below)
   sections: list[Section]           ordered most important first; [] when unused
@@ -92,6 +93,8 @@ Reason / Warning
   code: string                      from the closed vocabulary
   …params: int | bool | utc | address | id     never free text
 ```
+
+**`coverage`** (added after the step-6 eval, where agents re-read with classic tools what an answer already held). One line from the read tools (`find`, `agenda`, `open_loops`, `catch_up`, `brief`), right after `outcome`: what the call read (folders, calendars, task lists, the window, counts); whether that is complete; and the one call for anything it left out (a section past its cap, full text behind a preview). One function writes the status from the envelope's state, and the safe state is the default: "Complete" only when the tool vouches that it records every bounded read that may have stopped early (a `$top` that came back full or with a nextLink, a page budget, a skip, a failure) and none did, `outcome` is not `incomplete`, every section is `ok`, nothing was trimmed, no section shows fewer items than it counted or counts without listing, no day lists fewer events than it counted, and nothing under `understood` says a check failed, a gap was skipped or a cursor dropped; otherwise it says which (Incomplete, Trimmed, Shown in part, Partial, with the cause named) and the step: call again for a section that failed or ran out of budget or time, narrow for a read that was cut, the loaded tool for the rest of a capped section, or that no loaded tool lists it. The "Read" clause speaks only for sections that finished. It names only loaded tools; and it is built from fixed server words, numbers, UTC times and tool names, never from Graph text (1.3). Bounded at 600 characters and not counted in the size cap (1.5). Built in `intents/coverage.py`.
 
 ### 1.2 `outcome` values
 
@@ -1880,7 +1883,7 @@ The **look-ahead** H = max(end of today, local time, window end), capped at now 
 - F1 also selects the recipients and the subject; P-D3a's fallback scans the Inbox, Sent Items and the Archive.
 - A cursor that would pass 16 KB is `null`, with `understood.cursor = "too_large"`.
 
-**Docstring** (at most 450 characters): "What arrived and what needs you. First call: window (default 24h back). Later calls: pass back the returned cursor, replacing the old one. Sections: needs_reply, replies_to_you, follow_ups, invites, meetings_today, tasks_due, calendar_changes. focus narrows to mail, calendar or tasks."
+**Docstring** (at most 450 characters): "What arrived and what needs you, checked against Sent Items. First call: window (default 24h back). Later calls: pass back the returned cursor instead. focus narrows to mail, calendar or tasks. `coverage` says if it is whole; follow up only where it says." (The section list moved out after the step-6 eval: each answer names its sections, and the words paid for the follow-up rule.)
 
 **Tests** (`test_intent_catch_up.py`, on recorded fixtures):
 - Each section rule as a table, including the first-match-wins order.

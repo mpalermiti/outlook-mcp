@@ -28,8 +28,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from outlook_mcp.errors import GraphAPIError
-from outlook_mcp.intents import budget
+from outlook_mcp.intents import budget, coverage
 from outlook_mcp.intents.budget import INTENT_DEADLINE_S, RequestBudget, run_sections
+from outlook_mcp.intents.coverage import with_coverage
 from outlook_mcp.intents.envelope import (
     build_envelope,
     build_next,
@@ -243,7 +244,13 @@ async def read_open_loops(
                     },
                 )
                 hits = {_conversation_of(r) for r in body.get("value") or []}
+                if body.get("@odata.nextLink") or len(body.get("value") or []) >= SEARCH_TOP:
+                    # Only the first SEARCH_TOP hits are kept: a conversation past them
+                    # is left out, so the answer says so (PR 288 review).
+                    search_capped.append(f"search_hits_beyond_{SEARCH_TOP}")
             return None, found, hits
+
+        search_capped: list[str] = []
 
         # One deadline for the whole call, from its start: the lookups and the core
         # read too, not only the sections (review C3).
@@ -253,7 +260,8 @@ async def read_open_loops(
         if pre.status == "ok":
             people, resolved, searched = pre.value
             if people is not None:
-                return _candidates(people, person, moment, spent, loaded_tools, lookup)
+                env = _candidates(people, person, moment, spent, loaded_tools, lookup)
+                return with_coverage(env, coverage.open_loops(env, loaded_tools))
 
         async def gather() -> _Core:
             return await _gather(lookup, start, searched)
@@ -266,6 +274,7 @@ async def read_open_loops(
         sections: list[dict] = []
         failed: list[dict] = []
         understood_extra: dict = {}
+        me_notes: dict = {}
         exact = True
         if core_result.status != "ok":
             for name in names:
@@ -280,7 +289,7 @@ async def read_open_loops(
                 return resolved is None or resolved in _people_in(mails)
 
             async def on_me() -> list[dict]:
-                return await _waiting_on_me(lookup, core, keep, waited)
+                return await _waiting_on_me(lookup, core, keep, waited, me_notes)
 
             async def on_them() -> tuple[list[dict], dict, bool]:
                 return await _waiting_on_them(lookup, core, keep, waited, start, resolved, searched)
@@ -299,6 +308,7 @@ async def read_open_loops(
                     continue
                 if name == "waiting_on_me":
                     items = result.value
+                    understood_extra.update(me_notes)
                     sections.append(
                         section(name, items, cap=CAPS[name], total_exact=not core.capped)
                     )
@@ -325,6 +335,7 @@ async def read_open_loops(
         if core.searched_unjudged:
             understood_extra["searched_conversations_unjudged"] = core.searched_unjudged
     not_covered += understood_extra.pop("not_covered", [])
+    not_covered += search_capped
     understood = {
         "window": window_echo(window, start, end, zone),
         "direction": direction,
@@ -335,7 +346,7 @@ async def read_open_loops(
         "not_covered": not_covered,
         **understood_extra,
     }
-    return build_envelope(
+    env = build_envelope(
         tool=TOOL,
         outcome=outcome,
         as_of=moment,
@@ -349,6 +360,7 @@ async def read_open_loops(
         or bool(understood.get("replies_unconfirmed"))
         or not exact,
     )
+    return with_coverage(env, coverage.open_loops(env, loaded_tools))
 
 
 async def _pages(lookup: Lookup, path: str, params: dict, pages: int) -> tuple[list[dict], bool]:
@@ -523,8 +535,15 @@ def _latest(mails: list[_Mail]) -> _Mail | None:
     return max(dated, key=lambda m: m.at) if dated else None  # type: ignore[arg-type,return-value]
 
 
-async def _waiting_on_me(lookup: Lookup, core: _Core, keep, waited: timedelta) -> list[dict]:
-    """Conversations whose latest message is someone else's, to the owner (§12.3)."""
+async def _waiting_on_me(
+    lookup: Lookup, core: _Core, keep, waited: timedelta, notes: dict | None = None
+) -> list[dict]:
+    """Conversations whose latest message is someone else's, to the owner (§12.3).
+
+    ``notes`` gets what the answer leaves out without listing (PR 288 review): how many
+    such conversations Focused Inbox filed as Other (``filed_as_other``), and how many
+    of the waits shown carry no sender check (``senders_not_checked``)."""
+    notes = {} if notes is None else notes
     me = core.table.me
     found: list[tuple[_Mail, str]] = []
     for conversation, mails in core.conversations.items():
@@ -538,9 +557,11 @@ async def _waiting_on_me(lookup: Lookup, core: _Core, keep, waited: timedelta) -
         if (
             is_meeting_type(row)
             or line == "none"
-            or row.get("inferenceClassification") == "other"
             or (latest.at is not None and lookup.now - latest.at < waited)
         ):
+            continue
+        if row.get("inferenceClassification") == "other":
+            notes["filed_as_other"] = notes.get("filed_as_other", 0) + 1
             continue
         found.append((latest, line))
 
@@ -580,6 +601,11 @@ async def _waiting_on_me(lookup: Lookup, core: _Core, keep, waited: timedelta) -
                 reasons=reasons,
             )
         )
+    unchecked = sum(
+        1 for i in items[: CAPS["waiting_on_me"]] if i["sender_auth"]["result"] == "not_checked"
+    )
+    if unchecked:
+        notes["senders_not_checked"] = unchecked
     return items
 
 
@@ -632,6 +658,9 @@ async def _waiting_on_them(
         older.append((row, at))
     older.sort(key=lambda pair: (_due_key(pair[0]), pair[1]))
     notes: dict = {"not_covered": []}
+    if not flags.exact:
+        # The fallback scan found them, not a filter: name it (PR 288 re-review N4).
+        notes["not_covered"].append("flags_fallback_scan")
     if flags.beyond_first_page:
         notes["not_covered"].append("flags_beyond_first_page")
     if len(older) > FLAG_CHECKS:

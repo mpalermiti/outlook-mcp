@@ -19,8 +19,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from outlook_mcp.intents import budget
+from outlook_mcp.intents import budget, coverage
 from outlook_mcp.intents.budget import RequestBudget, run_sections
+from outlook_mcp.intents.coverage import with_coverage
 from outlook_mcp.intents.envelope import (
     build_envelope,
     build_next,
@@ -227,7 +228,7 @@ async def find_items(
         if span is not None:
             understood["window"] = _window_echo(window, span[0], span[1], zone)
 
-    return build_envelope(
+    env = build_envelope(
         tool=TOOL,
         outcome=outcome,
         as_of=moment,
@@ -237,4 +238,13 @@ async def find_items(
         graph_requests=spent.spent,
         next=build_next(_suggestions(items), loaded_tools),
         capped=capped,
+    )
+    return with_coverage(
+        env,
+        coverage.find(
+            env,
+            loaded_tools,
+            task_lists=understood.get("task_lists_read"),
+            sources=resolution.sources if result.status == "ok" else (),
+        ),
     )
