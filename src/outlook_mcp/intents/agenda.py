@@ -21,8 +21,9 @@ from typing import Any
 from urllib.parse import quote
 
 from outlook_mcp.calendar_resolver import fetch_all_calendars
-from outlook_mcp.intents import budget
+from outlook_mcp.intents import budget, coverage
 from outlook_mcp.intents.budget import RequestBudget, run_sections
+from outlook_mcp.intents.coverage import with_coverage
 from outlook_mcp.intents.envelope import (
     SIZE_CAP,
     build_envelope,
@@ -230,6 +231,7 @@ async def read_agenda(
     spent = RequestBudget(budget.CEILINGS[TOOL])
     chosen_calendars: list[Any] = []
     not_covered: list[str] = []
+    list_names: dict[str, str] = {}  # the task lists read, by id
     beyond = 0
     # The start of the last event read on a calendar whose read was cut at its cap:
     # past it, nothing is known, so nothing is called free (review A1).
@@ -278,8 +280,9 @@ async def read_agenda(
             ]
 
         async def read_tasks() -> list[tuple[dict, str]]:
-            pairs, missed = await open_tasks(lookup, lists_max=TASK_LISTS)
+            pairs, missed, names = await open_tasks(lookup, lists_max=TASK_LISTS)
             not_covered.extend(missed)
+            list_names.update(names)
             return pairs
 
         runs = [("days", read_calendars)]
@@ -334,7 +337,7 @@ async def read_agenda(
     if include_tasks:
         task_result = results["tasks_due"]
         if task_result.status == "ok":
-            due_items = _tasks_due(task_result.value, days, today)
+            due_items = _tasks_due(task_result.value, days, today, list_names)
             tasks_exact = not any(
                 c.startswith(("task_lists_beyond", "tasks_beyond")) for c in not_covered
             )
@@ -384,7 +387,9 @@ async def read_agenda(
         capped=bool(not_covered),
         trim=False,
     )
-    return _fit(env)
+    env = _fit(env)
+    tasks_read = len(list_names) if include_tasks and list_names else None
+    return with_coverage(env, coverage.agenda(env, task_lists=tasks_read, named=wanted is not None))
 
 
 def _fit(env: dict) -> dict:
@@ -519,7 +524,9 @@ def _overlap_items(
     return items
 
 
-def _tasks_due(pairs: list[tuple[dict, str]], days: list[date], today: date) -> list[dict]:
+def _tasks_due(
+    pairs: list[tuple[dict, str]], days: list[date], today: date, names: dict[str, str]
+) -> list[dict]:
     """Open tasks due on one of the window's local dates, and overdue ones when the
     window includes today (§12.4)."""
     from outlook_mcp.intents.reading import due_date
@@ -533,7 +540,11 @@ def _tasks_due(pairs: list[tuple[dict, str]], days: list[date], today: date) -> 
         in_window = first <= due <= last
         overdue = due < today and first <= today <= last
         if in_window or overdue:
-            items.append(task_item(row, list_id, today=today, in_window=in_window))
+            items.append(
+                task_item(
+                    row, list_id, today=today, in_window=in_window, list_name=names.get(list_id)
+                )
+            )
     return sorted(items, key=task_order)
 
 

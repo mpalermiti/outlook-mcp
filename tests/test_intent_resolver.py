@@ -354,7 +354,7 @@ async def test_person_queries_are_exactly_these(fake):
         "/me/contacts",
         (
             ("$filter", "emailAddresses/any(a:a/address eq 'organizer@stranger.example')"),
-            ("$select", "id,displayName,emailAddresses"),
+            ("$select", "id,displayName,emailAddresses,businessPhones,mobilePhone,homePhones"),
             ("$top", "5"),
         ),
     )
@@ -402,7 +402,10 @@ async def test_person_queries_are_exactly_these(fake):
         "/me/contacts",
         (
             ("$search", '"zed"'),
-            ("$select", "id,displayName,givenName,surname,emailAddresses"),
+            (
+                "$select",
+                "id,displayName,givenName,surname,emailAddresses,businessPhones,mobilePhone,homePhones",
+            ),
             ("$top", "25"),
         ),
     )

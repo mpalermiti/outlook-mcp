@@ -30,9 +30,10 @@ from outlook_mcp.validation import sanitize_output, validate_email, validate_gra
 ENVELOPE_VERSION = 1
 
 # The serialized cap, about 6,000 proxy tokens. `plan`, `receipt` and `cursor`
-# have their own limits and are not counted here.
+# have their own limits and are not counted here, nor is `coverage` (bounded in
+# coverage.py).
 SIZE_CAP = 24_000
-_UNCAPPED_KEYS = ("plan", "receipt", "cursor")
+_UNCAPPED_KEYS = ("plan", "receipt", "cursor", "coverage")
 
 # `outcome` per tool (§1.2). Only the tools built so far.
 # `incomplete` for find is a deviation from the contracts' four outcomes: a search that
@@ -69,6 +70,8 @@ OTHERS_WROTE_CAPS = {
     "job_title": 80,
     "phones": 120,
     "birthday": 10,
+    # The name of the To Do list a task is on: its owner typed it.
+    "task_list": 64,
 }
 
 # §1.6: exhaustive. A code outside these lists is a bug, refused where it is built.

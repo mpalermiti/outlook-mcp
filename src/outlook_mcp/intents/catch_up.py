@@ -32,9 +32,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from outlook_mcp.errors import GraphAPIError
-from outlook_mcp.intents import budget
+from outlook_mcp.intents import budget, coverage
 from outlook_mcp.intents import cursor as cursors
 from outlook_mcp.intents.budget import RequestBudget, run_sections
+from outlook_mcp.intents.coverage import with_coverage
 from outlook_mcp.intents.cursor import CalState, CursorState, MailState
 from outlook_mcp.intents.envelope import (
     build_envelope,
@@ -201,15 +202,20 @@ async def read_catch_up(
             return await _calendar_sections(lookup, state, table, tz, zone, end_of_today)
 
         async def tasks() -> list[dict]:
-            pairs, missed = await open_tasks(lookup, lists_max=TASK_LISTS)
+            pairs, missed, names = await open_tasks(lookup, lists_max=TASK_LISTS)
             today = moment.astimezone(tz).date()
             last = (horizon - timedelta(microseconds=1)).astimezone(tz).date()
             items = []
             for row, list_id in pairs:
                 due = _due(row)
                 if due is not None and due <= last:
-                    items.append(task_item(row, list_id, today=today, in_window=True))
-            return {"items": sorted(items, key=task_order), "not_covered": missed}
+                    items.append(
+                        task_item(
+                            row, list_id, today=today, in_window=True, list_name=names.get(list_id)
+                        )
+                    )
+            items.sort(key=task_order)
+            return {"items": items, "not_covered": missed, "lists": len(names)}
 
         runs = []
         if wants_mail:
@@ -226,6 +232,7 @@ async def read_catch_up(
     offers: list[dict] = []
     mail_state = None
     cal_state = None
+    task_lists = None
 
     if wants_mail:
         result = results["mail"]
@@ -259,6 +266,7 @@ async def read_catch_up(
         if result.status == "ok":
             sections.append(section("tasks_due", result.value["items"], cap=CAPS["tasks_due"]))
             understood["not_covered"] += result.value["not_covered"]
+            task_lists = result.value["lists"]
         else:
             sections.append(section("tasks_due", [], cap=CAPS["tasks_due"], status=result.status))
             failed.append(result.failure)
@@ -299,7 +307,7 @@ async def read_catch_up(
         or bool((understood.get("arrivals") or {}).get("has_more")),
     )
     env["cursor"] = token
-    return env
+    return with_coverage(env, coverage.catch_up(env, loaded_tools, task_lists=task_lists))
 
 
 def _due(row: dict):

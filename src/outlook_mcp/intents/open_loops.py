@@ -28,8 +28,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from outlook_mcp.errors import GraphAPIError
-from outlook_mcp.intents import budget
+from outlook_mcp.intents import budget, coverage
 from outlook_mcp.intents.budget import INTENT_DEADLINE_S, RequestBudget, run_sections
+from outlook_mcp.intents.coverage import with_coverage
 from outlook_mcp.intents.envelope import (
     build_envelope,
     build_next,
@@ -253,7 +254,8 @@ async def read_open_loops(
         if pre.status == "ok":
             people, resolved, searched = pre.value
             if people is not None:
-                return _candidates(people, person, moment, spent, loaded_tools, lookup)
+                env = _candidates(people, person, moment, spent, loaded_tools, lookup)
+                return with_coverage(env, coverage.open_loops(env, loaded_tools))
 
         async def gather() -> _Core:
             return await _gather(lookup, start, searched)
@@ -335,7 +337,7 @@ async def read_open_loops(
         "not_covered": not_covered,
         **understood_extra,
     }
-    return build_envelope(
+    env = build_envelope(
         tool=TOOL,
         outcome=outcome,
         as_of=moment,
@@ -349,6 +351,7 @@ async def read_open_loops(
         or bool(understood.get("replies_unconfirmed"))
         or not exact,
     )
+    return with_coverage(env, coverage.open_loops(env, loaded_tools))
 
 
 async def _pages(lookup: Lookup, path: str, params: dict, pages: int) -> tuple[list[dict], bool]:

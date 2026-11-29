@@ -28,8 +28,9 @@ from urllib.parse import quote
 
 from outlook_mcp.calendar_resolver import fetch_all_calendars
 from outlook_mcp.errors import GraphAPIError
-from outlook_mcp.intents import budget
+from outlook_mcp.intents import budget, coverage
 from outlook_mcp.intents.budget import INTENT_DEADLINE_S, RequestBudget, run_sections
+from outlook_mcp.intents.coverage import with_coverage
 from outlook_mcp.intents.envelope import (
     build_envelope,
     build_next,
@@ -154,12 +155,40 @@ async def read_brief(
     loaded_tools: frozenset[str] = frozenset(),
     now: datetime | None = None,
 ) -> dict:
-    """A brief on one person, meeting or topic (§12.5), in the envelope.
+    """A brief on one person, meeting or topic (§12.5), in the envelope, with its
+    ``coverage`` line (every return path of ``_read_brief`` gets one).
 
     ``zone`` (the config's time zone) reads the window; ``signed_in`` is one of the
     owner's addresses; ``loaded_tools`` is what ``next`` may name. ``now`` is fixed
     by tests.
     """
+    env = await _read_brief(
+        graph_client,
+        person=person,
+        meeting=meeting,
+        topic=topic,
+        window=window,
+        zone=zone,
+        signed_in=signed_in,
+        loaded_tools=loaded_tools,
+        now=now,
+    )
+    return with_coverage(env, coverage.brief(env, loaded_tools))
+
+
+async def _read_brief(
+    graph_client: Any,
+    *,
+    person: str | None,
+    meeting: str | None,
+    topic: str | None,
+    window: str,
+    zone: str,
+    signed_in: str | None,
+    loaded_tools: frozenset[str],
+    now: datetime | None,
+) -> dict:
+    """``read_brief`` before its coverage line."""
     moment = now or datetime.now(timezone.utc)
     started = time.monotonic()
 
@@ -396,9 +425,17 @@ def _linked_ids(row: dict) -> set[str]:
     return found
 
 
-def _task_items(pairs, *, today, message_ids: set[str], name_words: str | None, words: str | None):
+def _task_items(
+    pairs,
+    *,
+    today,
+    message_ids: set[str],
+    name_words: str | None,
+    words: str | None,
+    names: dict[str, str],
+):
     """Open tasks linked to one of ``message_ids``, or whose title holds ``name_words``
-    (a person) or every one of ``words`` (a topic)."""
+    (a person) or every one of ``words`` (a topic), each naming its list (``names``)."""
     items = []
     for row, list_id in pairs:
         linked = bool(_linked_ids(row) & message_ids)
@@ -407,7 +444,7 @@ def _task_items(pairs, *, today, message_ids: set[str], name_words: str | None, 
         matched = bool(words) and label_score(words, row.get("title")) >= 30
         if not (linked or named or matched):
             continue
-        item = task_item(row, list_id, today=today)
+        item = task_item(row, list_id, today=today, list_name=names.get(list_id))
         if linked:
             item["why"].append(why("linked_to_message"))
             item["linked_message_id"] = sorted(_linked_ids(row) & message_ids)[0]
@@ -528,7 +565,9 @@ async def _person(ctx: _Context, words: str):
 
     async def tasks() -> list[dict]:
         # P6: open tasks linked to the recent mail, or naming the person.
-        pairs, missed = await open_tasks(lookup, lists_max=PERSON_TASK_LISTS, params=TASK_EXPAND)
+        pairs, missed, names = await open_tasks(
+            lookup, lists_max=PERSON_TASK_LISTS, params=TASK_EXPAND
+        )
         not_covered.extend(missed)
         try:
             ids = {str(r.get("id")) for r in (await mail_once.get())[0]}
@@ -541,6 +580,7 @@ async def _person(ctx: _Context, words: str):
             message_ids=ids,
             name_words=name or None,
             words=None,
+            names=names,
         )
 
     runs = [
@@ -925,7 +965,7 @@ async def _topic(ctx: _Context, words: str):
         return items
 
     async def tasks() -> list[dict]:
-        pairs, missed = await open_tasks(lookup, lists_max=TASK_LISTS)
+        pairs, missed, names = await open_tasks(lookup, lists_max=TASK_LISTS)
         topic_missed.extend(missed)
         return _task_items(
             pairs,
@@ -933,6 +973,7 @@ async def _topic(ctx: _Context, words: str):
             message_ids=set(),
             name_words=None,
             words=words,
+            names=names,
         )
 
     topic_missed: list[str] = []

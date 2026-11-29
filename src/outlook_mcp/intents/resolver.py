@@ -97,8 +97,11 @@ SENT_SELECT_PLAIN = (
 SENT_SELECT = SENT_SELECT_PLAIN + ",microsoft.graph.eventMessage/meetingMessageType"
 SENT_PAGES = 3
 RECIPIENTS_SELECT = "toRecipients,ccRecipients,bccRecipients,sentDateTime,subject"
-CONTACT_SEARCH_SELECT = "id,displayName,givenName,surname,emailAddresses"
-CONTACT_EXACT_SELECT = "id,displayName,emailAddresses"
+# The phones too (the step-6 eval: "what's Sam's number?" took a contact read per
+# candidate after find had already read each contact).
+CONTACT_PHONES = "businessPhones,mobilePhone,homePhones"
+CONTACT_SEARCH_SELECT = f"id,displayName,givenName,surname,emailAddresses,{CONTACT_PHONES}"
+CONTACT_EXACT_SELECT = f"id,displayName,emailAddresses,{CONTACT_PHONES}"
 SEARCH_TOP = 25
 # The candidates that get the per-person reads (Q5-Q7), in one batch.
 ENRICHED = 5
@@ -584,6 +587,7 @@ class _Person:
     name_kind: str | None = None
     contact_id: str | None = None
     contact_name: str | None = None
+    contact_phones: str | None = None  # the saved contact's, as the owner typed them
     sent_name: str | None = None
     received_name: str | None = None
     written: tuple[int, datetime | None, str] | None = None  # count, last, basis
@@ -685,6 +689,7 @@ async def _people(lookup: Lookup, words: str, limit: int, *, light: bool) -> _Fo
             for row in body.get("value") or []:
                 target.contact_id = row.get("id") if isinstance(row.get("id"), str) else None
                 target.contact_name = row.get("displayName")
+                target.contact_phones = _phones(row)
                 break
             await _enrich(lookup, [target], words)
         return _Found(
@@ -725,6 +730,7 @@ async def _people(lookup: Lookup, words: str, limit: int, *, light: bool) -> _Fo
                     found.take_name(*best, trusted=True)
                     found.contact_id = row.get("id") if isinstance(row.get("id"), str) else None
                     found.contact_name = display
+                    found.contact_phones = _phones(row)
                     from_contacts = True
 
     if search and not light and len(people) < limit:
@@ -901,6 +907,16 @@ async def _enrich(lookup: Lookup, chosen: list[_Person], words: str) -> None:
             p.first_seen, p.first_seen_basis = p.first_sent, "sent"
 
 
+def _phones(row: dict) -> str | None:
+    """A contact's phone numbers, business first, as one line, or ``None``."""
+    numbers = [
+        *(row.get("businessPhones") or []),
+        *([row["mobilePhone"]] if row.get("mobilePhone") else []),
+        *(row.get("homePhones") or []),
+    ]
+    return ", ".join(str(n) for n in numbers if n) or None
+
+
 def _person_candidate(
     p: _Person,
     table: SentTable,
@@ -951,7 +967,7 @@ def _person_candidate(
         },
         "why": reasons,
         "warnings": list(warnings.values()),
-        "others_wrote": others_wrote(name=names[0] if names else None),
+        "others_wrote": others_wrote(name=names[0] if names else None, phones=p.contact_phones),
     }
     return Candidate(
         item=item,
@@ -1607,7 +1623,11 @@ async def _tasks(lookup: Lookup, words: str, filters: Filters) -> _Found:
                     raise
                 continue
             return _Found(
-                ranked=[_task_candidate(row, task_list.id, words, filters, lookup)],
+                ranked=[
+                    _task_candidate(
+                        row, task_list.id, words, filters, lookup, task_list.display_name
+                    )
+                ],
                 exact=True,
                 sources=["your task lists"],
             )
@@ -1633,8 +1653,16 @@ async def _tasks(lookup: Lookup, words: str, filters: Filters) -> _Found:
                 continue
             if filters.window and not _due_in(row, filters.window, lookup.zone):
                 continue
-            ranked.append(_task_candidate(row, task_list.id, words, filters, lookup))
-    return _Found(ranked=ranked, sources=["your task lists"], not_searched=not_searched)
+            ranked.append(
+                _task_candidate(row, task_list.id, words, filters, lookup, task_list.display_name)
+            )
+    # How many lists were read, for the answer's coverage line.
+    return _Found(
+        ranked=ranked,
+        sources=["your task lists"],
+        notes={"task_lists_read": len(lists)},
+        not_searched=not_searched,
+    )
 
 
 def _due(row: dict) -> date | None:
@@ -1660,7 +1688,12 @@ def _due_in(row: dict, window: tuple[datetime, datetime], zone_name: str) -> boo
 
 
 def _task_candidate(
-    row: dict, list_id: str, words: str, filters: Filters, lookup: Lookup
+    row: dict,
+    list_id: str,
+    words: str,
+    filters: Filters,
+    lookup: Lookup,
+    list_name: str | None = None,
 ) -> Candidate:
     due = _due(row)
     zone = ZoneInfo(lookup.zone) if lookup.zone != "UTC" else timezone.utc
@@ -1685,7 +1718,9 @@ def _task_candidate(
         "signals": {"score": score, "name_match": None, "saved_contact": False},
         "why": reasons,
         "warnings": [],
-        "others_wrote": others_wrote(title=row.get("title")),
+        # The list's name is its owner's words (the step-6 eval: agents listed every
+        # task list to name the one a match is on).
+        "others_wrote": others_wrote(title=row.get("title"), task_list=list_name),
     }
     return Candidate(
         item=item,
