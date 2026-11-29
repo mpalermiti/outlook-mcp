@@ -6,6 +6,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+- Intent tools (preview): every answer now carries a `coverage` line right after `outcome`, saying what it read, whether that is complete, and the one call for anything it left out. It never says complete for an answer that is `incomplete`, partial or trimmed. The tool descriptions and the intents instructions now say an intent answer is not to be re-checked with classic tools. Task items name their To Do list, and a person `outlook_find` matches to a saved contact carries the contact's phones.
+
 ## [1.35.0] — 2026-11-27
 
 Five intent tools arrive as an early preview, in a new `intents` group that is off by default:
