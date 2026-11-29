@@ -2295,8 +2295,8 @@ async def outlook_find(
 
     `words`: names or search words, or an exact id, address or <Message-ID>.
     `outcome` is `single` only for an exact reference or someone you have written to;
-    otherwise ranked `candidates`, with reasons and warnings. sender, after, before
-    and folder narrow mail; window (today, +7d, A/B) events and tasks.
+    otherwise ranked `candidates`. sender, after, before and folder narrow mail; window
+    (today, +7d, A/B) events and tasks. `coverage` says what was searched: don't re-search.
     """
     return await intent_find.find_items(
         _get_graph_client(ctx),
@@ -2328,13 +2328,12 @@ async def outlook_agenda(
     min_free: int = 30,
     include_tasks: bool = True,
 ) -> dict:
-    """Your days in a window: meetings, overlaps, free blocks, open invites, tasks due.
-
-    window: today, tomorrow, this_week, next_week, a date, +7d or A/B; at most 31 days.
-    zone (IANA) reads the window and shows the times in another place. Free blocks are
-    gaps of min_free minutes or more between day_start and day_end (HH:MM) on your own
-    calendars only; others' availability is unknown. calendars: up to 5 names or ids.
-    """
+    """Your days in a window, from all your calendars: meetings, overlaps, free blocks,
+    open invites, tasks due. window: today, tomorrow, this_week, next_week, a date, +7d
+    or A/B, 31 days at most. zone (IANA) reads it and shows times there. Free blocks:
+    gaps of min_free+ minutes from day_start to day_end (HH:MM), yours only; others'
+    availability is unknown. calendars: up to 5 names or ids.
+    It answers in full: follow up only where `coverage` says."""
     return await intent_agenda.read_agenda(
         _get_graph_client(ctx),
         window=window,
@@ -2360,12 +2359,11 @@ async def outlook_open_loops(
     older_than: str | None = None,
     window: str = "14d",
 ) -> dict:
-    """Conversations waiting on you (the latest message is someone else's, to you) or on
-    others (the latest is your letter to them), plus flagged letters never answered.
-    Candidates to judge, not verdicts. window: look-back, default 14d, at most 90d.
-    older_than (e.g. 3d) keeps only longer waits. person (name or address) and words
-    narrow to conversations they are in.
-    """
+    """Conversations waiting on you (the latest message is someone else's, to you: you
+    have not replied) or on others (the latest is yours), plus flagged letters never
+    answered: candidates to judge. window: look-back, default 14d, at most 90d. older_than
+    (e.g. 3d) keeps longer waits; person (name or address) and words narrow.
+    It answers in full: follow up only where `coverage` says."""
     return await intent_open_loops.read_open_loops(
         _get_graph_client(ctx),
         direction=direction,
@@ -2387,11 +2385,10 @@ async def outlook_catch_up(
     window: str | None = None,
     focus: Literal["all", "mail", "calendar", "tasks"] = "all",
 ) -> dict:
-    """What arrived and what needs you. First call: window (default 24h back). Later calls:
-    pass back the returned cursor, replacing the old one. Sections: needs_reply,
-    replies_to_you, follow_ups, invites, meetings_today, tasks_due, calendar_changes.
-    focus narrows to mail, calendar or tasks.
-    """
+    """What arrived and what needs you, checked against Sent Items. First call: window
+    (default 24h back). Later calls: pass back the returned cursor, replacing the old
+    one. focus narrows to mail, calendar or tasks.
+    It answers in full: follow up only where `coverage` says."""
     return await intent_catch_up.read_catch_up(
         _get_graph_client(ctx),
         cursor=cursor,
@@ -2413,11 +2410,10 @@ async def outlook_brief(
     window: str = "30d",
 ) -> dict:
     """What's going on with one person (name or address), meeting (event id or words) or
-    topic (search words): pass exactly one. Person: who, recent mail both ways, open
-    loops, upcoming meetings, files, tasks. Meeting: the event, who answered how, related
-    mail and files; notes or decisions show only if someone emailed them. window: mail
-    look-back, default 30d. Several matches return candidates.
-    """
+    topic (search words): pass one. Person: who, mail both ways, open loops, upcoming
+    meetings, files, tasks. Meeting: the event, who answered how, related mail and files;
+    notes or decisions only if emailed. window: mail look-back, default 30d.
+    It answers in full: follow up only where `coverage` says."""
     return await intent_brief.read_brief(
         _get_graph_client(ctx),
         person=person,
