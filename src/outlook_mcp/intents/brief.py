@@ -79,6 +79,7 @@ from outlook_mcp.intents.resolver import (
     _immutable,
     _literal,
     check_words,
+    contact_phones,
     label_score,
     open_lookup,
     resolve,
@@ -276,14 +277,23 @@ def _sections_from(
 # ── Shared reads ──────────────────────────────────────────────────────────
 
 
+def _full(body: dict, top: int) -> bool:
+    """Whether a ``$top``-bounded read may have stopped before the end: it came back
+    full, or with a nextLink (PR 288 review: such a read is never called whole)."""
+    return bool(body.get("@odata.nextLink")) or len(body.get("value") or []) >= top
+
+
 async def _files(
-    lookup: Lookup, rows: list[dict], most: int, table: SentTable
+    lookup: Lookup, rows: list[dict], most: int, table: SentTable, missed: list[str]
 ) -> tuple[list[dict], int]:
     """The attachments (not inline ones) of up to ``most`` messages with files, in one
-    batch, and how many of those messages' lists could not be read (review E3)."""
+    batch, and how many of those messages' lists could not be read (review E3). More
+    messages with files than ``most`` adds ``files_beyond_<most>_messages`` to ``missed``."""
     with_files = [
         r for r in rows if r.get("hasAttachments") is True and isinstance(r.get("id"), str)
     ]
+    if len(with_files) > most:
+        missed.append(f"files_beyond_{most}_messages")
     with_files = with_files[:most]
     if not with_files:
         return [], 0
@@ -506,6 +516,11 @@ async def _person(ctx: _Context, words: str):
             SENT_PATH,
             {"$search": f'"recipients:{address}"', "$select": LETTER_SELECT, "$top": MAIL_TOP},
         )
+        # Only the newest MAIL_TOP each way are read: say so when there may be more.
+        if _full(received, MAIL_TOP):
+            not_covered.append(f"mail_from_them_beyond_{MAIL_TOP}")
+        if _full(letters, MAIL_TOP):
+            not_covered.append(f"letters_to_them_beyond_{MAIL_TOP}")
         excluded = await folder_ids(lookup, NOT_THEIR_MAIL)
         rows = [
             r
@@ -537,7 +552,7 @@ async def _person(ctx: _Context, words: str):
     async def files() -> list[dict]:
         rows, _ = await mail_once.get()
         theirs = [r for r in rows if not _mine(r, table)]
-        items, unread = await _files(lookup, theirs, PERSON_FILES, table)
+        items, unread = await _files(lookup, theirs, PERSON_FILES, table, not_covered)
         if unread:
             not_covered.append("attachments_unread")
         return items
@@ -595,17 +610,12 @@ async def _person(ctx: _Context, words: str):
     def who_section(contact_row) -> dict:
         item = dict(who)
         if contact_row:
-            phones = [
-                *(contact_row.get("businessPhones") or []),
-                *([contact_row["mobilePhone"]] if contact_row.get("mobilePhone") else []),
-                *(contact_row.get("homePhones") or []),
-            ]
             item["others_wrote"] = {
                 **who["others_wrote"],
                 **others_wrote(
                     company=contact_row.get("companyName"),
                     job_title=contact_row.get("jobTitle"),
-                    phones=", ".join(str(p) for p in phones) or None,
+                    phones=contact_phones(contact_row),
                     birthday=str(contact_row.get("birthday") or "")[:10] or None,
                 ),
             }
@@ -750,6 +760,8 @@ async def _meeting(ctx: _Context, words: str):
         body = await lookup.graph.get(
             "/me/messages", {"$search": query, "$select": MESSAGE_SELECT, "$top": MAIL_TOP}
         )
+        if _full(body, MAIL_TOP):
+            not_covered.append(f"search_hits_beyond_{MAIL_TOP}")
         people = {a for a, _ in recipients(row, ("attendees",))}
         organizer = sender_of({"from": row.get("organizer")})[0]
         if organizer:
@@ -788,7 +800,7 @@ async def _meeting(ctx: _Context, words: str):
             messages = await recent_once.get()
         except GraphAPIError:
             messages = []
-        found, unread = await _files(lookup, messages, MEETING_FILES, table)
+        found, unread = await _files(lookup, messages, MEETING_FILES, table, not_covered)
         if unread:
             not_covered.append("attachments_unread")
         return items + found
@@ -813,7 +825,12 @@ async def _meeting(ctx: _Context, words: str):
 
     def recent_section(rows) -> dict:
         table = results["details"].value[1] if results["details"].status == "ok" else SentTable()
-        return section("recent", _recent_items(rows, table), cap=CAPS["recent"], total_exact=False)
+        return section(
+            "recent",
+            _recent_items(rows, table),
+            cap=CAPS["recent"],
+            total_exact=False,
+        )
 
     build = {
         "meeting": ("details", meeting_section),
@@ -920,6 +937,8 @@ async def _topic(ctx: _Context, words: str):
             "/me/messages",
             {"$search": search_kql(selection), "$select": MESSAGE_SELECT, "$top": TOPIC_TOP},
         )
+        if _full(body, TOPIC_TOP):
+            topic_missed.append(f"search_hits_beyond_{TOPIC_TOP}")
         rows = [r for r in body.get("value") or [] if matches_locally(r, selection)]
         # As built: the sent table (Q1), so a sender's `known` and the lookalike checks
         # are real, beyond §12.5's arithmetic. Its list reply also sets the id family
@@ -959,7 +978,7 @@ async def _topic(ctx: _Context, words: str):
 
     async def files() -> list[dict]:
         rows, table = await mail_once.get()
-        items, unread = await _files(lookup, rows, TOPIC_FILES, table)
+        items, unread = await _files(lookup, rows, TOPIC_FILES, table, topic_missed)
         if unread:
             topic_missed.append("attachments_unread")
         return items

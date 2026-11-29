@@ -316,6 +316,9 @@ async def read_agenda(
             )
             for d in days
         ]
+        if any(d["events_total"] > len(d["events"]) for d in day_items):
+            # A day lists at most DAY_EVENTS: the rest are counted, not listed (PR 288).
+            not_covered.append(f"day_events_beyond_{DAY_EVENTS}")
         overlap_items = _overlap_items(events, tz, zone_name, moment)
         invites = [
             event_item(row, calendar=cal, tz=tz, zone_name=zone_name, now=moment)
@@ -389,7 +392,16 @@ async def read_agenda(
     )
     env = _fit(env)
     tasks_read = len(list_names) if include_tasks and list_names else None
-    return with_coverage(env, coverage.agenda(env, task_lists=tasks_read, named=wanted is not None))
+    return with_coverage(
+        env,
+        coverage.agenda(
+            env,
+            loaded_tools,
+            task_lists=tasks_read,
+            named=wanted is not None,
+            today=start <= moment < end,
+        ),
+    )
 
 
 def _fit(env: dict) -> dict:

@@ -304,6 +304,9 @@ async def read_catch_up(
         capped=len(understood["not_covered"]) > len(NOT_COVERED)
         or bool(understood.get("flags_beyond_first_page"))
         or bool(understood.get("flags_not_checked"))
+        or bool(understood.get("calendar_round_unfinished"))
+        or bool(understood.get("gap"))
+        or str(understood.get("cursor") or "").startswith("reset")
         or bool(understood.get("reply_checks_failed"))
         or bool(understood.get("replies_unconfirmed"))
         or bool((understood.get("arrivals") or {}).get("has_more")),
@@ -639,6 +642,8 @@ async def _mail_sections(
         item["warnings"] += marks(row)
         need_items.append(item)
 
+    shown_items = reply_items[: CAPS["replies_to_you"]] + need_items[: CAPS["needs_reply"]]
+    unchecked = sum(1 for i in shown_items if i["from"]["sender_auth"]["result"] == "not_checked")
     follow_items = []
     for row, reasons in follow_rows:
         mine = sent_folder is not None and row.get("parentFolderId") == sent_folder
@@ -702,7 +707,12 @@ async def _mail_sections(
         understood["replies_unconfirmed"] = unconfirmed
     if failed_checks:
         understood["reply_checks_failed"] = failed_checks
+    if unchecked:
+        understood["senders_not_checked"] = unchecked
     not_covered: list[str] = []
+    if lookup.sent_capped:
+        # Threads you answered are told by your newest letters only (PR 288 review).
+        not_covered.append(f"sent_beyond_{SENT_PAGES * 100}")
     if not flags.exact:
         # P-D3a's fallback ran: flags older than its scan are not seen (review D4).
         not_covered.append("flags_fallback_scan")
@@ -867,6 +877,9 @@ async def _calendar_sections(
         suggestion("answer", "outlook_answer_invites", {"event_ids": [i["id"]]}, ["answer"])
         for i in [i for i in invites if not has_blocking_warning(i)][:1]
     ]
+    if more and state is not None:
+        # The round stopped with pages left: more changes are owed (PR 288 review).
+        understood["calendar_round_unfinished"] = True
     state_out = CalState(
         link=link or (state.cal.link if state is not None else ""),
         start=utc(start),

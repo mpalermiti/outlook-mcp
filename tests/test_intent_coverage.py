@@ -109,7 +109,7 @@ async def test_agenda_with_more_than_five_calendars_is_partial_and_says_why(fake
     assert env["outcome"] == "answered" and env["partial"] is True
     line = _line(env, AGENDA_TOOLS)
     assert line.startswith("Read the first 5 of your 7 calendars")
-    assert "Partial: 2 more calendars were not read (pass calendars to choose)." in line
+    assert "Partial: only the first 5 calendars were read (pass calendars to choose)." in line
     _never_whole(line)
 
 
@@ -159,13 +159,35 @@ async def test_a_trimmed_agenda_says_so_and_how_to_see_the_rest(fake):
 
 
 async def test_catch_up_says_sent_items_were_checked_and_what_it_did_not_read(fake):
-    env = await catch_up_t.run(fake, tools=INTENTS_ALONE)
-    line = _line(env, INTENTS_ALONE)
+    """The standard day counts four "other" arrivals and one forged "from me" without
+    listing them (PR 288 review M4): never whole, and the route that lists them."""
+    loaded = INTENTS_ALONE | {"outlook_list_inbox"}
+    env = await catch_up_t.run(fake, tools=loaded)
+    line = _line(env, loaded)
     assert env["outcome"] == "answered"
     assert "checked against Sent Items (needs_reply leaves out threads you answered)" in line
     assert "your default calendar" in line and "To Do list" in line
     assert "Not read: other mail folders, Junk, other calendars." in line
-    assert "Complete: no other tool needs to check this." in line
+    other = env["understood"]["other_mail_total"]
+    assert (
+        f"Counted, not listed: other_mail: {other} counted, not listed "
+        "(outlook_list_inbox(after=2026-11-25T12:00:00Z) lists every arrival)" in line
+    )
+    assert "arrivals that claim your address are counted, not listed" in line
+    _never_whole(line)
+
+
+async def test_a_catch_up_that_read_everything_and_lists_it_is_complete(fake):
+    """The safe default is not "never whole": a day whose every arrival is listed and
+    checked, with nothing counted aside, says Complete."""
+    parts = catch_up_t.mailbox()
+    parts[0].received[:] = [
+        r for r in parts[0].received if r["id"] not in {"a3", "a4", "a5", "a6", "a7"}
+    ]
+    env = await catch_up_t.run(fake, parts, tools=INTENTS_ALONE)
+    assert env["understood"]["other_mail_total"] == 0
+    line = _line(env, INTENTS_ALONE)
+    assert "Complete: no other tool needs to check this." in line, line
 
 
 async def test_catch_up_tasks_name_their_list(fake):
@@ -245,10 +267,10 @@ def busy_inbox():
     [
         (
             frozenset({"outlook_list_inbox", "outlook_open_loops"}),
-            "outlook_list_inbox(after=2026-11-25) lists every arrival",
+            "outlook_list_inbox(after=2026-11-25T12:00:00Z) lists every arrival",
         ),
         (INTENTS_ALONE, "outlook_open_loops(direction=on_me) lists up to 25"),
-        (NONE, "no loaded tool lists the rest"),
+        (NONE, "no loaded tool reaches it"),
     ],
     ids=["classic", "intents_alone", "nothing"],
 )
@@ -287,7 +309,7 @@ async def test_a_cut_open_loops_read_says_narrow_not_call_again(fake):
     judged = env["understood"]["judged_since"]
     assert env["outcome"] == "incomplete"
     line = _line(env, NONE)
-    assert f"back to {judged} of " in line
+    assert judged and len(line) <= coverage.COVERAGE_MAX
     assert "Incomplete: the read stopped at judged_since; a shorter window" in line
     assert "call again for the rest" not in line
     assert f"{env['understood']['conversations_not_judged']} conversations were not judged" in line
@@ -441,12 +463,19 @@ def _env(**kw):
     return {**base, "understood": {}, **kw}
 
 
-OK = {"name": "matches", "status": "ok", "items": [1], "total": 1, "total_display": "1", "cap": 5}
+OK = {
+    "name": "matches",
+    "status": "ok",
+    "items": [{"kind": "x"}],
+    "total": 1,
+    "total_display": "1",
+    "cap": 5,
+}
 SHORT = {**OK, "total": 4, "total_display": "4", "cap": 1}
 
 
 def test_complete_only_when_nothing_says_otherwise():
-    facts = coverage.Facts(rest={"matches": "x"})
+    facts = coverage.Facts(rest={"matches": "x"}, proven=True)
     assert coverage.status(_env(sections=[OK]), facts).startswith("Complete:")
     cases = [
         _env(sections=[SHORT]),
@@ -466,7 +495,15 @@ def test_complete_only_when_nothing_says_otherwise():
 def test_partial_names_its_cause_not_not_covered():
     """N1: a partial from replies_unconfirmed said "(see not_covered)"."""
     env = _env(sections=[OK], partial=True, understood={"replies_unconfirmed": ["m1", "m2"]})
-    assert coverage.status(env, coverage.Facts()) == "Partial: 2 replies could not be confirmed."
+    assert coverage.status(env, coverage.Facts()) == (
+        "Partial: 2 replies could not be confirmed (no loaded tool reaches it)."
+    )
+
+
+def test_a_tool_that_does_not_vouch_for_its_reads_is_never_whole():
+    """The safe default: without `proven`, nothing reads as whole."""
+    line = coverage.status(_env(sections=[OK]), coverage.Facts())
+    assert line == coverage.NOT_WHOLE and "Complete" not in line
 
 
 def test_a_long_line_shortens_the_read_clause_never_the_status():
