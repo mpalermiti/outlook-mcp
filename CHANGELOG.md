@@ -18,12 +18,17 @@ on, one result per server run carries a one-line tip saying how; `"show_tips": f
 `OUTLOOK_MCP_SHOW_TIPS=0` turns it off. The tool groups can now be chosen in config.json, and
 `classic` names the default set.
 
-What they change, from the project's eval of 80 requests (Sonnet, each request run once on 1.34
-and once with the intent group, writes intercepted): the 73 read questions passed 73
-of 73 with the intent tools against 71 of 73 without, with 12% fewer tool calls. "Who haven't I
-replied to?" took 2 calls and 77k tokens, against 18 calls and 479k. The cost: about 2.4 times
-the Graph requests per question, and about the same tokens overall. On a real mailbox of about
-22,000 messages, every read tool answered in under 9 seconds, typically in 1 to 4.
+What they cost and save, from the project's eval of 80 requests (Sonnet, each request run once
+on 1.34 and once with the intent group, writes intercepted):
+- Answers: the 73 read questions passed 73 of 73 with the intent tools, 71 of 73 without.
+- Cost: about the same. Tokens were 4% higher and the list-price cost 4% lower. The saving is
+  large when one intent call answers the question ("Who haven't I replied to?" took 2 calls and
+  77k tokens, against 18 calls and 479k), and disappears when the agent double-checks with
+  classic reads afterwards, which it often does after `outlook_catch_up` and `outlook_brief`.
+- Graph requests: about 2.4 times as many per question, because one intent call makes all of a
+  question's reads. A busy mailbox reaches Microsoft's rate limits sooner.
+- Speed: on a real mailbox of about 22,000 messages, every read tool answered in under 9
+  seconds, typically in 1 to 4.
 
 83 tools, 71 by default.
 
