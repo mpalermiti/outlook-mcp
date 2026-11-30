@@ -6,6 +6,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.35.1] — 2026-11-29
+
+A correctness release for the intent tools (the opt-in preview). Intent answers now say whether
+they are complete. 1.35.0 could stop short without saying so: a read that came back full, a
+capped section or a skipped check looked the same as a whole answer. Nothing changes for an
+install that has not turned the `intents` group on.
+
+83 tools, 71 by default.
+
 ### Changed
 - Intent tools (preview): every answer now carries a `coverage` line right after `outcome`, saying what it read, whether that is complete, and the one call for anything it left out. It says complete only when every read behind the answer is known to have reached its end and the answer lists everything it read; anything else (a read that came back full, a capped section, mail counted but not listed, a failed or skipped check, a skipped gap) is said plainly with the step: call again, narrow the call, or the tool that reaches the rest. To support this, `outlook_brief`, `outlook_open_loops`, `outlook_agenda` and `outlook_find` now record reads that may have stopped early. Shown messages whose sender was not checked are counted in every read tool, and Sent Items read only in part counts against `outlook_catch_up` only when the letters read don't reach back past the arrivals it reports. `outlook_catch_up` is now `partial` when due flags went unchecked for replies or a reply check failed. The tool descriptions and the intents instructions now say an intent answer is not to be re-checked with classic tools. Task items name their To Do list, and a person `outlook_find` matches to a saved contact carries the contact's phones.
 

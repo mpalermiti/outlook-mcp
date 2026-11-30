@@ -63,6 +63,7 @@ Listed on the [official MCP Registry](https://registry.modelcontextprotocol.io/v
 
 The last few releases, in brief. Every change is in the [CHANGELOG](CHANGELOG.md).
 
+- **Intent answers say whether they are complete** (1.35.1): 1.35.0 could stop short without saying so. Every intent answer now carries a `coverage` line: what it read, whether that is complete, and the one call for anything it left out. It says complete only when every read behind the answer reached its end. `outlook_catch_up` is `partial` when reply checks were skipped or failed. Task items name their To Do list, and a person `outlook_find` matches to a saved contact carries the contact's phones.
 - **Intent tools, an early preview** (1.35): five tools that each answer a whole question in one call and only read: `outlook_find` (a person, message, file, event or task by name or words), `outlook_agenda` (your days, free blocks and tasks due), `outlook_open_loops` (conversations waiting on you or on others), `outlook_catch_up` (what arrived and what needs you since last time) and `outlook_brief` (a person, a meeting or a topic). Off by default; nothing changes unless you turn them on with `outlook-mcp toolsets classic,intents`, `"toolsets": "classic,intents"` in config.json, or `OUTLOOK_MCP_TOOLSETS=classic,intents` ([details](#intent-tools-early-preview--opt-in)). Until you do, one result per server run carries a one-line tip saying how; `"show_tips": false` or `OUTLOOK_MCP_SHOW_TIPS=0` turns it off.
 - **What they cost and save** (1.35), from the project's eval of 80 requests (Sonnet; each run once on 1.34 and once with the intent tools; writes intercepted):
   - **Answers:** the 73 read questions passed 73 of 73 with the intent tools, 71 of 73 without.
@@ -76,10 +77,6 @@ The last few releases, in brief. Every change is in the [CHANGELOG](CHANGELOG.md
 - **Contacts** (1.34): adding an email address to a contact you just created no longer fails.
 - **To Do time zones** (1.33): a task's due date, reminder and repeat rule use your configured time zone instead of UTC, so a task lands on the day you meant. `due` also takes `+7d` or `now`.
 - **Contact photos** (1.33): set or replace a contact's photo from a JPEG, PNG or GIF file. Off unless you turn it on.
-- **Relative event times** (1.32): an event's `start` and `end` take `+2h`, `now` or `7d`, like every other date, and the reply shows the time each became.
-- **Online meetings** (1.32): `outlook_update_event` can add an online meeting to an existing event. Some personal accounts ignore `is_online`, so the reply says whether it took.
-- **Repeating tasks** (1.32): moving a repeating task's due date is refused, because Microsoft would leave a duplicate task. Change it in the To Do app.
-- **Mac sign-in fixed** (1.32): from Oct 26, a Microsoft library update made outlook-mcp look for your sign-in in the wrong Keychain entry and report "Not authenticated". 1.32 reads the original entry again. After upgrading, run `outlook-mcp status`, and if it still says not authenticated, run `outlook-mcp auth` once ([what happened](#not-authenticated-after-upgrading-macos)).
 
 ---
 
