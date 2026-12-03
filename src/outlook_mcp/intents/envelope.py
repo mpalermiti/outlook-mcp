@@ -109,6 +109,8 @@ WHY_CODES = frozenset(
         "you_replied",
         "flag_due",
         "flag_overdue",
+        # A follow-up flag with no due date (open_loops, H017).
+        "flagged",
         "high_importance",
         "has_attachments",
         "search_match",
@@ -397,13 +399,26 @@ def _all_others_wrote(node: Any) -> Iterable[dict]:
             yield from _all_others_wrote(value)
 
 
+# An item carrying one of these is the owner's own follow-up flag: removed last (H017).
+FOLLOW_UP_CODES = frozenset({"flag_due", "flag_overdue", "flagged"})
+
+
+def is_follow_up(item: dict) -> bool:
+    """Whether an item carries a follow-up flag reason (``FOLLOW_UP_CODES``)."""
+    return any(r.get("code") in FOLLOW_UP_CODES for r in item.get("why", []))
+
+
 def trim_to_cap(env: dict, cap: int = SIZE_CAP) -> dict:
     """``env`` trimmed to ``cap`` serialized characters, stopping as soon as it fits (§1.5).
 
     1. Remove items from the last section, then the one before, keeping one each.
+       Items with a follow-up flag are not removed here.
     2. Cut every preview to 80 characters.
     3. Drop previews entirely.
-    4. Remove items down to none, again from the last section first.
+    4. Remove items down to none, again from the last section first: every item
+       without a follow-up flag, then those with one.
+    A flagged item is the clearest open loop there is, so it goes last (eval-4, H017:
+    "Which emails are flagged and still open?" lost flagged waits to the trim).
     ``total`` stays as it was; any trim sets ``trimmed`` and ``partial``.
     """
     if _size(env) <= cap:
@@ -412,12 +427,24 @@ def trim_to_cap(env: dict, cap: int = SIZE_CAP) -> dict:
     env["trimmed"] = True
     env["partial"] = True
 
-    def drop_items(keep: int) -> bool:
-        for sec in reversed(env["sections"]):
-            while len(sec["items"]) > keep:
-                sec["items"].pop()
-                if _size(env) <= cap:
-                    return True
+    def drop_items(keep: int, kinds: tuple[bool, ...]) -> bool:
+        for flagged in kinds:
+            for sec in reversed(env["sections"]):
+                while len(sec["items"]) > keep:
+                    # The last item of this kind: flagged ones only once no other is left.
+                    at = next(
+                        (
+                            n
+                            for n in range(len(sec["items"]) - 1, -1, -1)
+                            if is_follow_up(sec["items"][n]) is flagged
+                        ),
+                        None,
+                    )
+                    if at is None:
+                        break
+                    sec["items"].pop(at)
+                    if _size(env) <= cap:
+                        return True
         return False
 
     def previews(edit) -> bool:
@@ -433,7 +460,7 @@ def trim_to_cap(env: dict, cap: int = SIZE_CAP) -> dict:
     def remove(wrote: dict, key: str) -> None:
         del wrote[key]
 
-    if drop_items(keep=1) or previews(shorten) or previews(remove):
+    if drop_items(1, (False,)) or previews(shorten) or previews(remove):
         return env
-    drop_items(keep=0)
+    drop_items(0, (False, True))
     return env
