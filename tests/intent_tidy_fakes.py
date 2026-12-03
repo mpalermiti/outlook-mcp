@@ -24,6 +24,8 @@ INBOX = "inbox-id"
 ARCHIVE = "archive-id"
 DELETED = "deleted-id"
 RECEIPTS = "receipts-id"
+JUNK = "junk-id"
+OUTBOX = "outbox-id"
 HEBREW_FOLDER = "rtl-id"
 HEBREW = "תיקייה 3"
 
@@ -93,6 +95,8 @@ class TidyMailbox:
             DELETED: {"id": DELETED, "displayName": "Deleted Items", "parentFolderId": ROOT},
             RECEIPTS: {"id": RECEIPTS, "displayName": "Receipts", "parentFolderId": INBOX},
             HEBREW_FOLDER: {"id": HEBREW_FOLDER, "displayName": HEBREW, "parentFolderId": ROOT},
+            JUNK: {"id": JUNK, "displayName": "Junk Email", "parentFolderId": ROOT},
+            OUTBOX: {"id": OUTBOX, "displayName": "Outbox", "parentFolderId": ROOT},
         }
     )
     writes: list[Seen] = field(default_factory=list)
@@ -102,6 +106,8 @@ class TidyMailbox:
         "inbox": INBOX,
         "archive": ARCHIVE,
         "deleteditems": DELETED,
+        "junkemail": JUNK,
+        "outbox": OUTBOX,
     }
 
     def folder_id(self, ref: str) -> str:
@@ -126,12 +132,21 @@ class TidyMailbox:
 
     # ── Folders ─────────────────────────────────────────────────────────
 
+    def _counted(self, folder: dict) -> dict:
+        """A folder as Graph lists it, with its childFolderCount (the name walk reads it)."""
+        children = sum(1 for f in self.folders.values() if f["parentFolderId"] == folder["id"])
+        return {**folder, "childFolderCount": children}
+
     def _top_level(self, seen: Seen, match) -> dict:
-        return page([f for f in self.folders.values() if f["parentFolderId"] == ROOT])
+        return page(
+            [self._counted(f) for f in self.folders.values() if f["parentFolderId"] == ROOT]
+        )
 
     def _children(self, seen: Seen, match) -> dict:
         parent = self.folder_id(match.group(1))
-        return page([f for f in self.folders.values() if f["parentFolderId"] == parent])
+        return page(
+            [self._counted(f) for f in self.folders.values() if f["parentFolderId"] == parent]
+        )
 
     def _folder(self, seen: Seen, match):
         folder = self.folders.get(self.folder_id(match.group(1)))

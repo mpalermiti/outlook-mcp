@@ -43,10 +43,15 @@ from collections import Counter
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from outlook_mcp.errors import AuthRequiredError
-from outlook_mcp.folder_resolver import folder_path_part, resolve_folder_id
+from outlook_mcp.errors import AuthRequiredError, GraphAPIError
+from outlook_mcp.folder_resolver import (
+    _looks_like_graph_id,
+    folder_path_part,
+    resolve_folder_id,
+)
 from outlook_mcp.intents import budget, plans, shapes
 from outlook_mcp.intents.budget import BudgetExhausted, RequestBudget
 from outlook_mcp.intents.envelope import (
@@ -72,6 +77,7 @@ from outlook_mcp.intents.transport import IntentGraph, counted
 from outlook_mcp.tools.mail_read import RECEIVED_FLOOR
 from outlook_mcp.validation import (
     CONFIG_REMEDY_TEXT,
+    WELL_KNOWN_FOLDERS,
     resolve_timezone,
     validate_datetime,
     validate_email,
@@ -92,12 +98,19 @@ SCAN_TOP = 100
 SCAN_PAGES = 10
 BY_SENDER_MAX = 10
 FOLDER_DEPTH_MAX = 6
-LIST_SELECT = "id,from,receivedDateTime,subject"
+LIST_SELECT = "id,from,receivedDateTime,subject,isRead,isReadReceiptRequested"
 CATEGORY_MAX = 255
-_ROOT = "msgfolderroot"
 # Where an archive and a delete go: Graph's well-known names (§5.4: delete moves mail
 # to Deleted Items; it never hard-deletes).
 _WELL_KNOWN_TARGET = {"archive": "archive", "delete": "deleteditems"}
+# The well-known folders tidy reads by id, to say where a folder is (review M2): a target
+# is one of them (`well_known`), or sits below Deleted Items or Junk Email (`within`).
+WELL_KNOWN_READ = ("msgfolderroot", "deleteditems", "junkemail", "outbox", "archive")
+WELL_KNOWN_TARGETS = frozenset({"deleteditems", "junkemail", "archive"})
+BINS = ("deleteditems", "junkemail")
+# Actions that could tell a sender something on unread mail that asks for a read
+# receipt: marking it read, or deleting it unread (review S5; unproven either way).
+READ_RECEIPT_ACTIONS = frozenset({"mark_read", "delete"})
 # A rule can keep doing these; the others have no rule action (§5.4).
 _RULE_VERBS = {
     "archive": "archive",
@@ -159,14 +172,26 @@ def _mode(value: object, where: str) -> None:
         raise ValueError(f"{where}: must be filter or scan")
 
 
+_TARGET_FOLDER_KEYS = frozenset({"folder_id", "folder_path", "well_known", "within"})
+
+
 def _target(value: object, where: str) -> None:
     if value is None:
         return
-    if not isinstance(value, Mapping) or set(value) not in (
-        {"folder_id", "folder_path"},
-        {"category"},
-    ):
-        raise ValueError(f"{where}: must be {{folder_id, folder_path}}, {{category}} or null")
+    if not isinstance(value, Mapping) or set(value) not in (_TARGET_FOLDER_KEYS, {"category"}):
+        raise ValueError(
+            f"{where}: must be {{folder_id, folder_path, well_known, within}}, {{category}} or null"
+        )
+
+
+def _well_known(value: object, where: str) -> None:
+    if value is not None and value not in WELL_KNOWN_TARGETS:
+        raise ValueError(f"{where}: is not a folder tidy knows by name")
+
+
+def _within(value: object, where: str) -> None:
+    if value is not None and value not in BINS:
+        raise ValueError(f"{where}: must be deleteditems, junkemail or null")
 
 
 _SELECTION_KEYS = frozenset({"from", "from_domain", "older_than", "newer_than", "unread"})
@@ -192,8 +217,16 @@ TIDY_FIELDS: dict[str, Field] = {
         {**_FOLDER_FIELDS, "mode": Field(_mode)},
     ),
     "target": Field(
-        _target, {**_FOLDER_FIELDS, "category": Field(shapes.plain_text(CATEGORY_MAX))}
+        _target,
+        {
+            **_FOLDER_FIELDS,
+            "well_known": Field(_well_known),
+            "within": Field(_within),
+            "category": Field(shapes.plain_text(CATEGORY_MAX)),
+        },
     ),
+    # Unread mail left out because it asks for a read receipt (review S5).
+    "read_receipts": Field(_count),
     "count": Field(
         _object_with(frozenset({"total", "total_display", "exact", "covered", "remaining"})),
         {
@@ -298,12 +331,22 @@ def check(plan: Mapping[str, Any]) -> None:
     newer, older = selection["newer_than"], selection["older_than"]
     if newer is not None and older is not None and newer >= older:
         raise ValueError("selection.newer_than is not before older_than")
-    # The target each action takes.
+    # The target each action takes: delete's is Deleted Items and archive's is Archive,
+    # by construction (review N8); a move never goes to either bin's top or to Outbox.
     if action in ("archive", "move", "delete"):
         if not isinstance(target, Mapping) or "folder_id" not in target:
             raise ValueError(f"{action} needs a target folder")
         if target["folder_id"] == plan["source_folder_id"]:
             raise ValueError("the target folder is the source folder")
+        wanted = {"delete": "deleteditems", "archive": "archive"}.get(action)
+        if action != "move" and target["well_known"] != wanted:
+            raise ValueError(f"{action}'s target is not the {wanted} folder")
+        if action == "move" and target["well_known"] in ("deleteditems", "archive"):
+            raise ValueError("a move to Deleted Items or Archive is a delete or an archive")
+        if target["well_known"] is not None and target["within"] is not None:
+            raise ValueError("a well-known folder is not inside a bin")
+        if action != "move" and target["within"] is not None:
+            raise ValueError(f"{action}'s target is not inside a bin")
     elif action == "categorize":
         if not isinstance(target, Mapping) or "category" not in target:
             raise ValueError("categorize needs a category")
@@ -319,9 +362,14 @@ def check(plan: Mapping[str, Any]) -> None:
     covered = count["covered"]
     if covered != len(ids) or not 1 <= covered <= plans.TIDY_MAX_MESSAGES:
         raise ValueError("count.covered is not the number of ids")
+    withheld = plan["read_receipts"]
+    if withheld and action not in READ_RECEIPT_ACTIONS:
+        raise ValueError("only mark_read and delete leave out read-receipt requests")
+    if covered + withheld > plans.TIDY_MAX_MESSAGES:
+        raise ValueError("the plan read more than 100 messages")
     total, remaining = count["total"], count["remaining"]
     if count["exact"]:
-        if total is None or total < covered or remaining != total - covered:
+        if total is None or total < covered + withheld or remaining != total - covered - withheld:
             raise ValueError("an exact count's total and remaining disagree")
         if count["total_display"] != f"{total:,}":
             raise ValueError("count.total_display is not the total")
@@ -344,6 +392,10 @@ def check(plan: Mapping[str, Any]) -> None:
     later = plan["from_now_on"]
     if later is not None:
         if "rule" in later:
+            if isinstance(target, Mapping) and (
+                target.get("within") is not None or target.get("well_known") == "junkemail"
+            ):
+                raise ValueError("a rule never moves new mail into a bin")
             if later["rule"] != rule_for(plan):
                 raise ValueError("the rule is not the one the selection and action give")
         elif later["override"] != override_for(selection, later["override"].get("was")):
@@ -354,6 +406,15 @@ def check(plan: Mapping[str, Any]) -> None:
 
 _CATEGORY_BEFORE, _CATEGORY_AFTER = "Add the category ", " to 100 messages"
 _PATH_PART = re.compile(r"(?<!/)/(?!/)")
+# The widest a path's top folder is shown before the rest is cut.
+_TOP_SHOWN = 24
+_WHERE = {
+    ("within", "deleteditems"): "That folder is inside Deleted Items",
+    ("within", "junkemail"): "That folder is inside Junk Email",
+    ("well_known", "junkemail"): "That folder is Junk Email",
+}
+_READ_RECEIPTS = "Left out: {n} asking for a read receipt, which could tell the sender"
+SAYS_LINES = 10
 
 
 def _room(before: str, after: str = "") -> int:
@@ -378,22 +439,36 @@ def check_category(name: str) -> str:
     return name
 
 
+def _from_left(text: str, room: int) -> str:
+    """``text`` cut to ``room`` columns, keeping its end, with "…" in front."""
+    while text and display_width("…" + text) > room:
+        text = text[1:]
+    return "…" + text
+
+
 def _path(path: str, before: str, after: str = "") -> str:
-    """A folder path that fits its line's slot, keeping its **end**: the folder itself
-    and the parents nearest it, so two folders that differ only at the end never read
-    the same ("…/Reviews/Q1", "…/Reviews/Q2"). The plan keeps the whole path."""
+    """A folder path that fits its line's slot.
+
+    It always keeps its **top** folder, which says where the folder lives (Deleted
+    Items, Junk Email, the Inbox: review M2), and as much of its **end** as fits, the
+    folder itself first, so two folders that differ only at the end never read the
+    same ("Inbox/…/Reviews/Q1", "Inbox/…/Reviews/Q2"). The plan keeps the whole path.
+    """
     room = _room(before, after)
     if display_width(path) <= room:
         return path
     parts = _PATH_PART.split(path)
-    for start in range(1, len(parts)):
-        tail = "…/" + "/".join(parts[start:])
-        if display_width(tail) <= room:
-            return tail
-    leaf = parts[-1]
-    while leaf and display_width("…" + leaf) > room:
-        leaf = leaf[1:]
-    return "…" + leaf
+    if len(parts) == 1:
+        return _from_left(path, room)
+    top = parts[0]
+    if display_width(top) > _TOP_SHOWN:
+        top = top[: _TOP_SHOWN - 1] + "…"
+    for start in range(2, len(parts)):
+        shown = f"{top}/…/" + "/".join(parts[start:])
+        if display_width(shown) <= room:
+            return shown
+    lead = f"{top}/"
+    return lead + _from_left(parts[-1], room - display_width(lead))
 
 
 def _messages(n: int) -> str:
@@ -422,14 +497,27 @@ def _action_line(plan: Mapping[str, Any]) -> str:
     }[action]
 
 
+def _where_lines(plan: Mapping[str, Any]) -> list[str]:
+    """A fixed line when a move's target is Junk Email or sits in a bin (review M2),
+    decided from the folder ids the plan tool walked, never from a display name."""
+    target = plan["target"]
+    if plan["action"] != "move" or not isinstance(target, Mapping):
+        return []
+    for key in ("within", "well_known"):
+        line = _WHERE.get((key, target.get(key)))
+        if line:
+            return [line]
+    return []
+
+
 def _which_line(plan: Mapping[str, Any]) -> str:
     count, path = plan["count"], plan["resolved"]["folder_path"]
-    covered = count["covered"]
-    if count["exact"] and count["total"] == covered:
-        before = f"Which: all {covered:,} matching in "
+    read = count["covered"] + plan["read_receipts"]
+    if count["exact"] and count["total"] == read:
+        before = f"Which: all {read:,} matching in "
     else:
-        shown = count["total_display"] if count["exact"] else f"{count['total'] or covered:,}+"
-        before = f"Which: the oldest {covered:,} of {shown} matching in "
+        shown = count["total_display"] if count["exact"] else f"{count['total'] or read:,}+"
+        before = f"Which: the oldest {read:,} of {shown} matching in "
     return slot_line(before, _path(path, before))
 
 
@@ -441,33 +529,41 @@ def _received_line(plan: Mapping[str, Any]) -> str:
 
 def _packed(openings: tuple[str, ...], parts: list[str]) -> tuple[list[str], list[str]]:
     """``parts`` joined by ", " into lines opened by each of ``openings`` in turn,
-    within 70 columns; returns the lines and the parts that did not fit."""
+    within 70 columns. A part that doesn't fit is passed over, not a stop (review S2):
+    returns the lines and the parts that fit nowhere."""
     lines: list[str] = []
     rest = list(parts)
     for opening in openings:
-        line = ""
-        while rest:
-            trial = f"{line}, {rest[0]}" if line else f"{opening}{rest[0]}"
-            if len(trial) > 70:
-                break
-            line = trial
-            rest.pop(0)
+        line, left = "", []
+        for part in rest:
+            trial = f"{line}, {part}" if line else f"{opening}{part}"
+            if display_width(trial) <= SAYS_MAX_WIDTH:
+                line = trial
+            else:
+                left.append(part)
+        rest = left
         if not line:
             break
         lines.append(line)
     return lines, rest
 
 
-def _sender_lines(plan: Mapping[str, Any]) -> list[str]:
+def _sender_lines(plan: Mapping[str, Any], room: int) -> list[str]:
+    """The top senders in at most ``room`` lines (2 or 3): one "From" line, one "Also
+    from" line when there is room, then the messages from senders not shown."""
     senders = plan["by_sender"]
+    covered = plan["count"]["covered"]
+    if not senders:
+        return ["From senders with no address Outlook can show"]
     parts = [f"{s['address']} ({s['count']:,})" for s in senders]
-    lines, rest = _packed(("From ", "Also from "), parts)
-    shown = len(senders) - len(rest)
-    others = plan["count"]["covered"] - sum(s["count"] for s in senders[:shown])
-    if others and shown:
-        lines.append(f"And {_messages(others)} from other senders")
-    elif others:
-        lines.append("From senders with no address Outlook can show")
+    openings = ("From ", "Also from ")[: room - 1]
+    lines, rest = _packed(openings, parts)
+    if not lines:
+        n = len(senders)
+        return [f"From {n} sender{'' if n == 1 else 's'} with an address too long to show here"]
+    shown = sum(s["count"] for s, part in zip(senders, parts, strict=True) if part not in rest)
+    if covered - shown:
+        lines.append(f"And {_messages(covered - shown)} from other senders")
     return lines
 
 
@@ -505,14 +601,18 @@ def _from_now_on_lines(plan: Mapping[str, Any]) -> list[str]:
 
 
 def summarize(plan: Mapping[str, Any]) -> list[str]:
-    """``says`` for a tidy plan: what keeps acting first, then what this run does."""
-    return [
-        *_from_now_on_lines(plan),
-        _action_line(plan),
-        _which_line(plan),
-        _received_line(plan),
-        *_sender_lines(plan),
-    ]
+    """``says`` for a tidy plan: what keeps acting first, then what this run does, where
+    a moved message lands when that is a bin, what was left out, and from whom."""
+    head = [*_from_now_on_lines(plan), _action_line(plan), *_where_lines(plan)]
+    if plan["read_receipts"]:
+        head.append(_READ_RECEIPTS.format(n=plan["read_receipts"]))
+    head += [_which_line(plan), _received_line(plan)]
+    # At most 8 lines come before the senders (a rule's 4, the action, read receipts,
+    # which and received; a rule never moves into a bin), so 2 or 3 remain for them.
+    room = min(3, SAYS_LINES - len(head))
+    if room < 2:
+        raise ValueError("this plan's summary would pass 10 lines")
+    return [*head, *_sender_lines(plan, room)]
 
 
 plans.register("tidy", plans.PlanKind(summarize=summarize, check=check, fields=TIDY_FIELDS))
@@ -559,13 +659,15 @@ def build_plan(
     scanned: int | None = None,
     from_now_on: str | None = None,
     override_was: str | None = None,
+    read_receipts: int = 0,
 ) -> dict:
-    """A tidy plan for ``rows``, the matching messages read oldest first (at most 100)."""
-    rows = sorted(rows, key=_received)[: plans.TIDY_MAX_MESSAGES]
+    """A tidy plan for ``rows``, the matching messages read oldest first (at most 100),
+    less ``read_receipts`` left out of them (review S5)."""
+    rows = sorted(rows, key=_received)[: plans.TIDY_MAX_MESSAGES - read_receipts]
     covered = len(rows)
     if exact:
         total_display = f"{total:,}"
-        remaining = (total or 0) - covered
+        remaining = (total or 0) - covered - read_receipts
     else:
         total_display = f"{total or covered:,}+" + (f" (scanned {scanned:,})" if scanned else "")
         remaining = None
@@ -590,6 +692,7 @@ def build_plan(
             "remaining": remaining,
         },
         "by_sender": by_sender(rows),
+        "read_receipts": read_receipts,
         "oldest": {"received": utc(_received(rows[0]))},
         "newest": {"received": utc(_received(rows[-1]))},
     }
@@ -609,21 +712,25 @@ def _quoted(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def clauses(selection: Mapping[str, Any], action: str) -> list[str]:
+def clauses(selection: Mapping[str, Any], action: str, *, membership: bool = False) -> list[str]:
     """The selection's ``$filter`` clauses after the dates: the same at plan time and at
     carry-out, so the membership listing asks for what the plan selected.
 
     Addresses go out OR'd only without a domain: a domain can't be a ``$filter``, and
-    the two are OR'd, so a scan matches both here instead.
+    the two are OR'd, so a scan matches both here instead. For the membership listing
+    the clause that is the action's own effect is left out (read state for mark_read and
+    mark_unread, the flag for unflag): a message that already changed is still in the
+    folder, and is `already_so`, not `gone` (review N1).
     """
+    own_effect = membership and action in ("mark_read", "mark_unread", "unflag")
     found = []
     addresses = [validate_email(a) for a in selection["from"]]
     if addresses and not selection["from_domain"]:
         terms = [f"from/emailAddress/address eq {_quoted(a)}" for a in addresses]
         found.append(terms[0] if len(terms) == 1 else "(" + " or ".join(terms) + ")")
-    if selection["unread"] is not None:
+    if selection["unread"] is not None and not (own_effect and action != "unflag"):
         found.append(f"isRead eq {'false' if selection['unread'] else 'true'}")
-    if action == "unflag":
+    if action == "unflag" and not own_effect:
         found.append("flag/flagStatus eq 'flagged'")
     return found
 
@@ -649,7 +756,7 @@ def membership_filter(plan: Mapping[str, Any]) -> str:
         f"receivedDateTime ge {plan['oldest']['received']}",
         f"receivedDateTime lt {utc(newest)}",
     ]
-    return " and ".join(window + clauses(plan["selection"], plan["action"]))
+    return " and ".join(window + clauses(plan["selection"], plan["action"], membership=True))
 
 
 def matches_sender(row: Mapping[str, Any], selection: Mapping[str, Any]) -> bool:
@@ -723,6 +830,12 @@ def selection_from(
     newer = _instant(newer_than, "newer_than", zone, now)
     if older is not None and newer is not None and newer >= older:
         raise ValueError("newer_than must be earlier than older_than.")
+    if older is not None and older > utc(now):
+        # "+30d" for "30d" would select everything received so far (review N7).
+        raise ValueError(
+            f"older_than {older_than!r} is in the future. For mail older than 30 days, "
+            "pass 30d (no +)."
+        )
     if unread is None and action in ("mark_read", "mark_unread"):
         # Only mail that would change is selected, so the count is what will change.
         unread = action == "mark_read"
@@ -745,23 +858,48 @@ def _shown_name(name: object) -> str:
     return folder_path_part(" ".join(text.split()) or "(no name)")
 
 
-async def _folder(graph: IntentGraph, ref: str, root_id: str) -> dict:
-    """A folder's id and its path from the top, ``Inbox/Travel`` ("/" in a name as "//")."""
+async def well_known_ids(graph: IntentGraph) -> dict[str, str]:
+    """The ids of the folders tidy knows by name (``WELL_KNOWN_READ``), in one ``$batch``:
+    a folder is recognised by its id, never by its display name (review M2). A folder
+    the mailbox lacks (an Archive never made) is left out."""
+    urls = [f"/me/mailFolders/{name}?$select=id" for name in WELL_KNOWN_READ]
+    found: dict[str, str] = {}
+    for name, reply in zip(WELL_KNOWN_READ, await graph.batch(urls, ids=False), strict=True):
+        body = reply.get("body") if isinstance(reply.get("body"), Mapping) else {}
+        if reply.get("status") == 200 and isinstance(body.get("id"), str):
+            found[name] = shapes.check_id(body["id"], f"{name} id")
+    if "msgfolderroot" not in found:
+        raise GraphAPIError(0, "NoRootFolder", "The mailbox's folder tree could not be read.")
+    return found
+
+
+async def read_folder(graph: IntentGraph, ref: str, known: Mapping[str, str]) -> dict:
+    """A folder as a plan names it: its id; its path from the top (``Inbox/Travel``, "/"
+    in a name as "//"); ``well_known``, the name of the well-known folder it is, if any;
+    and ``within``, the bin it sits below (``deleteditems`` or ``junkemail``), if any.
+    The last two come from the folder ids walked, never from a display name."""
     select = {"$select": "id,displayName,parentFolderId"}
-    row = await graph.get(f"/me/mailFolders/{ref}", select, ids=False)
+    row = await graph.get(f"/me/mailFolders/{quote(ref, safe='')}", select, ids=False)
     folder_id = shapes.check_id(row.get("id"), "folder id")
     names = [_shown_name(row.get("displayName"))]
+    above_ids: list[str] = []
     parent = row.get("parentFolderId")
     for _ in range(FOLDER_DEPTH_MAX):
-        if not isinstance(parent, str) or parent == root_id:
+        if not isinstance(parent, str) or parent == known["msgfolderroot"]:
             break
-        above = await graph.get(f"/me/mailFolders/{shapes.check_id(parent)}", select, ids=False)
+        parent = shapes.check_id(parent, "parent folder id")
+        above_ids.append(parent)
+        above = await graph.get(f"/me/mailFolders/{quote(parent, safe='')}", select, ids=False)
         names.insert(0, _shown_name(above.get("displayName")))
         parent = above.get("parentFolderId")
     else:
         names.insert(0, "…")
     path = shapes.check_plain("/".join(names)[:1_024], "folder path")
-    return {"folder_id": folder_id, "folder_path": path}
+    well_known = next(
+        (n for n, i in known.items() if i == folder_id and n != "msgfolderroot"), None
+    )
+    within = next((b for b in BINS if known.get(b) in above_ids), None)
+    return {"folder_id": folder_id, "folder_path": path, "well_known": well_known, "within": within}
 
 
 async def _listing(
@@ -818,6 +956,76 @@ async def _override_was(graph: IntentGraph, address: str) -> str | None:
     return None
 
 
+_OUTBOX = (
+    "Tidy leaves Outbox alone: moving mail into it can send it, and out of it can stop a "
+    "send. Use the draft tools for mail waiting there."
+)
+_BIN_NAMES = {"deleteditems": "Deleted Items", "junkemail": "Junk Email"}
+
+
+def _bare(ref: object) -> bool:
+    """A folder named only by its own name: not a path, a well-known name or an id."""
+    text = str(ref or "").strip()
+    return (
+        "/" not in text
+        and text.lower().replace(" ", "") not in WELL_KNOWN_FOLDERS
+        and not _looks_like_graph_id(text)
+    )
+
+
+def check_target(
+    action: str,
+    to: object,
+    target: Mapping[str, Any],
+    source: Mapping[str, Any],
+    from_now_on: str | None,
+) -> None:
+    """Refuse a target the summary could not make plain (review M2, N6, N8).
+
+    Deleted Items itself is a delete, Archive an archive; Outbox is never a target; a
+    folder below Deleted Items or Junk Email is taken only when named by its whole path
+    (a bare name finds it when no live folder has that name), and never for a rule.
+    """
+    if target["folder_id"] == source["folder_id"]:
+        raise ValueError("The messages are already in that folder.")
+    if target["well_known"] == "outbox":
+        raise ValueError(_OUTBOX)
+    if action == "move" and target["well_known"] == "deleteditems":
+        raise ValueError('Moving mail to Deleted Items is a delete: use action="delete".')
+    if action == "move" and target["well_known"] == "archive":
+        raise ValueError('Moving mail to Archive is an archive: use action="archive".')
+    bin_ = target["within"]
+    if bin_ is not None and _bare(to):
+        raise ValueError(
+            f"{str(to).strip()[:60]!r} is a folder inside {_BIN_NAMES[bin_]}. If that is the "
+            f"folder meant, name its whole path: {target['folder_path'][:200]}."
+        )
+    if from_now_on == "rule" and (bin_ is not None or target["well_known"] == "junkemail"):
+        raise ValueError(
+            "A rule never moves new mail into Deleted Items or Junk Email. Leave from_now_on "
+            'out, or use action="delete" for a rule that deletes.'
+        )
+
+
+def left_out(rows: list[Mapping[str, Any]], action: str) -> tuple[list[dict], int]:
+    """The oldest 100 rows, less the unread ones that ask for a read receipt when the
+    action could answer one (mark_read, or deleting unread mail), and how many those were.
+
+    Unproven either way: whether Graph's mark-read or move sends a read receipt, or a
+    "deleted without being read" notice, on a personal mailbox. Until a two-account live
+    probe settles it, such mail is left out and the summary says so (review S5).
+    """
+    first = sorted(rows, key=_received)[: plans.TIDY_MAX_MESSAGES]
+    if action not in READ_RECEIPT_ACTIONS:
+        return [dict(r) for r in first], 0
+    kept = [
+        dict(r)
+        for r in first
+        if not (r.get("isReadReceiptRequested") is True and r.get("isRead") is False)
+    ]
+    return kept, len(first) - len(kept)
+
+
 # ── The tool ──────────────────────────────────────────────────────────────
 
 
@@ -828,15 +1036,24 @@ def _preview(plan: Mapping[str, Any]) -> dict:
 
 
 def _message_items(rows: list[Mapping[str, Any]]) -> list[dict]:
+    """The planned messages by number, the number ``skip`` takes. A sender's address is
+    shown as ``from`` only when it is an address; anything else is someone else's text,
+    under ``others_wrote.address_text`` (§1.3, review M1)."""
     items = []
     for n, row in enumerate(sorted(rows, key=_received)[: plans.TIDY_MAX_MESSAGES], 1):
         address, _ = sender_of(dict(row))
+        shown, raw = None, None
+        if address:
+            try:
+                shown = validate_email(address)
+            except ValueError:
+                raw = address
         items.append(
             {
                 "n": n,
-                "from": address.lower() if address else None,
+                "from": shown,
                 "received": utc(_received(row)),
-                "others_wrote": others_wrote(subject=row.get("subject")),
+                "others_wrote": others_wrote(subject=row.get("subject"), address_text=raw),
             }
         )
     return items
@@ -909,20 +1126,21 @@ async def plan_tidy(
     async with IntentGraph(graph_client.credential, spent) as graph:
         sdk = counted(graph_client.sdk_client, spent, graph.limiter)
         try:
-            root = await graph.get(f"/me/mailFolders/{_ROOT}", {"$select": "id"}, ids=False)
-            root_id = shapes.check_id(root.get("id"), "root folder id")
-            source = await _folder(graph, await resolve_folder_id(sdk, folder), root_id)
+            known = await well_known_ids(graph)
+            source = await read_folder(graph, await resolve_folder_id(sdk, folder), known)
+            if source["well_known"] == "outbox":
+                raise ValueError(_OUTBOX)
             target: dict | None = None
             if action in MOVES:
                 ref = _WELL_KNOWN_TARGET.get(action) or await resolve_folder_id(sdk, str(to))
-                target = await _folder(graph, ref, root_id)
-                if target["folder_id"] == source["folder_id"]:
-                    raise ValueError("The messages are already in that folder.")
+                target = await read_folder(graph, ref, known)
+                check_target(action, to, target, source, from_now_on)
             elif category is not None:
                 target = {"category": category}
             rows, total, exact, scanned = await _listing(
                 graph, source["folder_id"], selection, action, as_of
             )
+            rows, withheld = left_out(rows, action)
             was = None
             if from_now_on == "other" and rows:
                 was = await _override_was(graph, selection["from"][0])
@@ -942,6 +1160,8 @@ async def plan_tidy(
         "from_now_on": from_now_on,
         "zone": zone,
     }
+    if withheld:
+        understood["read_receipts_left_out"] = withheld
     items = _message_items(rows)
     if not rows:
         env = build_envelope(
@@ -971,6 +1191,7 @@ async def plan_tidy(
         scanned=scanned,
         from_now_on=from_now_on,
         override_was=was,
+        read_receipts=withheld,
     )
     blocked = plans.blocked_for(config, plan)
     messages = section(

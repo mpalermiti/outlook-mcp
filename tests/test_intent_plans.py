@@ -670,7 +670,10 @@ def test_no_new_action_starts_after_45_seconds():
 
 
 def test_act_ceilings():
-    assert plans.act_ceiling(make("tidy", ids=[f"AAMkM{n}" for n in range(100)])) == 104
+    # A tidy archive also reads its target folder again (review S1): 12 more.
+    assert plans.act_ceiling(make("tidy", ids=[f"AAMkM{n}" for n in range(100)])) == 116
+    tidy_read = make("tidy", ids=[f"AAMkM{n}" for n in range(100)], action="mark_read")
+    assert plans.act_ceiling(tidy_read) == 104
     assert plans.act_ceiling(make("clear_time", [clear_item(n=n) for n in range(20)])) == 42
 
 

@@ -215,6 +215,25 @@ async def _membership(graph: IntentGraph, plan: Mapping[str, Any]) -> tuple[dict
     return listed, False
 
 
+async def _check_target(graph: IntentGraph, plan: Mapping[str, Any]) -> None:
+    """§5.11's last row: read the target folder again before the first write, and refuse
+    (``plan_changed``) if it is gone, renamed or moved, into Deleted Items say, since the
+    plan was made: the summary named it where it was (review S1)."""
+    try:
+        known = await tidy.well_known_ids(graph)
+        now = await tidy.read_folder(graph, plan["target"]["folder_id"], known)
+    except GraphAPIError as error:
+        if error.status_code == 404:
+            raise PlanRefusedError("plan_changed", changes=_TARGET_GONE) from None
+        raise
+    if now != plan["target"]:
+        raise PlanRefusedError("plan_changed", changes=_TARGET_MOVED)
+
+
+_TARGET_GONE = "the folder this plan moves mail to is gone"
+_TARGET_MOVED = "the folder this plan moves mail to was renamed, moved or deleted"
+
+
 def _graph_code(reply: Mapping[str, Any]) -> tuple[str | None, str | None]:
     body = reply.get("body") if isinstance(reply.get("body"), Mapping) else {}
     error = body.get("error") if isinstance(body.get("error"), Mapping) else {}
@@ -244,6 +263,8 @@ async def run_tidy(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
             result(index, "skipped_by_request")
     todo = claim.todo()
     if todo:
+        if action in tidy.MOVES:
+            await _check_target(graph, plan)
         listed, whole = await _membership(graph, plan)
         # Live state can't widen a tidy plan's route, but the check runs for every type.
         claim.check_live_route({})
@@ -268,6 +289,31 @@ async def run_tidy(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
                 continue
             work.append((index, row, op))
         stopped = False
+
+        def record(index: int, op: Any, reply: Mapping[str, Any]) -> bool:
+            """One write's answer, into the store and the results; True to stop the run."""
+            status = reply.get("status") if isinstance(reply.get("status"), int) else 0
+            code, message = _graph_code(reply)
+            if 200 <= status < 300:
+                done_op = op if op is not None else _op_after(plan, reply)
+                claim.done(index, [done_op] if done_op is not None else [])
+                result(index, "done", None if done_op else "not_in_receipt")
+            elif status == 404:
+                claim.failed(index)
+                result(index, "gone", code or "not_found", message)
+            elif 400 <= status < 500:
+                # Definite: nothing ran (a 429 here is one the deadline left no time to
+                # wait for). A rerun takes it.
+                claim.failed(index)
+                result(index, "failed", code, message)
+                # A 401 or 403 stops the run (§5.10 step 6).
+                return status in (401, 403)
+            else:
+                # A 5xx or no answer: it may have happened. It stays in flight, so a rerun
+                # reports it and never writes it again (review S4: nothing replays it).
+                result(index, "unknown_outcome", code or "no_answer", message)
+            return False
+
         for first in range(0, len(work), MAX_BATCH):
             chunk = work[first : first + MAX_BATCH]
             if stopped or not deadline.may_start():
@@ -277,12 +323,36 @@ async def run_tidy(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
             for index, _, _ in chunk:
                 claim.start(index)
             writes = [_write_for(plan, ids[index], row) for index, row, _ in chunk]
+            answered: set[int] = set()
+
+            def on_reply(n: int, reply: dict, final: bool, chunk=chunk, answered=answered):
+                # Recorded as each reply arrives, before any wait for a throttled write, so
+                # a call cancelled while waiting keeps every write that ran (review S3).
+                nonlocal stopped
+                index, _, op = chunk[n]
+                if not final:
+                    claim.failed(index)  # a 429 ran nothing; it is sent again
+                    return
+                answered.add(n)
+                stopped = record(index, op, reply) or stopped
+
+            def on_resend(ns: list[int], chunk=chunk):
+                for n in ns:
+                    claim.start(chunk[n][0])
+
             try:
-                replies = await graph.batch_write(writes)
+                await graph.batch_write(
+                    writes,
+                    may_wait=lambda seconds: seconds < deadline.left(),
+                    on_reply=on_reply,
+                    on_resend=on_resend,
+                )
             except GraphAPIError as error:
                 # The whole envelope failed. A 4xx ran nothing; anything else may have.
                 definite = 400 <= error.status_code < 500
-                for index, _, _ in chunk:
+                for n, (index, _, _) in enumerate(chunk):
+                    if n in answered:
+                        continue
                     if definite:
                         claim.failed(index)
                         result(index, "failed", error.error_code, error.message)
@@ -292,29 +362,11 @@ async def run_tidy(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
                 continue
             except httpx.HTTPError as error:
                 # No answer (a timeout, a dropped connection): any of it may have run.
-                for index, _, _ in chunk:
-                    result(index, "unknown_outcome", "no_answer", type(error).__name__)
+                for n, (index, _, _) in enumerate(chunk):
+                    if n not in answered:
+                        result(index, "unknown_outcome", "no_answer", type(error).__name__)
                 stopped = True
                 continue
-            for (index, _, op), reply in zip(chunk, replies, strict=True):
-                status = reply.get("status") if isinstance(reply.get("status"), int) else 0
-                code, message = _graph_code(reply)
-                if 200 <= status < 300:
-                    done_op = op if op is not None else _op_after(plan, reply)
-                    claim.done(index, [done_op] if done_op is not None else [])
-                    result(index, "done", None if done_op else "not_in_receipt")
-                elif status == 404:
-                    claim.failed(index)
-                    result(index, "gone", code or "not_found", message)
-                elif 400 <= status < 500:
-                    claim.failed(index)
-                    result(index, "failed", code, message)
-                    # A 401 or 403 stops the run (§5.10 step 6).
-                    stopped = stopped or status in (401, 403)
-                else:
-                    # A 5xx or no answer: it may have happened. It stays in flight, so a
-                    # rerun reports it and never writes it again.
-                    result(index, "unknown_outcome", code or "no_answer", message)
     return [results[index] for index in range(len(ids))]
 
 

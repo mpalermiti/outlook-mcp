@@ -141,14 +141,15 @@ async def test_an_archive_moves_every_message_and_returns_a_sealed_receipt(box, 
     assert [i["index"] for i in result["items"]] == [1, 2, 3]
     assert in_folder(box, ARCHIVE) == {"AAMkMsg000", "AAMkMsg001", "AAMkMsg002"}
     # One membership listing, then one batch of three moves.
-    (listing,) = [s for s in box.graph.operations if s.method == "GET"]
+    (listing,) = [s for s in box.graph.operations if s.path.endswith("/messages")]
     assert listing.path == f"/me/mailFolders/{INBOX}/messages"
     assert listing.params["$select"] == "id,isRead,categories,flag"
     assert listing.params["$top"] == "1000"
     assert listing.params["$filter"].startswith("receivedDateTime ge 2026-11-03T")
     assert {(s.method, s.body["destinationId"]) for s in writes(box)} == {("POST", ARCHIVE)}
     assert all(s.in_batch for s in writes(box))
-    assert result["graph_requests"] == 4
+    # The listing, the target read again (5 well-known ids, the folder), three moves.
+    assert result["graph_requests"] == 1 + 6 + 3
     verified = receipts.validate_receipt(result["receipt"], account=ACCOUNT)
     ops = receipts.expand(verified)
     assert [(op["op"], op["from"], op["to"]) for op in ops] == [("moved", INBOX, ARCHIVE)] * 3
@@ -233,8 +234,9 @@ async def test_writes_go_in_batches_of_twenty(box, plan_store):
     result = await run(box, plan_store, env)
     assert result["outcome"] == "carried_out"
     envelopes = [s for s in box.graph.seen if s.path == "/$batch" and not s.in_batch]
-    assert [len(e.body["requests"]) for e in envelopes] == [20, 20, 5]
-    assert result["graph_requests"] == 1 + 45
+    writes_ = [e for e in envelopes if e.body["requests"][0]["method"] == "POST"]
+    assert [len(e.body["requests"]) for e in writes_] == [20, 20, 5]
+    assert result["graph_requests"] == 1 + 6 + 45
 
 
 # ── Refusals: nothing written, the plan left as it was ────────────────────

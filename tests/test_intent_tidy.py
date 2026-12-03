@@ -126,7 +126,9 @@ async def test_the_filter_mode_query_is_exact(box, plan_store):
     assert listing.params["$orderby"] == "receivedDateTime asc"
     assert listing.params["$top"] == "100"
     assert listing.params["$count"] == "true"
-    assert listing.params["$select"] == "id,from,receivedDateTime,subject"
+    assert listing.params["$select"] == (
+        "id,from,receivedDateTime,subject,isRead,isReadReceiptRequested"
+    )
     assert "immutableid" in listing.headers["prefer"].lower()
 
 
@@ -393,7 +395,12 @@ async def test_a_folder_path_is_read_from_the_top(box, plan_store):
     box.messages = [message(0, folder=RECEIPTS)]
     env = await plan(box, plan_store, folder="Inbox/Receipts", action="delete")
     assert env["plan"]["resolved"]["folder_path"] == "Inbox/Receipts"
-    assert env["plan"]["target"] == {"folder_id": DELETED, "folder_path": "Deleted Items"}
+    assert env["plan"]["target"] == {
+        "folder_id": DELETED,
+        "folder_path": "Deleted Items",
+        "well_known": "deleteditems",
+        "within": None,
+    }
     reads = [s.path for s in box.graph.operations if s.path.startswith("/me/mailFolders/")]
     assert "/me/mailFolders/msgfolderroot" in reads
 
@@ -483,8 +490,10 @@ def test_the_membership_window_ends_a_second_past_the_newest_planned_message():
     }
     assert tidy.membership_filter(plan) == (
         "receivedDateTime ge 2026-12-01T00:00:00Z and receivedDateTime lt 2026-12-03T17:00:01Z"
-        " and from/emailAddress/address eq 'a@example.com' and isRead eq false"
+        " and from/emailAddress/address eq 'a@example.com'"
     )
+    # mark_read's own effect is left out of the carry-out listing: a message read since
+    # is still in the folder, and `already_so` (review N1).
 
 
 @pytest.mark.parametrize(
@@ -521,7 +530,7 @@ async def test_a_long_folder_path_is_shown_by_its_end(box, plan_store):
     first, second = one["plan"]["says"][0], two["plan"]["says"][0]
     assert first != second
     assert first.endswith("/Q1»") and second.endswith("/Q2»")
-    assert "«…/" in first
+    assert "«Inbox/…/" in first  # the top folder stays (review M2)
     assert says.check_says([first, second]) == [first, second]
     # The whole path is still in the plan.
     assert one["plan"]["target"]["folder_path"].startswith("Inbox/Projects for the client")

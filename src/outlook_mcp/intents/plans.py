@@ -778,9 +778,22 @@ class ActDeadline:
     def may_start(self) -> bool:
         return self._clock() < self._ends
 
+    def left(self) -> float:
+        """Seconds until no new batch may start: what a throttled write may wait."""
+        return max(0.0, self._ends - self._clock())
+
+
+# A tidy move reads its target folder again before writing (§5.11, review S1): the
+# well-known folders' ids (5, one $batch) and the folder with its parents (at most 7).
+TIDY_TARGET_READS = 12
+_TIDY_MOVES = frozenset({"archive", "move", "delete"})
+
 
 def act_ceiling(plan: Mapping[str, Any]) -> int:
-    """Counted Graph requests a carry-out may make (§1.8): tidy 2 + items + 2; the
-    others 2 per item + 2."""
+    """Counted Graph requests a carry-out may make (§1.8): tidy 2 + items + 2, plus the
+    target folder's reads for a move; the others 2 per item + 2."""
     count = item_count(plan)
-    return 4 + count if plan["type"] == "tidy" else 2 + 2 * count
+    if plan["type"] == "tidy":
+        reads = TIDY_TARGET_READS if plan.get("action") in _TIDY_MOVES else 0
+        return 4 + count + reads
+    return 2 + 2 * count

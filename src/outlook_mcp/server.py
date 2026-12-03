@@ -2457,6 +2457,7 @@ async def outlook_brief(
 
 
 @mcp.tool()
+@_compact_answer
 @_wrap_tool_errors
 async def outlook_tidy(
     ctx: Context,
@@ -2493,6 +2494,7 @@ async def outlook_tidy(
 
 
 @mcp.tool()
+@_compact_answer
 @_wrap_tool_errors
 async def outlook_carry_out(
     ctx: Context,
@@ -2500,7 +2502,7 @@ async def outlook_carry_out(
     plan_id: str,
     skip: list[int] | None = None,
 ) -> dict:
-    """Do an approved plan exactly: pass its `says` unchanged as summary.
+    """Do a plan the person approved: pass its `says` unchanged as summary.
     Changes only your own mailbox. skip: item numbers to leave out."""
     return await intent_act.carry_out(
         _get_graph_client(ctx),
