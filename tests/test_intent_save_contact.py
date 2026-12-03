@@ -16,10 +16,11 @@ from datetime import datetime, timezone
 import pytest
 
 from outlook_mcp.config import Config
+from outlook_mcp.errors import ReceiptError
 from outlook_mcp.intents import ids, receipts, transport
 from outlook_mcp.intents.ids import IdFamily
 from outlook_mcp.intents.save_contact import save_contact
-from tests.intent_fakes import ME, FakeGraph, Mailbox, addr, contact
+from tests.intent_fakes import ME, FakeGraph, Mailbox, addr, auth_header, contact, letter
 
 NOW = datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc)
 MESSAGE = "AAMkAD" + "m" * 40
@@ -232,8 +233,124 @@ async def test_it_stays_within_its_ceiling(fake):
 
 
 @pytest.mark.asyncio
-async def test_a_reply_without_an_etag_still_answers_done(fake):
+async def test_a_reply_without_an_etag_answers_done_and_says_why_there_is_no_receipt(fake):
+    """The PATCH happened, so the answer is `done`; a receipt needs the etag Graph
+    gives the changed contact, and the answer says it has none rather than going quiet."""
     fake.on(r"/me/contacts/([^/]+)", lambda seen, m: {"id": SAM}, "PATCH")
     env = await run(fake, person="sam@example.com", fields={"company": "New Co"})
     assert env["outcome"] == "done"
     assert env["sections"][0]["items"][0]["contact_id"] == SAM
+    assert env["receipt"] is None
+    assert "etag" in env["understood"]["no_receipt"]
+
+
+# ── The review of #298 ────────────────────────────────────────────────────
+
+SPOOF = "AAMkAD" + "v" * 40
+
+
+def sam_row(fake) -> dict:
+    return fake.box.contacts[0]
+
+
+def from_message(fake, sender: str, name: str, *, headers=None) -> None:
+    row = {
+        "id": SPOOF,
+        "subject": "Hello",
+        "from": addr(sender, name),
+        "receivedDateTime": "2026-12-01T10:00:00Z",
+        "parentFolderId": "inbox-id",
+    }
+    if headers is not None:
+        row["internetMessageHeaders"] = headers
+    fake.box.received.append(row)
+
+
+@pytest.mark.asyncio
+async def test_m1_changing_a_stored_birthday_keeps_its_receipt(fake):
+    """Graph stores a birthday as a date-time (20 characters); the receipt keeps the
+    date, which is all a birthday holds."""
+    sam_row(fake)["birthday"] = "1980-02-03T11:59:00Z"
+    env = await run(fake, person="sam@example.com", fields={"birthday": "1990-05-01"})
+    (sent,) = writes(fake)
+    assert sent.body == {"birthday": "1990-05-01T11:59:00Z"}
+    assert env["receipt"] is not None
+    (op,) = receipts.expand(receipts.validate_receipt(env["receipt"], account=ME))
+    assert op["was"] == {"others_wrote": {"birthday": "1980-02-03"}}
+    assert env["sections"][0]["items"][0]["before"] == {"others_wrote": {"birthday": "1980-02-03"}}
+
+
+@pytest.mark.asyncio
+async def test_m1_a_change_whose_receipt_cannot_be_made_is_not_written(fake):
+    """A write never goes out without its receipt: notes longer than a receipt keeps
+    are refused before the PATCH, saying why."""
+    sam_row(fake)["personalNotes"] = "n" * 20_001
+    with pytest.raises(ReceiptError) as refused:
+        await run(fake, person="sam@example.com", fields={"notes": "short"})
+    assert refused.value.code == "receipt_unmade"
+    assert "Nothing was written" in str(refused.value)
+    assert writes(fake) == []
+
+
+@pytest.mark.asyncio
+async def test_n_a_contact_read_without_its_etag_is_not_changed(fake):
+    """Without the version it read, the PATCH can't be pinned with If-Match."""
+    sam_row(fake).pop("@odata.etag")
+    with pytest.raises(ValueError, match="version"):
+        await run(fake, person="sam@example.com", fields={"company": "New Co"})
+    assert writes(fake) == []
+
+
+@pytest.mark.asyncio
+async def test_s5_replacing_business_phones_shows_every_number_it_replaces(fake):
+    sam_row(fake)["businessPhones"] = ["+1 555 0199", "+1 555 0200"]
+    env = await run(fake, person="sam@example.com", fields={"business_phone": "+1 555 0300"})
+    (sent,) = writes(fake)
+    assert sent.body == {"businessPhones": ["+1 555 0300"]}
+    item = env["sections"][0]["items"][0]
+    assert item["before"] == {"others_wrote": {"business_phone": "+1 555 0199, +1 555 0200"}}
+    assert item["after"] == {"agent_wrote": {"business_phone": "+1 555 0300"}}
+
+
+@pytest.mark.asyncio
+async def test_s2_a_senders_name_that_fails_the_checks_is_not_saved_and_is_warned_of(fake):
+    """The sender chose that name. One that hides another address, a bidi override or
+    400 characters of filler is left out of the contact, and the answer says why."""
+    from_message(fake, "pat@evil.example", "Sam Jones <sam@example.com>\u202e" + "x" * 400)
+    env = await run(fake, from_message_id=SPOOF)
+    (sent,) = writes(fake)
+    assert sent.body == {"emailAddresses": [{"address": "pat@evil.example"}]}
+    item = env["sections"][0]["items"][0]
+    assert "name_contains_other_address" in [w["code"] for w in item["warnings"]]
+    assert env["understood"]["sender_name_kept"] is False
+
+
+@pytest.mark.asyncio
+async def test_s2_a_senders_name_like_someone_you_write_to_is_warned_of_and_not_saved(fake):
+    fake.box.sent = [letter([("sam.jones@example.com", "Sam Jones")])]
+    from_message(fake, "s.jones@freemail.example", "Sam Jones")
+    env = await run(fake, from_message_id=SPOOF)
+    (sent,) = writes(fake)
+    assert sent.body == {"emailAddresses": [{"address": "s.jones@freemail.example"}]}
+    codes = [w["code"] for w in env["sections"][0]["items"][0]["warnings"]]
+    assert "lookalike_name" in codes
+    assert env["understood"]["sender_name_kept"] is False
+
+
+@pytest.mark.asyncio
+async def test_s2_a_sender_whose_check_failed_is_saved_with_the_warning(fake):
+    """An exact reference is acted on, and the warning travels (§2.5)."""
+    from_message(fake, "pat@lee.example", "Pat Lee", headers=auth_header("fail", "lee.example"))
+    env = await run(fake, from_message_id=SPOOF)
+    assert writes(fake)[0].body["givenName"] == "Pat"
+    codes = [w["code"] for w in env["sections"][0]["items"][0]["warnings"]]
+    assert "sender_failed" in codes
+    assert env["understood"]["sender_name_kept"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_message_from_you_is_not_saved_as_a_contact(fake):
+    from_message(fake, ME, "Me")
+    with pytest.raises(ValueError, match="from you"):
+        await run(fake, from_message_id=SPOOF)
+    assert writes(fake) == []

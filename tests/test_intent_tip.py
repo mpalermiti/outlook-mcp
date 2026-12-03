@@ -106,9 +106,7 @@ def test_tips_are_on_for_a_classic_install():
     }
     for tool, newer in LIVE.items():
         assert tool in _classic_loaded(), tool
-        assert toolsets.tip_for(tool, _classic_loaded()) == toolsets.TIP_TEXT.format(
-            intent_tool=newer
-        )
+        assert toolsets.tip_for(tool, _classic_loaded()) == toolsets.tip_text(tool, newer)
     for tool in set(toolsets.TIP_MAP) - set(LIVE):
         assert toolsets.tip_for(tool, _classic_loaded()) is None, tool
 
@@ -121,8 +119,33 @@ def test_a_send_names_compose_only_once_there_is_a_send_to_go_with_it():
         assert toolsets.TIP_WAITS_FOR[tool] == ("outlook_send",)
         assert toolsets.tip_for(tool, _classic_loaded()) is None, tool
     # A draft is compose's job already.
-    assert toolsets.tip_for("outlook_create_draft", _classic_loaded()) == toolsets.TIP_TEXT.format(
-        intent_tool="outlook_compose"
+    assert "(outlook_compose)" in toolsets.tip_for("outlook_create_draft", _classic_loaded())
+
+
+# Review of #298, S3: "can do this in fewer calls" is the read tools' claim, and true of
+# them. For the private tools it isn't: follow_up needs a date and can't unflag,
+# save_contact can't change addresses or categories, compose has no HTML, importance
+# or files. Each says what its newer tool does instead.
+SAYS = {
+    "outlook_flag_message": "can flag mail to follow up by a date",
+    "outlook_create_draft": "can write drafts to people by name",
+    "outlook_create_task": "can add up to ten tasks in one call",
+    "outlook_create_contact": "can save a contact, updating one with that address",
+    "outlook_update_contact": "can update a contact by its address",
+}
+
+
+def test_s3_a_private_tools_tip_says_only_what_that_tool_does():
+    assert toolsets.TIP_SAYS == SAYS
+    for tool, says in SAYS.items():
+        tip = toolsets.tip_for(tool, _classic_loaded())
+        assert tip is not None, tool
+        assert "fewer calls" not in tip, tool
+        assert f"{says} ({toolsets.TIP_MAP[tool]})" in tip, tool
+        assert len(tip) < 300 and LEAVE_IT in tip, tool
+    # The read tools keep the sentence the owner approved, byte for byte.
+    assert toolsets.tip_for("outlook_list_inbox", _classic_loaded()) == toolsets.TIP_TEXT.format(
+        intent_tool="outlook_catch_up"
     )
 
 

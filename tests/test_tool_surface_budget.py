@@ -520,6 +520,10 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # intents is 80 / 12,822; `intents` alone 18 / 2,821; all groups 87 / 13,977. Raised
 # from 970, 12,290 and 2,190, by these four, with ~1% headroom. The instructions are
 # unchanged: 2,030 / 3,796 / 3,999 characters.
+# After the review of #298, follow_up's and capture_task's descriptions say what `thread`
+# and `reminder` do (+7, +4) and save_contact's drops "never a duplicate" (+1): the four
+# are 656 (164 each), the nine 1,629; default + intents 80 / 12,835; `intents` alone
+# 18 / 2,833; all groups 87 / 13,990. No raise.
 INTENT_TOOLS_CEILING = 1_635
 INTENTS_SELECTION_CEILING = 12_950
 

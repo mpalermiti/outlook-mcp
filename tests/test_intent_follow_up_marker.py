@@ -32,14 +32,23 @@ CONVERSATION = "AAQkAD" + "c" * 40
 NOT_FLAGGED = {"flagStatus": "notFlagged"}
 
 
-def message(message_id: str, *, flag=None, when="2026-12-01T10:00:00Z", draft=False) -> dict:
+def message(
+    message_id: str,
+    *,
+    flag=None,
+    when="2026-12-01T10:00:00Z",
+    draft=False,
+    folder="inbox-id",
+    sender="sam@example.com",
+) -> dict:
     return {
         "id": message_id,
         "conversationId": CONVERSATION,
         "subject": "Budget {marker}",
-        "from": addr("sam@example.com", "Sam"),
+        "from": addr(sender, "Sam {marker}"),
         "receivedDateTime": when,
         "isDraft": draft,
+        "parentFolderId": folder,
         "flag": flag or dict(NOT_FLAGGED),
     }
 
@@ -55,7 +64,8 @@ def fake(monkeypatch):
         DRAFT: message(DRAFT, when="2026-12-03T10:00:00Z", draft=True),
     }
     graph.rows = rows
-    Mailbox(received=list(rows.values())).install(graph)
+    graph.box = Mailbox(received=list(rows.values()))
+    graph.box.install(graph)
 
     def patch(seen, match):
         row = rows[match.group(1)]
@@ -147,11 +157,15 @@ async def test_thread_flags_the_latest_message_that_is_not_a_draft(fake):
     env = await run(fake, thread=CONVERSATION, by="+2d")
     (sent,) = patches(fake)
     assert sent.path == f"/me/messages/{MESSAGE}"
-    (lookup,) = [s for s in fake.seen if s.method == "GET" and s.filter]
-    assert lookup.filter == (
+    open_flags, latest = [s for s in fake.seen if s.method == "GET" and s.filter]
+    assert open_flags.filter == (
+        f"receivedDateTime ge 1900-01-01T00:00:00Z and conversationId eq '{CONVERSATION}' "
+        "and flag/flagStatus eq 'flagged'"
+    )
+    assert latest.filter == (
         f"receivedDateTime ge 1900-01-01T00:00:00Z and conversationId eq '{CONVERSATION}'"
     )
-    assert lookup.params["$orderby"] == "receivedDateTime desc"
+    assert open_flags.params["$orderby"] == latest.params["$orderby"] == "receivedDateTime desc"
     assert env["understood"]["thread"] == CONVERSATION
 
 
@@ -219,7 +233,7 @@ async def test_an_unflagged_message_is_recorded_as_not_flagged(fake):
 async def test_the_subject_is_someone_elses_words(fake):
     env = await run(fake, message_id=MESSAGE, by="+1d")
     item = env["sections"][0]["items"][0]
-    assert item["others_wrote"] == {"subject": "Budget {marker}"}
+    assert item["others_wrote"] == {"subject": "Budget {marker}", "name": "Sam {marker}"}
     assert "{marker}" not in str({k: v for k, v in item.items() if k != "others_wrote"})
 
 
@@ -247,9 +261,126 @@ async def test_a_failed_read_after_the_write_still_answers_done(fake):
     assert env["receipt"] is not None
 
 
-def test_the_flagged_emails_list_is_skipped_by_the_read_tools():
-    """§8.3, held where the read tools build their task reads."""
-    from outlook_mcp.intents import reading, resolver
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["agenda", "catch_up", "brief", "find"])
+async def test_the_read_tools_never_read_the_flagged_email_list(fake, tool):
+    """§8.3, by behaviour (review of #298, S7): each read tool that lists tasks runs on
+    a mailbox whose `flaggedEmails` list holds a task due now, and never reads that
+    list, so a marker shows once, as flagged mail, and never again as a task."""
+    from tests import test_intent_agenda as agenda_t
+    from tests import test_intent_brief as brief_t
+    from tests import test_intent_catch_up as catch_up_t
+    from tests import test_intent_find as find_t
 
-    sources = inspect.getsource(reading) + inspect.getsource(resolver)
-    assert "flaggedEmails" in sources
+    fake.routes.clear()
+    runs = {
+        "agenda": lambda: agenda_t.run(fake, agenda_t.mailbox(), window="this_week"),
+        "catch_up": lambda: catch_up_t.run(fake, catch_up_t.mailbox()),
+        "brief": lambda: brief_t.run(fake, brief_t.mailbox(), topic="budget"),
+        "find": lambda: find_t.run(fake, find_t.mailbox(), kind="task", words="budget"),
+    }
+    await runs[tool]()
+    task_reads = [s.path for s in fake.operations if "/todo/lists/" in s.path]
+    assert task_reads, "the run read no task list at all, so it proves nothing"
+    assert not [path for path in task_reads if "list-f" in path]
+
+
+# ── The review of #298 ────────────────────────────────────────────────────
+
+REPLY = "AAMkAD" + "r" * 40
+JUNK = "AAMkAD" + "j" * 40
+FLAG = {
+    "flagStatus": "flagged",
+    "startDateTime": {"dateTime": "2026-12-01T00:00:00.0000000", "timeZone": "UTC"},
+    "dueDateTime": {"dateTime": "2026-12-05T08:00:00.0000000", "timeZone": "UTC"},
+}
+
+
+def arrives(fake, message_id: str, **fields) -> None:
+    row = message(message_id, **fields)
+    fake.rows[message_id] = row
+    fake.box.received.append(row)
+
+
+def open_flags(fake) -> list[str]:
+    return sorted(m for m, r in fake.rows.items() if r["flag"].get("flagStatus") == "flagged")
+
+
+@pytest.mark.asyncio
+async def test_m2_clearing_by_thread_after_a_reply_arrived_clears_the_open_flag(fake):
+    """The moment one clears a follow-up is when the reply has come: the latest message
+    is the reply, and the flag is on the one before it."""
+    first = await run(fake, thread=CONVERSATION, by="+2d")
+    assert first["sections"][0]["items"][0]["id"] == MESSAGE
+    arrives(fake, REPLY, when="2026-12-03T16:00:00Z")
+
+    cleared = await run(fake, thread=CONVERSATION, clear=True)
+    assert open_flags(fake) == []
+    assert fake.rows[MESSAGE]["flag"]["flagStatus"] == "complete"
+    assert cleared["understood"]["changed"] is True
+    assert [i["id"] for i in cleared["sections"][0]["items"]] == [MESSAGE]
+    (op,) = receipts.expand(receipts.validate_receipt(cleared["receipt"], account=ME))
+    assert (op["op"], op["id"], op["set"]["status"]) == ("flag", MESSAGE, "complete")
+
+
+@pytest.mark.asyncio
+async def test_m2_clearing_by_thread_clears_every_open_flag_in_it(fake):
+    fake.rows[MESSAGE]["flag"] = dict(FLAG)
+    fake.rows[OLDER]["flag"] = dict(FLAG)
+    env = await run(fake, thread=CONVERSATION, clear=True)
+    assert open_flags(fake) == []
+    assert sorted(i["id"] for i in env["sections"][0]["items"]) == sorted([MESSAGE, OLDER])
+    ops = receipts.expand(receipts.validate_receipt(env["receipt"], account=ME))
+    assert sorted(o["id"] for o in ops) == sorted([MESSAGE, OLDER])
+
+
+@pytest.mark.asyncio
+async def test_m2_clearing_a_thread_with_no_open_flag_writes_nothing_and_says_so(fake):
+    env = await run(fake, thread=CONVERSATION, clear=True)
+    assert patches(fake) == []
+    assert env["understood"]["changed"] is False and env["understood"]["open_flags"] == 0
+    assert env["sections"][0]["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_m2_more_open_flags_than_it_can_clear_is_refused_before_writing(fake):
+    """It never answers `done` with a marker still open."""
+    for n in range(5):
+        arrives(fake, "AAMkAD" + str(n) * 40, when=f"2026-11-2{n}T10:00:00Z", flag=dict(FLAG))
+    with pytest.raises(ValueError, match="one at a time"):
+        await run(fake, thread=CONVERSATION, clear=True)
+    assert patches(fake) == []
+
+
+@pytest.mark.asyncio
+async def test_s1_re_dating_by_thread_moves_its_open_flag_rather_than_adding_one(fake):
+    await run(fake, thread=CONVERSATION, by="+2d")
+    arrives(fake, REPLY, when="2026-12-03T16:00:00Z")
+    env = await run(fake, thread=CONVERSATION, by="+5d")
+    assert open_flags(fake) == [MESSAGE]
+    assert fake.rows[MESSAGE]["flag"]["dueDateTime"]["dateTime"] == "2026-12-08T09:00:00"
+    assert env["understood"]["redated"] is True
+
+
+@pytest.mark.asyncio
+async def test_s1_the_thread_form_skips_junk_and_deleted_items_and_says_whose(fake):
+    arrives(
+        fake, JUNK, when="2026-12-03T16:30:00Z", sender="stranger@evil.example", folder="junk-id"
+    )
+    arrives(fake, REPLY, when="2026-12-03T16:20:00Z", folder="deleted-id")
+    env = await run(fake, thread=CONVERSATION, by="+2d")
+    (item,) = env["sections"][0]["items"]
+    assert item["id"] == MESSAGE
+    assert item["from"] == {"address": "sam@example.com"}
+    assert item["received"] == "2026-12-02T10:00:00Z"
+    assert item["folder_id"] == "inbox-id"
+    assert open_flags(fake) == [MESSAGE]
+
+
+@pytest.mark.asyncio
+async def test_s1_a_thread_with_only_junk_and_drafts_matches_nothing(fake):
+    for row in fake.rows.values():
+        row["parentFolderId"] = "junk-id"
+    with pytest.raises(NoMatchError):
+        await run(fake, thread=CONVERSATION, by="+2d")
+    assert patches(fake) == []

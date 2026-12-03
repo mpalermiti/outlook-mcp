@@ -9,9 +9,12 @@ sends. Only Graph can say that it is taken as sent and lands as built:
 - ``outlook_capture_task``: a task with a due date, a reminder and a link back to
   a message, all in one POST (``linkedResources`` on the create), read back.
 - ``outlook_follow_up``: a dated flag whose start and due, sent as wall times in an
-  IANA zone, read back as the same instants (P-D4), then cleared.
-- ``outlook_save_contact``: a contact created, then updated by its address rather
-  than made twice, the Q3 lookup (§2.6) finding it.
+  IANA zone, read back as the same instants (P-D4), then cleared by its
+  conversation, the thread form's open-flag read finding it.
+- ``outlook_save_contact``: a contact created with a birthday, then updated by its
+  address rather than made twice, the Q3 lookup (§2.6) finding it, a new birthday
+  keeping its receipt (Graph stores the old one as a date-time); and a contact
+  saved with its address in mixed case, found by the address in lower case.
 
 Every receipt is checked to verify under this process's key.
 
@@ -43,7 +46,7 @@ from outlook_mcp.intents.compose import compose
 from outlook_mcp.intents.follow_up import follow_up
 from outlook_mcp.intents.save_contact import save_contact
 from outlook_mcp.intents.transport import IntentGraph
-from outlook_mcp.tools.contacts import delete_contact
+from outlook_mcp.tools.contacts import create_contact, delete_contact
 from outlook_mcp.tools.mail_drafts import create_draft, delete_draft
 from outlook_mcp.tools.todo import delete_task
 from tests.conftest import LIVE_WRITE_NAME, LIVE_WRITE_SUBJECT
@@ -52,6 +55,7 @@ pytestmark = [pytest.mark.live_write, pytest.mark.asyncio]
 
 GUARD = "live.write.guard@example.com"
 CONTACT = "live.write.contact@example.com"
+MIXED = "Live.Write.Case@Example.com"
 TOOLS = frozenset({"outlook_compose", "outlook_save_contact"})
 
 
@@ -239,14 +243,21 @@ async def test_follow_up_flags_by_a_date_and_clears(client, live_write_config, m
         }
         assert _op_kinds(env, me) == [("flag", "message")]
 
+        conversation = (
+            await _get(
+                client, f"/me/messages/{quote(draft_id, safe='')}", {"$select": "conversationId"}
+            )
+        )["conversationId"]
         cleared = await follow_up(
-            client, message_id=draft_id, clear=True, config=live_write_config, signed_in=me
+            client, thread=conversation, clear=True, config=live_write_config, signed_in=me
         )
         flag = (
             await _get(client, f"/me/messages/{quote(draft_id, safe='')}", {"$select": "flag"})
         )["flag"]
         assert flag["flagStatus"] == "complete"
+        assert [i["id"] for i in cleared["sections"][0]["items"]] == [draft_id]
         assert cleared["sections"][0]["items"][0]["flag"]["status"] == "complete"
+        assert _op_kinds(cleared, me) == [("flag", "message")]
     finally:
         await delete_draft(client.sdk_client, draft_id, config=live_write_config)
 
@@ -269,7 +280,11 @@ async def test_save_contact_creates_then_updates_never_twice(client, live_write_
         first = await save_contact(
             client,
             person=CONTACT,
-            fields={"given_name": LIVE_WRITE_NAME, "company": "Guard Co"},
+            fields={
+                "given_name": LIVE_WRITE_NAME,
+                "company": "Guard Co",
+                "birthday": "1990-05-01",
+            },
             config=live_write_config,
             signed_in=me,
             loaded_tools=TOOLS,
@@ -286,7 +301,7 @@ async def test_save_contact_creates_then_updates_never_twice(client, live_write_
         second = await save_contact(
             client,
             person=CONTACT,
-            fields={"job_title": "Guard", "company": "Guard Co"},
+            fields={"job_title": "Guard", "company": "Guard Co", "birthday": "1991-06-02"},
             config=live_write_config,
             signed_in=me,
             loaded_tools=TOOLS,
@@ -294,14 +309,49 @@ async def test_save_contact_creates_then_updates_never_twice(client, live_write_
         item = second["sections"][0]["items"][0]
         made.add(item["contact_id"])
         assert item["created"] is False
-        assert item["after"] == {"agent_wrote": {"job_title": "Guard"}}
+        assert item["after"] == {"agent_wrote": {"job_title": "Guard", "birthday": "1991-06-02"}}
         assert _op_kinds(second, me) == [("updated", "contact")]
+        (op,) = receipts.expand(receipts.validate_receipt(second["receipt"], account=me))
+        assert op["was"]["others_wrote"]["birthday"] == "1990-05-01"
         assert len(await _contacts_with(client, CONTACT)) == 1
         stored = await _get(client, f"/me/contacts/{quote(item['contact_id'], safe='')}")
         assert stored["jobTitle"] == "Guard" and stored["companyName"] == "Guard Co"
+        assert stored["birthday"].startswith("1991-06-02")
     finally:
         for row in await _contacts_with(client, CONTACT):
             made.add(row["id"])
         for contact_id in made:
+            if contact_id:
+                await delete_contact(client.sdk_client, contact_id, config=live_write_config)
+
+
+async def test_save_contact_finds_an_address_saved_in_mixed_case(client, live_write_config, me):
+    """The lookup goes out in lower case; a contact saved with capitals in its address
+    must still be found and updated, not joined by a second."""
+    made = await create_contact(
+        client.sdk_client, first_name=LIVE_WRITE_NAME, email=MIXED, config=live_write_config
+    )
+    ids = {made["id"]} if made.get("id") else set()
+    try:
+        for _ in range(10):
+            if await _contacts_with(client, MIXED.lower()):
+                break
+            await asyncio.sleep(1)
+        env = await save_contact(
+            client,
+            person=MIXED.lower(),
+            fields={"job_title": "Guard"},
+            config=live_write_config,
+            signed_in=me,
+            loaded_tools=TOOLS,
+        )
+        item = env["sections"][0]["items"][0]
+        ids.add(item["contact_id"])
+        assert item["created"] is False, "the lower-case lookup missed the mixed-case address"
+        assert len(await _contacts_with(client, MIXED.lower())) == 1
+    finally:
+        for row in await _contacts_with(client, MIXED.lower()):
+            ids.add(row["id"])
+        for contact_id in ids:
             if contact_id:
                 await delete_contact(client.sdk_client, contact_id, config=live_write_config)

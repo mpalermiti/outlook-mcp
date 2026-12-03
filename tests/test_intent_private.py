@@ -181,7 +181,7 @@ def test_every_private_tool_returns_receipts():
 def test_a_private_receipt_verifies_and_names_no_run(fake):
     from outlook_mcp.intents import private
 
-    receipt = private.receipt_for(
+    receipt = private.seal(
         "outlook_save_contact",
         [receipts.created("contact", "c" * 40, etag_after='W/"e1"')],
         signed_in=ME,
@@ -191,17 +191,56 @@ def test_a_private_receipt_verifies_and_names_no_run(fake):
     assert receipt["from_tool"] == "outlook_save_contact"
     verified = receipts.validate_receipt(receipt, account=ME)
     assert receipts.reverse_ops(verified)[0]["op"] == "delete_contact"
-    # Nothing written: no receipt at all.
-    assert private.receipt_for("outlook_save_contact", [], signed_in=ME, now=NOW) is None
 
 
-def test_a_receipt_without_a_saved_sign_in_is_left_out():
-    """A receipt names the sign-in it was made for; with none on record there is
-    nothing to name, and a receipt naming the wrong one would be refused anyway."""
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", sorted(PRIVATE))
+async def test_without_a_saved_sign_in_nothing_is_written(fake, tool):
+    """A receipt names the sign-in it was made for. With no saved sign-in there is no
+    receipt to make, and a write never goes out without one (review of #298, M1): the
+    call refuses before any request."""
+    from outlook_mcp.errors import AuthRequiredError
+
+    category, run = PRIVATE[tool]
+    with pytest.raises(AuthRequiredError):
+        await run(fake.graph_client(), config=Config(), now=NOW, signed_in=None, **CALLS[tool])
+    assert fake.seen == []
+
+
+def test_a_receipt_that_cannot_be_made_refuses_the_write():
+    """`prepare` builds an op before its write; one that fails refuses the write."""
+    from outlook_mcp.errors import ReceiptError
     from outlook_mcp.intents import private
 
-    ops = [receipts.created("contact", "c" * 40, etag_after='W/"e1"')]
-    assert private.receipt_for("outlook_save_contact", ops, signed_in=None, now=NOW) is None
+    with pytest.raises(ReceiptError) as refused:
+        private.prepare(lambda: receipts.created("contact", "not an id!", etag_after=None))
+    assert refused.value.code == "receipt_unmade"
+    assert "Nothing was written" in str(refused.value)
+
+
+def test_a_write_without_a_receipt_always_says_why():
+    """After a write, a missing receipt is named in `understood.no_receipt`, never left
+    as a bare null."""
+    from outlook_mcp.intents import private
+
+    env = private.answer(
+        "outlook_save_contact",
+        "done",
+        now=NOW,
+        understood={},
+        sections=[],
+        graph_requests=2,
+        ops=[],
+        signed_in=ME,
+        missing=[private.NO_ETAG],
+    )
+    assert env["receipt"] is None
+    assert env["understood"]["no_receipt"] == private.NO_ETAG
+    # Nothing written, nothing missing: no receipt, and nothing to explain.
+    quiet = private.answer(
+        "outlook_save_contact", "done", now=NOW, understood={}, sections=[], graph_requests=1
+    )
+    assert quiet["receipt"] is None and "no_receipt" not in quiet["understood"]
 
 
 def test_the_envelope_answers_done_or_candidates():
@@ -214,12 +253,6 @@ def test_the_envelope_answers_done_or_candidates():
 def test_a_private_answer_keeps_the_receipt_out_of_the_size_cap():
     from outlook_mcp.intents import private
 
-    receipt = private.receipt_for(
-        "outlook_save_contact",
-        [receipts.created("contact", "c" * 40, etag_after='W/"e1"')],
-        signed_in=ME,
-        now=NOW,
-    )
     env = private.answer(
         "outlook_save_contact",
         "done",
@@ -227,9 +260,10 @@ def test_a_private_answer_keeps_the_receipt_out_of_the_size_cap():
         understood={},
         sections=[],
         graph_requests=2,
-        receipt=receipt,
+        ops=[receipts.created("contact", "c" * 40, etag_after='W/"e1"')],
+        signed_in=ME,
     )
-    assert env["receipt"] == receipt
+    assert env["receipt"]["from_tool"] == "outlook_save_contact"
     assert env["outcome"] == "done"
     assert json.loads(json.dumps(env)) == env
 
@@ -277,31 +311,51 @@ def test_the_server_passes_the_config_and_the_saved_sign_in(
     assert {k: seen[k] for k in args} == args
 
 
+def _private_suggestions() -> list[tuple[str, str, set[str], set[str], str]]:
+    """Every `suggestion(...)` the intents modules build for a private tool, read from
+    their source: (template, tool, argument names, needs, where)."""
+    import ast
+    from pathlib import Path
+
+    import outlook_mcp.intents as package
+
+    found = []
+    for path in sorted(Path(package.__file__).parent.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Call)
+                and getattr(node.func, "id", getattr(node.func, "attr", None)) == "suggestion"
+                and len(node.args) >= 3
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value in PRIVATE
+            ):
+                continue
+            template, tool, args = node.args[0], node.args[1], node.args[2]
+            assert isinstance(args, ast.Dict), f"{path.name}:{node.lineno} builds args unread"
+            keys = {k.value for k in args.keys if isinstance(k, ast.Constant)}
+            assert len(keys) == len(args.keys), f"{path.name}:{node.lineno}"
+            needs = set()
+            if len(node.args) > 3:
+                assert isinstance(node.args[3], ast.List), f"{path.name}:{node.lineno}"
+                needs = {e.value for e in node.args[3].elts if isinstance(e, ast.Constant)}
+            found.append((template.value, tool.value, keys, needs, f"{path.name}:{node.lineno}"))
+    return found
+
+
 def test_the_read_tools_suggestions_fit_the_private_tools_arguments():
     """`draft_reply`, `set_follow_up` and `clear_follow_up` (§1.7) light up now that
-    their tools exist: every argument they carry, and every one they say is needed,
-    is one the tool takes."""
+    their tools exist. Read from the code that builds them, not from a table: every
+    argument a suggestion carries, and every one it says is needed, is one its tool
+    takes (review of #298, S7)."""
     from outlook_mcp import server
 
-    offers = {
-        "draft_reply": ("outlook_compose", {"mode", "message_id"}, {"body"}),
-        "set_follow_up": ("outlook_follow_up", {"message_id"}, {"by"}),
-        "clear_follow_up": ("outlook_follow_up", {"message_id", "clear"}, set()),
-    }
-    for template, (tool, args, needs) in offers.items():
+    found = _private_suggestions()
+    templates = {template for template, *_ in found}
+    assert {"draft_reply", "set_follow_up", "clear_follow_up"} <= templates
+    for template, tool, keys, needs, where in found:
         taken = set(inspect.signature(getattr(server, tool)).parameters) - {"ctx"}
-        assert args | needs <= taken, template
-    sources = "".join(
-        inspect.getsource(m)
-        for m in (
-            __import__("outlook_mcp.intents.catch_up", fromlist=["_"]),
-            __import__("outlook_mcp.intents.open_loops", fromlist=["_"]),
-            __import__("outlook_mcp.intents.brief", fromlist=["_"]),
-        )
-    )
-    for template in offers:
-        assert f'"{template}"' in sources, template
-    assert '{"mode": "reply", "message_id"' in sources
+        assert keys | needs <= taken, (template, where, sorted(keys | needs - taken))
 
 
 def test_the_docstrings_stay_self_sufficient_and_short():

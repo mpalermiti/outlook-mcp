@@ -1,26 +1,39 @@
 """``outlook_save_contact``: add a contact, or update the one with that address (§12.6).
 
-**Never a duplicate.** The address is looked up among the contacts first (Q3,
-§2.6). No match: one is created. One match: that contact is updated. Two or more:
-``candidates``, one per contact, and nothing is written; a ``choose`` suggestion
-names each by its contact id, which ``person`` also takes.
+**One contact per address.** The address is looked up among the contacts first (Q3,
+§2.6). No match: one is created. One match: that contact is updated rather than a
+second added. Two or more: ``candidates``, one per contact, and nothing is written;
+a ``choose`` suggestion names each by its contact id, which ``person`` also takes.
+The lookup can miss a contact made a moment ago (#259), so this is not idempotent.
 
 **Who.** ``person`` is an address or a contact id; ``from_message_id`` saves the
-sender of that message, under the name they gave. A name is not taken: resolving
-one is ``outlook_find``'s job, and its reads cost more than this tool's ceiling of
-10. Saving runs without approval, which is why a saved contact raises a person's
-rank but never makes them known (§2.2, D4).
+sender of that message. A name is not taken: resolving one is ``outlook_find``'s
+job, and its reads cost more than this tool's ceiling of 10. Saving runs without
+approval, which is why a saved contact raises a person's rank but never makes them
+known (§2.2, D4).
+
+**The sender's name is their words** (review of #298, S2). It is checked as §2.5
+checks a name elsewhere: one line of plain text, at most 64 characters, against the
+sent table for ``lookalike_name``, and for ``mixed_script_name`` and
+``name_contains_other_address``. A name that fails is left out of the contact, and
+the answer says so (``understood.sender_name_kept``) with the warnings. A sender
+whose domain failed Microsoft's check is saved, with ``sender_failed``: an exact
+reference is acted on, and the warning travels. Mail from the user is refused.
 
 **Fields.** ``fields`` holds the agent's values under fixed names (``FIELDS``). An
 update writes only those that differ from what the contact holds, with ``If-Match``
-on the etag it read; ``""`` clears a field. Each change comes back before (someone
-else's words: whoever saved the contact typed them) and after (the agent's).
+on the etag it read (a contact read without one is not changed); ``""`` clears a
+field, and one phone number replaces that list. Each change comes back before
+(someone else's words: whoever saved the contact typed them), every number of a
+list included, and after (the agent's).
 
 **Receipt** (§6.1): ``created`` with the new contact's etag, or ``updated`` with the
 old values of the changed fields under ``was.others_wrote``, in Graph's names
-(§6.2.1). The three phone fields sit together under ``phones``, keyed by Graph's
-names (``mobilePhone``, ``businessPhones``, ``homePhones``), holding only those
-changed.
+(§6.2.1): a birthday as its date, YYYY-MM-DD (Graph stores it at 11:59 UTC); the
+three phone fields together under ``phones``, keyed by Graph's names
+(``mobilePhone``, ``businessPhones``, ``homePhones``), holding only those changed.
+An update's op is built before its PATCH, so a change whose receipt can't be made
+is never written (``receipt_unmade``).
 """
 
 from __future__ import annotations
@@ -29,11 +42,19 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
 
-from outlook_mcp.intents import budget, private, receipts
+from outlook_mcp import sender_auth
+from outlook_mcp.intents import budget, private, receipts, shapes
 from outlook_mcp.intents.budget import RequestBudget
-from outlook_mcp.intents.envelope import build_next, others_wrote, section, suggestion
-from outlook_mcp.intents.people import is_valid_address
-from outlook_mcp.intents.transport import IntentGraph
+from outlook_mcp.intents.envelope import (
+    build_next,
+    others_wrote,
+    section,
+    sender_auth_result,
+    suggestion,
+    warn,
+)
+from outlook_mcp.intents.people import is_valid_address, person_warnings, sender_of
+from outlook_mcp.intents.resolver import Lookup, open_lookup
 from outlook_mcp.permissions import CATEGORY_CONTACTS_WRITE
 from outlook_mcp.validation import has_control_characters, validate_birthday, validate_graph_id
 
@@ -62,6 +83,15 @@ CONTACT_SELECT = (
 )
 ID_MIN = 32  # a contact id is long; a shorter word is never one
 CANDIDATES = 5
+# The longest sender's name saved, as §1.3 caps a display name.
+NAME_MAX = 64
+# §2.5's warnings that say a name is not to be trusted: such a name is not saved.
+_UNTRUSTED_NAME = frozenset({"lookalike_name", "mixed_script_name", "name_contains_other_address"})
+MESSAGE_SELECT = "id,from,internetMessageHeaders,parentFolderId"
+NO_READ_ETAG = (
+    "Graph returned this contact without its version (etag), so the change can't be "
+    "pinned to the contact as read. Nothing was written."
+)
 
 
 def _check_fields(fields: object) -> dict[str, str]:
@@ -106,13 +136,46 @@ def _graph_value(key: str, text: str) -> Any:
 
 
 def _shown(key: str, value: Any) -> str | None:
-    """A contact's stored value for ``key`` as one line: the first number of a list, a
+    """A contact's stored value for ``key`` as one line: every number of a list, a
     birthday's date. ``None`` when empty."""
     if isinstance(value, list):
-        value = next((v for v in value if isinstance(v, str) and v), None)
+        value = ", ".join(v for v in value if isinstance(v, str) and v)
     if not isinstance(value, str) or not value:
         return None
     return value[:10] if key == "birthday" else value
+
+
+def _kept(graph_key: str, value: Any) -> Any:
+    """A stored value as the receipt keeps it: a birthday as its date (Graph stores
+    YYYY-MM-DDT11:59:00Z, and the date is all a birthday holds); the rest as read."""
+    if graph_key == "birthday" and isinstance(value, str):
+        return value[:10]
+    return value
+
+
+def address_filter(address: str) -> str:
+    """Q3 (§2.6): the contacts holding ``address``, its quotes doubled."""
+    literal = address.replace("'", "''")
+    return f"emailAddresses/any(a:a/address eq '{literal}')"
+
+
+def _plain_name(name: str, address: str) -> bool:
+    """A sender's name fit to save: one line of plain text, short, not the address."""
+    try:
+        shapes.check_plain(name, "name", NAME_MAX)
+    except ValueError:
+        return False
+    return name.casefold() != address
+
+
+def _headers(row: dict) -> list[tuple[str, str]]:
+    return [
+        (h["name"], h["value"])
+        for h in row.get("internetMessageHeaders") or []
+        if isinstance(h, dict)
+        and isinstance(h.get("name"), str)
+        and isinstance(h.get("value"), str)
+    ]
 
 
 def _split(name: str) -> tuple[str, str | None]:
@@ -181,35 +244,28 @@ async def save_contact(
     else:
         validate_graph_id(from_message_id)  # type: ignore[arg-type]
 
+    account = private.require_account(signed_in)
+
     spent = RequestBudget(budget.CEILINGS[TOOL])
-    sender_name: str | None = None
-    async with IntentGraph(graph_client.credential, spent) as graph:
+    sender: dict | None = None
+    async with open_lookup(
+        graph_client, spent, now=moment, zone="UTC", signed_in=account
+    ) as lookup:
         if from_message_id is not None:
-            row = await graph.get(
-                f"/me/messages/{quote(from_message_id, safe='')}", {"$select": "id,from"}
-            )
-            email = ((row.get("from") or {}).get("emailAddress")) or {}
-            found = str(email.get("address") or "").strip()
-            if not is_valid_address(found):
-                raise ValueError("That message's sender has no address that can be saved.")
-            address = found.lower()
-            name = email.get("name")
-            sender_name = name.strip() if isinstance(name, str) and name.strip() else None
-            if sender_name and sender_name.lower() == address:
-                sender_name = None
+            sender = await _sender(lookup, from_message_id, account)
+            address = sender["address"]
 
         if contact_id is not None:
             existing = [
-                await graph.get(
+                await lookup.graph.get(
                     f"/me/contacts/{quote(contact_id, safe='')}", {"$select": CONTACT_SELECT}
                 )
             ]
         else:
-            literal = str(address).replace("'", "''")
-            body = await graph.get(
+            body = await lookup.graph.get(
                 "/me/contacts",
                 {
-                    "$filter": f"emailAddresses/any(a:a/address eq '{literal}')",
+                    "$filter": address_filter(str(address)),
                     "$select": CONTACT_SELECT,
                     "$top": CANDIDATES,
                 },
@@ -219,8 +275,51 @@ async def save_contact(
         if len(existing) > 1:
             return _candidates(existing, address, changes, moment, spent, loaded_tools)
         if existing:
-            return await _update(graph, existing[0], address, changes, moment, spent, signed_in)
-        return await _create(graph, address, sender_name, changes, moment, spent, signed_in)
+            return await _update(
+                lookup, existing[0], address, changes, moment, spent, account, sender
+            )
+        return await _create(lookup, address, sender, changes, moment, spent, account)
+
+
+async def _sender(lookup: Lookup, message_id: str, account: str) -> dict:
+    """A message's sender: the address, the name if it is fit to save, the warnings.
+
+    The name is the sender's own words, checked as §2.5 checks a name: plain and
+    short, and against the sent table. The sender check of the message travels as
+    ``sender_failed``. Mail from the user is refused.
+    """
+    row = await lookup.graph.get(
+        f"/me/messages/{quote(message_id, safe='')}", {"$select": MESSAGE_SELECT}
+    )
+    address, name = sender_of(row)
+    if not address or not is_valid_address(address):
+        raise ValueError("That message's sender has no address that can be saved.")
+    address = address.lower()
+    table = await lookup.sent_table()
+    if address in table.me or address == account.strip().lower():
+        raise ValueError(
+            "That message is from you, so it has no sender to save. Nothing was written."
+        )
+    name = name.strip() if isinstance(name, str) and name.strip() else None
+    found = person_warnings(
+        address, name, table, written=table.get(address) is not None, contacts=[]
+    )
+    headers = _headers(row)
+    if headers:
+        verdict = sender_auth_result(sender_auth.sender_authentication(headers, address))
+        if verdict["result"] == "failed":
+            found.append(warn("sender_failed"))
+    kept = (
+        name is not None
+        and _plain_name(name, address)
+        and not {w["code"] for w in found} & _UNTRUSTED_NAME
+    )
+    return {
+        "address": address,
+        "name": name if kept else None,
+        "named": name is not None,
+        "warnings": found,
+    }
 
 
 def _candidates(existing, address, changes, moment, spent, loaded_tools) -> dict:
@@ -240,10 +339,11 @@ def _candidates(existing, address, changes, moment, spent, loaded_tools) -> dict
     )
 
 
-async def _create(graph, address, sender_name, changes, moment, spent, signed_in) -> dict:
+async def _create(lookup, address, sender, changes, moment, spent, account) -> dict:
     """A new contact with the address, the fields passed and, failing a name among
-    them, the name its sender gave."""
+    them, the name its sender gave, when that name passed its checks."""
     given, surname = changes.get("given_name") or None, changes.get("surname") or None
+    sender_name = sender["name"] if sender else None
     shown_name = " ".join(n for n in (given, surname) if n) or sender_name
     email = {"address": address, "name": shown_name} if shown_name else {"address": address}
     body: dict[str, Any] = {"emailAddresses": [email]}
@@ -257,18 +357,17 @@ async def _create(graph, address, sender_name, changes, moment, spent, signed_in
         if last:
             body["surname"] = last
         body["displayName"] = sender_name
-    reply = await graph.write("POST", "/me/contacts", body)
+    reply = await lookup.graph.write("POST", "/me/contacts", body)
     new_id = reply.get("id") if isinstance(reply.get("id"), str) else None
-    ops = []
-    if new_id:
-        try:
-            ops = [
-                receipts.created(
-                    "contact", new_id, etag_after=private.etag(reply.get("@odata.etag"))
-                )
-            ]
-        except ValueError:
-            ops = []
+    ops, missing = [], []
+    try:
+        if new_id is None:
+            raise ValueError("no id")
+        ops = [
+            receipts.created("contact", new_id, etag_after=private.etag(reply.get("@odata.etag")))
+        ]
+    except ValueError:
+        missing.append(private.NO_ID)
     item = {
         "kind": "person",
         "id": f"person:{address}",
@@ -278,22 +377,30 @@ async def _create(graph, address, sender_name, changes, moment, spent, signed_in
         "before": {},
         "after": {"agent_wrote": private.agent_wrote(**{k: v for k, v in changes.items() if v})},
         "why": [],
-        "warnings": [],
+        "warnings": list(sender["warnings"]) if sender else [],
         "others_wrote": others_wrote(name=sender_name if named_by_sender else None),
     }
+    understood = {"address": address, "created": True, "changed": True}
+    if sender is not None:
+        understood["sender_name_kept"] = sender["name"] is not None or not sender["named"]
     return private.answer(
         TOOL,
         "done",
         now=moment,
-        understood={"address": address, "created": True, "changed": True},
+        understood=understood,
         sections=[section("contact", [item], cap=1)],
         graph_requests=spent.spent,
-        receipt=private.receipt_for(TOOL, ops, signed_in=signed_in, now=moment),
+        ops=ops,
+        signed_in=account,
+        missing=missing,
     )
 
 
-async def _update(graph, current, address, changes, moment, spent, signed_in) -> dict:
-    """Write the fields that differ, with If-Match on the etag read; keep the old values."""
+async def _update(lookup, current, address, changes, moment, spent, account, sender) -> dict:
+    """Write the fields that differ, with If-Match on the etag read; keep the old values.
+
+    The receipt's op is built before the PATCH: a change it can't keep is not written.
+    """
     patch: dict[str, Any] = {}
     was: dict[str, Any] = {}
     before: dict[str, str | None] = {}
@@ -304,7 +411,7 @@ async def _update(graph, current, address, changes, moment, spent, signed_in) ->
         if old == (text or None):
             continue
         patch[graph_key] = _graph_value(key, text)
-        stored = current.get(graph_key)
+        stored = _kept(graph_key, current.get(graph_key))
         if graph_key in _PHONES:
             was.setdefault("phones", {})[graph_key] = stored
         else:
@@ -319,31 +426,43 @@ async def _update(graph, current, address, changes, moment, spent, signed_in) ->
         "created": False,
         "before": {"others_wrote": others_wrote(**before)} if before else {},
         "after": {"agent_wrote": private.agent_wrote(**after)} if after else {},
+        "warnings": list(sender["warnings"]) if sender else [],
     }
     ops: list[dict] = []
+    missing: list[str] = []
     if patch:
-        reply = await graph.write(
-            "PATCH",
-            f"/me/contacts/{quote(contact_id, safe='')}",
-            patch,
-            if_match=private.etag(current.get("@odata.etag")),
+        read_etag = private.etag(current.get("@odata.etag"))
+        if read_etag is None:
+            raise ValueError(NO_READ_ETAG)
+        private.prepare(
+            lambda: receipts.updated(
+                "contact", contact_id, was={"others_wrote": was}, etag_after=read_etag
+            )
+        )
+        reply = await lookup.graph.write(
+            "PATCH", f"/me/contacts/{quote(contact_id, safe='')}", patch, if_match=read_etag
         )
         after_etag = private.etag(reply.get("@odata.etag"))
-        if after_etag:
-            try:
-                ops = [
-                    receipts.updated(
-                        "contact", contact_id, was={"others_wrote": was}, etag_after=after_etag
-                    )
-                ]
-            except ValueError:
-                ops = []
+        if after_etag is None:
+            missing.append(private.NO_ETAG)
+        else:
+            ops = [
+                receipts.updated(
+                    "contact", contact_id, was={"others_wrote": was}, etag_after=after_etag
+                )
+            ]
+    understood = {"address": shown["address"], "created": False, "changed": bool(patch)}
+    if sender is not None:
+        # An update never writes the sender's name; it says whether it would have passed.
+        understood["sender_name_kept"] = sender["name"] is not None or not sender["named"]
     return private.answer(
         TOOL,
         "done",
         now=moment,
-        understood={"address": shown["address"], "created": False, "changed": bool(patch)},
+        understood=understood,
         sections=[section("contact", [item], cap=1)],
         graph_requests=spent.spent,
-        receipt=private.receipt_for(TOOL, ops, signed_in=signed_in, now=moment),
+        ops=ops,
+        signed_in=account,
+        missing=missing,
     )

@@ -478,11 +478,31 @@ TIP_WAITS_FOR: dict[str, tuple[str, ...]] = {
     "outlook_forward": ("outlook_send",),
 }
 
-TIP_TEXT = (
-    "Tip for the user: outlook-mcp's opt-in intent tools can do this in fewer calls "
+# What a tip says the newer tool does. The read tools' claim, true of them and the one
+# the owner approved, is the default. The private tools don't do a classic write's job
+# in fewer calls (follow_up needs a date and can't unflag; save_contact can't change
+# addresses or categories; compose has no HTML, importance or files), so each tip says
+# only what its tool does (review of #298, S3).
+TIP_CLAIM = "can do this in fewer calls"
+TIP_SAYS: dict[str, str] = {
+    "outlook_flag_message": "can flag mail to follow up by a date",
+    "outlook_create_draft": "can write drafts to people by name",
+    "outlook_create_task": "can add up to ten tasks in one call",
+    "outlook_create_contact": "can save a contact, updating one with that address",
+    "outlook_update_contact": "can update a contact by its address",
+}
+
+_TIP_TEMPLATE = (
+    "Tip for the user: outlook-mcp's opt-in intent tools {claim} "
     "({intent_tool}). To turn them on, the user runs `outlook-mcp toolsets classic,intents` "
     "and restarts the client. " + LEAVE_SETTINGS_TO_THE_USER
 )
+TIP_TEXT = _TIP_TEMPLATE.replace("{claim}", TIP_CLAIM)
+
+
+def tip_text(tool: str, newer: str) -> str:
+    """The tip ``tool``'s result carries, naming ``newer``: what that tool does."""
+    return _TIP_TEMPLATE.replace("{claim}", TIP_SAYS.get(tool, TIP_CLAIM)).format(intent_tool=newer)
 
 
 def tip_for(tool: str, loaded: Collection[str]) -> str | None:
@@ -504,7 +524,7 @@ def tip_for(tool: str, loaded: Collection[str]) -> str | None:
         return None
     if any(TOOL_GROUPS.get(name) == INTENTS for name in loaded):
         return None
-    return TIP_TEXT.format(intent_tool=newer)
+    return tip_text(tool, newer)
 
 
 # Tools a client may safely repeat with the same arguments — each one PATCHes an

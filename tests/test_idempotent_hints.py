@@ -18,6 +18,12 @@ Deliberately excluded, each for a checked reason:
 * ``outlook_complete_task`` — writes ``completedDateTime = now``, so a repeat
   changes the stored value even though the status does not move
 
+The four private intent tools (opt-in ``intents``, contracts §9.1), for these reasons:
+
+* ``outlook_compose`` and ``outlook_capture_task`` make something new each time
+* ``outlook_follow_up``'s ``thread`` form flags whichever message is latest, which changes
+* ``outlook_save_contact``'s duplicate check can miss a contact made a moment ago (#259)
+
 ``outlook_set_contact_photo`` is opt-in (``contact_photos``), so a default
 import does not register it; the two tests that read the registered surface
 check it in a process that loads the group.
@@ -147,3 +153,19 @@ def test_open_world_hint_is_left_to_the_default():
 
     assert annotation_for("outlook_list_inbox").open_world_hint is None
     assert annotation_for("outlook_send_message").open_world_hint is None
+
+
+@pytest.mark.parametrize(
+    ("tool", "reason"),
+    [
+        ("outlook_compose", "a repeat makes a second draft"),
+        ("outlook_capture_task", "a repeat makes the tasks again"),
+        ("outlook_follow_up", "the thread form flags whichever message is latest"),
+        ("outlook_save_contact", "the duplicate check can miss a contact made a moment ago"),
+    ],
+)
+def test_the_private_intent_tools_are_not_idempotent(tool, reason):
+    """§9.1: no intent tool joins IDEMPOTENT. ``reason`` is why, for each."""
+    assert toolsets.TOOL_GROUPS[tool] == toolsets.INTENTS
+    assert tool not in toolsets.IDEMPOTENT, reason
+    assert toolsets.annotation_for(tool).idempotent_hint is None, reason

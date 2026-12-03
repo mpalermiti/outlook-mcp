@@ -16,7 +16,12 @@ no plan and no approval step, so the rules that keep them safe live in each call
   nothing written.
 - **A receipt** (§6.1) for what was written, sealed under the process key, so
   ``outlook_undo`` can later verify it was this run's own. ``run`` is null: there
-  is no plan.
+  is no plan. A write never goes out without one (review of #298, M1): the saved
+  sign-in it names is required before any request (``require_account``), and each
+  op is built before its write (``prepare``), so one that can't be made refuses the
+  write (``receipt_unmade``). Only what Graph's reply alone can supply (the id of
+  something created, the etag of something changed) can still be missing after the
+  write, and then the answer says so in ``understood.no_receipt``, never a bare null.
 - **Nothing after the write fails the call.** Once Graph has the draft, task, flag
   or contact, a later read that fails only leaves a field empty: an error then
   would read as "nothing happened", and a retry would write it twice.
@@ -25,7 +30,7 @@ no plan and no approval step, so the rules that keep them safe live in each call
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timezone
 from typing import Any, TypeVar
 from zoneinfo import ZoneInfo
@@ -33,7 +38,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from outlook_mcp._windows_zones import WINDOWS_TO_IANA
-from outlook_mcp.errors import GraphAPIError
+from outlook_mcp.errors import AuthRequiredError, GraphAPIError, ReceiptError
 from outlook_mcp.intents import receipts, shapes
 from outlook_mcp.intents.budget import BudgetExhausted
 from outlook_mcp.intents.envelope import build_envelope, cut
@@ -78,6 +83,23 @@ AFTER_WRITE_ERRORS = (GraphAPIError, BudgetExhausted, httpx.HTTPError, TimeoutEr
 def gate(config: Any, category: str, tool: str) -> None:
     """``read_only`` and the tool's one category, before anything else (§9.1)."""
     check_permission(config, category, tool)
+
+
+def require_account(signed_in: str | None) -> str:
+    """The saved sign-in a receipt names. Without one there is no receipt to make, and
+    no write goes out without its receipt, so the call stops before any request. A
+    server that is signed in has one: it is the record the sign-in is kept under."""
+    if not isinstance(signed_in, str) or not signed_in.strip():
+        raise AuthRequiredError()
+    return signed_in
+
+
+def prepare(build: Callable[[], dict]) -> dict:
+    """An op, built before its write; one that can't be made refuses the write."""
+    try:
+        return build()
+    except ValueError as error:
+        raise ReceiptError("receipt_unmade", str(error)) from None
 
 
 async def after_write(read: Awaitable[T], default: T) -> T:
@@ -168,6 +190,11 @@ def due_time(value: object, what: str, zone: str, now: datetime) -> dict:
     }
 
 
+def is_date_only(value: object) -> bool:
+    """A typed time that is a date and nothing more (``2026-12-04``)."""
+    return isinstance(value, str) and bool(_DATE_ONLY.fullmatch(value.strip()))
+
+
 def today_start(zone: str, now: datetime) -> str:
     """Today's 00:00 in ``zone``, as a Graph wall time."""
     day = now.astimezone(ZoneInfo(zone)).date()
@@ -216,28 +243,27 @@ def etag(value: object) -> str | None:
         return None
 
 
-def receipt_for(tool: str, ops: list[dict], *, signed_in: str | None, now: datetime) -> dict | None:
-    """The sealed receipt for ``ops`` (§6.1), or ``None``.
+# Why a write has no receipt, in the answer's `understood.no_receipt`: only what
+# Graph's reply alone supplies can still be missing once the write has happened.
+NO_ID = "Graph's reply did not name what was written, so no receipt could point at it."
+NO_ETAG = (
+    "Graph's reply carried no version (etag) for what was changed, so undo couldn't "
+    "check it is still as written."
+)
+UNSEALED = "The receipt couldn't be sealed."
 
-    ``None`` when nothing was written, or when there is no saved sign-in to name: a
-    receipt names the account it was made for. A private tool's ops are few (at most
-    ten tasks), so one receipt holds them all.
-    """
-    if not ops or not signed_in:
-        return None
-    try:
-        return receipts.build_receipts(
-            from_tool=tool,
-            run=None,
-            made=now,
-            account=signed_in,
-            id_family=receipts.id_family_now(),
-            ops=ops,
-        )[0]
-    except ValueError:
-        # After the write: a receipt that can't be made leaves undo to the person,
-        # never fails a call whose write happened.
-        return None
+
+def seal(tool: str, ops: list[dict], *, signed_in: str, now: datetime) -> dict:
+    """The sealed receipt for ``ops`` (§6.1). A private tool's ops are few (at most ten
+    tasks), so one receipt holds them all."""
+    return receipts.build_receipts(
+        from_tool=tool,
+        run=None,
+        made=now,
+        account=signed_in,
+        id_family=receipts.id_family_now(),
+        ops=ops,
+    )[0]
 
 
 def answer(
@@ -248,11 +274,27 @@ def answer(
     understood: dict,
     sections: list[dict],
     graph_requests: int,
-    receipt: dict | None = None,
+    ops: list[dict] | None = None,
+    signed_in: str | None = None,
+    missing: list[str] | None = None,
     next: list[dict] | None = None,
     failed_sections: list[dict] | None = None,
 ) -> dict:
-    """A private tool's envelope (§1.1): its sections, and the receipt beside them."""
+    """A private tool's envelope (§1.1): its sections, and the receipt beside them.
+
+    ``ops`` are what was written; ``missing`` the reasons any write has no op. A write
+    without a receipt always says why, in ``understood.no_receipt``.
+    """
+    receipt = None
+    reasons = list(dict.fromkeys(missing or []))
+    if ops:
+        try:
+            receipt = seal(tool, ops, signed_in=require_account(signed_in), now=now)
+        except (ValueError, AuthRequiredError):
+            # After the write: say so, never fail a call whose write happened.
+            reasons.append(UNSEALED)
+    if reasons:
+        understood = {**understood, "no_receipt": " ".join(reasons)}
     env = build_envelope(
         tool=tool,
         outcome=outcome,

@@ -103,7 +103,8 @@ def _check(body, to, cc, bcc, subject, mode, message_id) -> list[tuple[str, int,
         if mode == "forward" and not to:
             raise ValueError("A forward needs `to`: Graph has nobody to pick for it.")
     if subject is not None:
-        private.one_line(subject, "subject", SUBJECT_MAX, empty=True)
+        # Empty would replace a reply's "RE: …" with nothing; leave it out to keep Graph's.
+        private.one_line(subject, "subject", SUBJECT_MAX)
     entries = []
     for name, values in zip(FIELDS, (to, cc, bcc), strict=True):
         if values is None:
@@ -172,11 +173,24 @@ async def _letters(graph: IntentGraph, addresses: list[str]) -> set[str]:
     return found
 
 
-async def _whos(lookup: Lookup, addresses: list[str], named: dict[str, Candidate]) -> dict:
-    """``Who`` (§5.3) for each address: whether the user has written to it, and its
-    warnings (§2.5), from the sent table, Q7 and the names' own resolutions."""
+async def _whos(
+    lookup: Lookup, people: list[tuple[str, str | None]], named: dict[str, Candidate]
+) -> tuple[dict, list[str]]:
+    """``Who`` (§5.3) for each ``(address, name on the draft)``: whether the user has
+    written to it, and its warnings (§2.5), from the sent table, Q7 and the names' own
+    resolutions. The name is read as the resolver reads one (review of #298, M3): a
+    reply's recipient is Graph's pick, under the name its sender gave, and a known
+    name at another address is the commonest spoof.
+
+    Also returns the unknown addresses past the ``LETTERS_CHECKED`` that Q7 read: their
+    ``first_time`` comes from the scanned letters alone.
+    """
     table = await lookup.sent_table()
-    unique = list(dict.fromkeys(addresses))
+    names: dict[str, str | None] = {}
+    for address, name in people:
+        if not names.get(address):
+            names[address] = name if name and name.casefold() != address else None
+    unique = list(names)
     unknown = [
         a
         for a in unique
@@ -199,13 +213,14 @@ async def _whos(lookup: Lookup, addresses: list[str], named: dict[str, Candidate
             or (address in named and named[address].known)
         )
         codes = [
-            w["code"] for w in person_warnings(address, None, table, written=written, contacts=[])
+            w["code"]
+            for w in person_warnings(address, names[address], table, written=written, contacts=[])
         ]
         for w in named[address].item["warnings"] if address in named else []:
             if w["code"] not in codes:
                 codes.append(w["code"])
         out[address] = shapes.who(address, known=written, warnings=codes)
-    return out
+    return out, unknown[LETTERS_CHECKED:]
 
 
 def _unchecked(addresses: list[str]) -> dict:
@@ -241,11 +256,19 @@ async def compose(
     moment = now or datetime.now(timezone.utc)
     entries = _check(body, to, cc, bcc, subject, mode, message_id)
     given = dict(zip(FIELDS, (to, cc, bcc), strict=True))
+    account = private.require_account(signed_in)
+    # Built before anything is written: the op for the original's read state, which
+    # drafting a reply or forward changes.
+    read_op = (
+        None
+        if message_id is None
+        else private.prepare(lambda: receipts.read_state(message_id, was=False, now=True))
+    )
 
     ceiling = budget.CEILINGS[TOOL]
     spent = RequestBudget(ceiling - WRITE_RESERVE)
     async with open_lookup(
-        graph_client, spent, now=moment, zone=config.timezone, signed_in=signed_in
+        graph_client, spent, now=moment, zone=config.timezone, signed_in=account
     ) as lookup:
         try:
             await lookup.sent_table()
@@ -298,7 +321,7 @@ async def compose(
         stored = await private.after_write(
             lookup.graph.get(f"/me/messages/{quote(draft_id, safe='')}", {"$select": READ_BACK}), {}
         )
-        ops = []
+        ops, missing = [], []
         try:
             ops.append(
                 receipts.created(
@@ -306,31 +329,31 @@ async def compose(
                 )
             )
         except ValueError:
-            pass
+            missing.append(private.NO_ID)
         if source_unread:
             later = await private.after_write(
                 lookup.graph.get(source_path, {"$select": "id,isRead"}), {}
             )
             if later.get("isRead") is True:
-                ops.append(receipts.read_state(message_id, was=False, now=True))
+                ops.append(read_op)
         on_draft = {
-            field: [a for a, _ in recipients(stored, (key,))]
+            field: list(recipients(stored, (key,)))
             if stored
-            else [a.lower() for a in made[field]]
+            else [(a.lower(), None) for a in made[field]]
             for field, key in zip(
                 FIELDS, ("toRecipients", "ccRecipients", "bccRecipients"), strict=True
             )
         }
-        everyone = [a for field in FIELDS for a in on_draft[field]]
-        whos = await private.after_write(_whos(lookup, everyone, named), None)
+        everyone = [person for field in FIELDS for person in on_draft[field]]
+        checks = await private.after_write(_whos(lookup, everyone, named), None)
 
-    checked = whos is not None
-    whos = whos if checked else _unchecked(everyone)
+    checked = checks is not None
+    whos, unconfirmed = checks if checked else (_unchecked([a for a, _ in everyone]), [])
     item = {
         "kind": "draft",
         "id": draft_id,
         "conversation_id": stored.get("conversationId"),
-        **{field: [whos[a] for a in on_draft[field]] for field in FIELDS},
+        **{field: [whos[a] for a, _ in on_draft[field]] for field in FIELDS},
         "why": [],
         "warnings": [],
         "others_wrote": others_wrote(subject=stored.get("subject") if stored else made["subject"]),
@@ -342,6 +365,10 @@ async def compose(
         "names": names,
         "recipients_checked": checked,
     }
+    if unconfirmed:
+        # Older sent mail was searched for five unknown addresses, as `send` will; these
+        # are `first_time` by the scanned letters alone.
+        understood["first_time_unconfirmed"] = unconfirmed
     return private.answer(
         TOOL,
         "done",
@@ -349,7 +376,9 @@ async def compose(
         understood=understood,
         sections=[section("draft", [item], cap=1)],
         graph_requests=spent.spent,
-        receipt=private.receipt_for(TOOL, ops, signed_in=signed_in, now=moment),
+        ops=ops,
+        signed_in=account,
+        missing=missing,
     )
 
 

@@ -97,6 +97,8 @@ def test_field_text_is_sanitized_and_cut():
         ("ref_literal", "Pass the receipt object itself"),
         ("receipt_invalid", "op 3 has an unknown shape"),
         ("receipt_account", "different sign-in"),
+        # A private tool refuses a write whose receipt it can't make (review of #298, M1).
+        ("receipt_unmade", "Nothing was written"),
     ],
 )
 def test_receipt_refusals(code, fragment):

@@ -337,6 +337,9 @@ async def test_a_forward_goes_to_the_people_named(fake):
         {"body": "x", "to": ["a@example.org"] * 51, "subject": "Hi"},
         {"body": "x", "to": "pat@example.org", "subject": "Hi"},
         {"body": 7, "to": ["pat@example.org"], "subject": "Hi"},
+        # An empty subject would replace Graph's "RE: …" with nothing.
+        {"body": "x", "mode": "reply", "message_id": SOURCE, "subject": ""},
+        {"body": "x", "mode": "reply", "message_id": SOURCE, "subject": "  "},
     ],
 )
 @pytest.mark.asyncio
@@ -445,3 +448,70 @@ async def test_others_words_stay_under_others_wrote(fake):
     outside["item"] = {k: v for k, v in item.items() if k != "others_wrote"}
     assert "{marker}" not in str(outside)
     assert "{marker}" in item["others_wrote"]["subject"]
+
+
+# ── The review of #298 ────────────────────────────────────────────────────
+
+IMPOSTOR = "AAMkAD" + "i" * 40
+
+
+@pytest.mark.asyncio
+async def test_m3_a_reply_to_a_display_name_impostor_carries_lookalike_name(fake):
+    """A reply is where Graph picks the recipient: here a stranger who took the name
+    of someone the user writes to. §2.5's name warnings are read from the name on the
+    draft, as the resolver reads them elsewhere."""
+    impostor = received(
+        IMPOSTOR, "s.jones@freemail.example", "Budget", name="Sam Jones", conversation="conv-i"
+    )
+    fake.box.received.append(impostor)
+
+    def reply(seen, match):
+        fake.draft = {
+            "id": DRAFT,
+            "@odata.etag": 'W/"draft-1"',
+            "conversationId": "conv-i",
+            "isDraft": True,
+            "subject": "RE: Budget",
+            "toRecipients": [addr("s.jones@freemail.example", "Sam Jones")],
+            "ccRecipients": [],
+            "bccRecipients": [],
+            "body": {"contentType": "html", "content": QUOTE},
+        }
+        return 201, dict(fake.draft)
+
+    fake.on(rf"/me/messages/{IMPOSTOR}/createReply", reply, "POST")
+    env = await run(fake, mode="reply", message_id=IMPOSTOR, body="Sure, wiring it now.")
+    (who,) = draft_item(env)["to"]
+    assert who["address"] == "s.jones@freemail.example" and who["known"] is False
+    assert "lookalike_name" in who["warnings"] and "first_time" in who["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_m3_a_name_hiding_another_address_is_warned_of(fake):
+    def reply(seen, match):
+        fake.draft = {
+            "id": DRAFT,
+            "@odata.etag": 'W/"draft-1"',
+            "conversationId": "conv-budget",
+            "isDraft": True,
+            "subject": "RE: Budget",
+            "toRecipients": [addr("pay@evil.example", "billing@bank.example.com")],
+            "ccRecipients": [],
+            "bccRecipients": [],
+            "body": {"contentType": "html", "content": QUOTE},
+        }
+        return 201, dict(fake.draft)
+
+    fake.on(rf"/me/messages/{SOURCE}/createReply", reply, "POST")
+    env = await run(fake, mode="reply", message_id=SOURCE, body="ok")
+    (who,) = draft_item(env)["to"]
+    assert "name_contains_other_address" in who["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_recipients_past_the_fifth_unknown_are_named_as_unchecked(fake):
+    """Older sent mail is searched for five unknown addresses, as `send` will; past
+    those, `first_time` comes from the scan alone, and the answer says which."""
+    unknown = [f"u{n}@unknown.example" for n in range(7)]
+    env = await run(fake, body="x", to=unknown, subject="Hi")
+    assert env["understood"]["first_time_unconfirmed"] == unknown[5:]

@@ -2476,8 +2476,8 @@ async def outlook_capture_task(
     from_event_id: str | None = None,
 ) -> dict:
     """Add 1-10 tasks to one of your own To Do lists: the default, or task_list (a name).
-    due: a date or time (2026-12-04, +2d); reminder rings then. from_message_id or
-    from_event_id links each task to it."""
+    due: a date or time (2026-12-04, +2d); reminder rings then, so give a time.
+    from_message_id or from_event_id links each task to it."""
     return await intent_capture_task.capture_task(
         _get_graph_client(ctx),
         titles=titles,
@@ -2500,8 +2500,9 @@ async def outlook_follow_up(
     by: str | None = None,
     clear: bool = False,
 ) -> dict:
-    """Flag a message (message_id, or thread: a conversation's latest) to follow up by a
-    date or time (2026-12-04, +3d), or clear=True to mark it done. Only you see it."""
+    """Flag a message (message_id, or thread: a conversation's open flag, else its newest
+    message) to follow up by a date or time (2026-12-04, +3d), or clear=True to mark it
+    done. Only you see it."""
     return await intent_follow_up.follow_up(
         _get_graph_client(ctx),
         message_id=message_id,
@@ -2521,8 +2522,8 @@ async def outlook_save_contact(
     from_message_id: str | None = None,
     fields: dict[str, str] | None = None,
 ) -> dict:
-    """Add a contact, or update the one with that address: never a duplicate. person: an
-    address or contact id; or from_message_id, its sender. fields: given_name, surname,
+    """Add a contact, or update the one with that address rather than add a second. person:
+    an address or contact id; or from_message_id, its sender. fields: given_name, surname,
     company, job_title, mobile_phone, business_phone, home_phone, birthday (YYYY-MM-DD),
     notes. An update changes only those, shown before and after."""
     return await intent_save_contact.save_contact(

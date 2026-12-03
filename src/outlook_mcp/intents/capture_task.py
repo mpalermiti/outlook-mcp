@@ -7,8 +7,8 @@ One to ten titles, one POST each, all to one list: the default list (To Do's
   outright, whatever the settings: a task there shows its owner what was written.
   The ``flaggedEmails`` list mirrors flagged mail and takes no tasks (§8.3).
 - **Times** are typed (§3): ``due`` is a date or a time, a wall time in the config's
-  zone, and not before today. ``reminder`` rings at ``due``; Graph ignores a
-  reminder with no time, so it needs one.
+  zone, and not before today. ``reminder`` rings at ``due``, so it needs a ``due``
+  with a time: a date alone would ring at midnight (review of #298, S4).
 - **The link back.** ``from_message_id`` or ``from_event_id`` adds a
   ``linkedResources`` entry to each task, in the same POST: the source's Outlook
   link, its id, and its subject as the link's name (the sender's words, shown on
@@ -17,8 +17,8 @@ One to ten titles, one POST each, all to one list: the default list (To Do's
   deletes them, which To Do can't take back (§6.2).
 - **Part made.** A POST that fails after the first leaves the tasks made so far, so
   the answer is ``done`` with those, ``partial``, the failure, and the indexes of the
-  titles not made. Raising would hide tasks that exist, and a retry would make them
-  twice.
+  titles not made, whatever the failure was. Raising would hide tasks that exist, and
+  a retry would make them twice.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
 
-from outlook_mcp.errors import NoMatchError
+from outlook_mcp.errors import NoMatchError, OutlookMCPError
 from outlook_mcp.intents import budget, private, receipts
 from outlook_mcp.intents.budget import RequestBudget
 from outlook_mcp.intents.envelope import failure, others_wrote, section, why
@@ -123,8 +123,11 @@ async def capture_task(
     wanted = check_words(task_list, "task_list") if task_list is not None else None
     if not isinstance(reminder, bool):
         raise ValueError("reminder must be true or false.")
-    if reminder and due is None:
-        raise ValueError("reminder rings at `due`: pass due with it, such as 2026-12-04T09:00.")
+    if reminder and (due is None or private.is_date_only(due)):
+        raise ValueError(
+            "reminder rings at `due`, so due needs a time as well as a date, such as "
+            "2026-12-04T09:00."
+        )
     if from_message_id is not None and from_event_id is not None:
         raise ValueError("Link the tasks to one source: from_message_id or from_event_id.")
     source_id = from_message_id if from_message_id is not None else from_event_id
@@ -132,6 +135,7 @@ async def capture_task(
         source_id = validate_graph_id(source_id)
     zone = private.write_zone(config.timezone)
     dated = private.due_time(due, "due", zone, moment) if due is not None else None
+    account = private.require_account(signed_in)
 
     spent = RequestBudget(min(budget.CEILINGS[TOOL], 10 + 2 * len(titles)))
     async with IntentGraph(graph_client.credential, spent) as graph:
@@ -159,7 +163,7 @@ async def capture_task(
                 body["linkedResources"] = [link]
             try:
                 reply = await graph.write("POST", path, body, ids=False)
-            except private.AFTER_WRITE_ERRORS as error:
+            except (OutlookMCPError, *private.AFTER_WRITE_ERRORS) as error:
                 if not made:
                     raise  # nothing written: the error is the answer
                 broke = error
@@ -167,21 +171,23 @@ async def capture_task(
             made.append((title, reply))
 
     ops: list[dict] = []
+    missing: list[str] = []
     items = []
     for title, reply in made:
         task_id = reply.get("id")
-        if isinstance(task_id, str):
-            try:
-                ops.append(
-                    receipts.created(
-                        "task",
-                        task_id,
-                        parent=chosen.id,
-                        etag_after=private.etag(reply.get("@odata.etag")),
-                    )
+        try:
+            if not isinstance(task_id, str):
+                raise ValueError("no id")
+            ops.append(
+                receipts.created(
+                    "task",
+                    task_id,
+                    parent=chosen.id,
+                    etag_after=private.etag(reply.get("@odata.etag")),
                 )
-            except ValueError:
-                pass
+            )
+        except ValueError:
+            missing.append(private.NO_ID)
         items.append(
             {
                 "kind": "task",
@@ -218,6 +224,8 @@ async def capture_task(
         understood=understood,
         sections=[section("tasks", items, cap=TITLES_MAX)],
         graph_requests=spent.spent,
-        receipt=private.receipt_for(TOOL, ops, signed_in=signed_in, now=moment),
+        ops=ops,
+        signed_in=account,
+        missing=missing,
         failed_sections=failed,
     )

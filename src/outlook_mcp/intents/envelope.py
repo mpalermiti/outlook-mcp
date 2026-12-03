@@ -82,8 +82,9 @@ OTHERS_WROTE_CAPS = {
     "given_name": 64,
     "surname": 64,
     "mobile_phone": 40,
-    "business_phone": 40,
-    "home_phone": 40,
+    # Every number of the list a new one replaces.
+    "business_phone": 120,
+    "home_phone": 120,
     "notes": 160,
 }
 

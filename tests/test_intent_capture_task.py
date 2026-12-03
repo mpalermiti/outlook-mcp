@@ -195,6 +195,8 @@ async def test_a_list_id_is_taken_as_is(fake):
         {"titles": ["x" * 256]},
         {"titles": "just one"},
         {"titles": ["x"], "reminder": True},
+        # A date has no time to ring at: it would ring at midnight.
+        {"titles": ["x"], "due": "2026-12-05", "reminder": True},
         {"titles": ["x"], "due": "3d"},
         {"titles": ["x"], "due": "next friday"},
         {"titles": ["x"], "from_message_id": MESSAGE, "from_event_id": EVENT},

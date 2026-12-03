@@ -495,6 +495,12 @@ _RECEIPT_REFUSALS: dict[str, tuple[str, str | None]] = {
         "This receipt was made for a different sign-in. Nothing was planned.",
         None,
     ),
+    # A private intent tool makes the receipt for a write before the write, and a write
+    # whose receipt it can't make never goes out (review of #298, M1).
+    "receipt_unmade": (
+        "Nothing was written: the undo receipt for this change couldn't be made ({problem}).",
+        "Tell the person; the change can be made by hand in Outlook.",
+    ),
     # Receipts are sealed with a key drawn when the server starts (intent contracts §6.1).
     "receipt_unverified": (
         "This receipt can't be verified. Nothing was planned. Either the server has "
@@ -506,7 +512,8 @@ _RECEIPT_REFUSALS: dict[str, tuple[str, str | None]] = {
 
 
 class ReceiptError(OutlookMCPError):
-    """``outlook_undo`` refused a receipt (intent contracts §6.1, §11.1).
+    """``outlook_undo`` refused a receipt (intent contracts §6.1, §11.1), or a private
+    tool refused a write whose receipt it couldn't make (``receipt_unmade``).
 
     ``problem`` names what is wrong in server words (``receipt_invalid``); it never
     quotes the receipt back.
