@@ -51,6 +51,8 @@ def message(
         "receivedDateTime": stamp(days_ago - n / 1000),
         "subject": subject if subject is not None else f"Newsletter {n}",
         "isRead": read,
+        # Graph returns it whenever it is selected; a row without it counts as asking.
+        "isReadReceiptRequested": False,
         "categories": list(categories or []),
         "flag": flag or {"flagStatus": "notFlagged"},
         "parentFolderId": folder,

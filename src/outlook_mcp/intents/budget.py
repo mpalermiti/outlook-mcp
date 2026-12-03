@@ -35,8 +35,9 @@ CEILINGS = {
     "outlook_open_loops": 40,
     "outlook_catch_up": 40,
     "outlook_brief": 40,
-    # §1.8: tidy reads the folders it names and one listing, or a scan of 10 pages.
-    "outlook_tidy": 30,
+    # §1.8: tidy reads the well-known folders (5), the folders it names with every
+    # folder above them up to the top (up to 11 each), and one listing or a scan of 10.
+    "outlook_tidy": 40,
 }
 
 # Units on the limiter: one request, an unordered `$batch` (all four slots), or a

@@ -558,3 +558,156 @@ def test_n9_carry_out_names_the_person_as_the_approver():
 
 def test_root_constant_is_the_top():
     assert ROOT == "root-id"
+
+
+# ── Round 2 of the review (R2-1 to R2-4) ──────────────────────────────────
+#
+# R2-1  The parent walk stopped at six levels, so a target seven deep in Deleted Items
+#       read as outside it. The walk now goes to the root, and a walk that can't reach
+#       it (too deep, a parent it can't read or name) refuses: never "not in a bin".
+# R2-2  If the bins' ids couldn't be read, no folder was in a bin. Deleted Items and
+#       Junk Email are now required; only Archive and Outbox may be missing, on a 404.
+# R2-3  A row without `isReadReceiptRequested` counts as asking.
+# R2-4  A move into a bin leaves out read-receipt mail, as a delete does.
+
+
+def _chain(box, top: str, names: list[str]) -> str:
+    """A chain of folders under ``top``; returns the deepest one's id."""
+    parent = top
+    for n, name in enumerate(names):
+        folder_id = f"chain-{n}-id"
+        box.folders[folder_id] = {"id": folder_id, "displayName": name, "parentFolderId": parent}
+        parent = folder_id
+    return parent
+
+
+@pytest.mark.parametrize("depth", [7, 10])
+async def test_r2_1_a_target_deep_in_deleted_items_is_seen_as_inside_it(box, plan_store, depth):
+    names = [f"Level{n}" for n in range(depth - 1)] + ["Processed"]
+    _chain(box, DELETED, names)
+    box.messages = [message(i) for i in range(3)]
+    with pytest.raises(ValueError, match="inside Deleted Items"):
+        await make_plan(box, plan_store, action="move", to="Processed")
+    env = await make_plan(box, plan_store, action="move", to="Deleted Items/" + "/".join(names))
+    assert env["plan"]["target"]["within"] == "deleteditems"
+    assert "That folder is inside Deleted Items" in env["plan"]["says"]
+
+
+async def test_r2_1_a_walk_that_cannot_reach_the_top_refuses(box, plan_store):
+    names = [f"Level{n}" for n in range(tidy.FOLDER_DEPTH_MAX + 1)]
+    _chain(box, INBOX, names)
+    box.messages = [message(i) for i in range(2)]
+    with pytest.raises(ValueError, match="can't tell where"):
+        await make_plan(box, plan_store, action="move", to="Inbox/" + "/".join(names))
+    assert writes(box) == []
+
+
+async def test_r2_1_a_parent_that_cannot_be_read_refuses(box, plan_store):
+    leaf = _chain(box, INBOX, ["Projects", "Processed"])
+    box.messages = [message(i) for i in range(2)]
+    plain = box._folder
+
+    def folder(seen, match):
+        if match.group(1) == "chain-0-id":
+            return error(500, "InternalServerError")
+        return plain(seen, match)
+
+    box.graph.on(r"/me/mailFolders/([^/]+)", folder)
+    with pytest.raises(Exception):  # noqa: B017 - a Graph error, or the refusal: either stops it
+        await make_plan(box, plan_store, action="move", to=leaf)
+    assert writes(box) == []
+
+
+async def test_r2_1_a_folder_with_no_parent_named_refuses(box, plan_store):
+    orphan = "AAMkAGOrphanFolder" + "A" * 40  # id-shaped, so it is read by id
+    box.folders[orphan] = {"id": orphan, "displayName": "Orphan", "parentFolderId": None}
+    box.messages = [message(i) for i in range(2)]
+    with pytest.raises(ValueError, match="can't tell where"):
+        await make_plan(box, plan_store, action="move", to=orphan)
+
+
+async def test_r2_1_at_carry_out_a_target_now_too_deep_refuses_before_any_write(box, plan_store):
+    leaf = _chain(box, INBOX, ["Projects", "Processed"])
+    box.messages = [message(i) for i in range(2)]
+    env = await make_plan(box, plan_store, action="move", to="Inbox/Projects/Processed")
+    # Meanwhile the tree above it grows past the walk's limit.
+    top = _chain(box, DELETED, [f"Deep{n}" for n in range(tidy.FOLDER_DEPTH_MAX)])
+    box.folders["chain-0-id"]["parentFolderId"] = top  # "Projects" now hangs below them
+    assert box.folders[leaf]["parentFolderId"] == "chain-0-id"
+    with pytest.raises(PlanRefusedError) as refused:
+        await run(box, plan_store, env)
+    assert refused.value.code == "plan_changed"
+    assert writes(box) == []
+
+
+@pytest.mark.parametrize("unread", ["deleteditems", "junkemail"])
+async def test_r2_2_a_bin_whose_id_cannot_be_read_refuses_the_plan(box, plan_store, unread):
+    _chain(box, DELETED, ["Old", "Processed"])
+    box.messages = [message(i) for i in range(3)]
+    plain = box._folder
+
+    def folder(seen, match):
+        if match.group(1).lower() == unread:
+            return error(500, "InternalServerError")
+        return plain(seen, match)
+
+    box.graph.on(r"/me/mailFolders/([^/]+)", folder)
+    with pytest.raises(Exception, match="(?i)deleted items|junk email|folder"):
+        await make_plan(box, plan_store, action="move", to="Processed")
+    assert writes(box) == []
+
+
+@pytest.mark.parametrize("missing", ["archive", "outbox"])
+async def test_r2_2_archive_or_outbox_may_be_absent_on_a_404(box, plan_store, missing):
+    box.folders.pop({"archive": ARCHIVE, "outbox": "outbox-id"}[missing])
+    box.messages = [message(i) for i in range(2)]
+    env = await make_plan(box, plan_store, action="move", to="Inbox/Receipts")
+    assert env["outcome"] == "planned"
+
+
+async def test_r2_2_archive_failing_otherwise_refuses(box, plan_store):
+    box.messages = [message(i) for i in range(2)]
+    plain = box._folder
+
+    def folder(seen, match):
+        if match.group(1).lower() == "archive":
+            return error(503, "ServiceUnavailable")
+        return plain(seen, match)
+
+    box.graph.on(r"/me/mailFolders/([^/]+)", folder)
+    with pytest.raises(Exception):  # noqa: B017
+        await make_plan(box, plan_store, action="move", to="Inbox/Receipts")
+
+
+@pytest.mark.parametrize(
+    ("row", "left"),
+    [
+        ({"isRead": False}, 1),  # the flag missing: counted as asking
+        ({"isRead": False, "isReadReceiptRequested": None}, 1),
+        ({"isRead": False, "isReadReceiptRequested": False}, 0),
+        ({"isReadReceiptRequested": True}, 1),  # read state missing: counted as unread
+        ({"isRead": True, "isReadReceiptRequested": True}, 0),
+    ],
+)
+def test_r2_3_anything_but_an_explicit_no_counts_as_asking(row, left):
+    rows = [{"id": "AAMka", "receivedDateTime": "2026-11-01T00:00:00Z", **row}]
+    assert tidy.left_out(rows, "mark_read", None)[1] == left
+    assert tidy.left_out(rows, "delete", None)[1] == left
+    assert tidy.left_out(rows, "archive", None)[1] == 0
+
+
+@pytest.mark.parametrize("to", ["Deleted Items/Old", "junkemail", "Junk Email/Spam"])
+async def test_r2_4_a_move_into_a_bin_leaves_out_read_receipt_mail(box, plan_store, to):
+    _chain(box, DELETED, ["Old"])
+    box.folders["spam-id"] = {"id": "spam-id", "displayName": "Spam", "parentFolderId": JUNK}
+    box.messages = [message(i) for i in range(3)]
+    box.messages[0]["isReadReceiptRequested"] = True
+    env = await make_plan(box, plan_store, action="move", to=to)
+    assert env["plan"]["read_receipts"] == 1 and env["plan"]["count"]["covered"] == 2
+    assert (
+        "Left out: 1 asking for a read receipt, which could tell the sender"
+        in (env["plan"]["says"])
+    )
+    # An ordinary move keeps them.
+    env = await make_plan(box, plan_store, action="move", to="Inbox/Receipts")
+    assert env["plan"]["read_receipts"] == 0 and env["plan"]["count"]["covered"] == 3

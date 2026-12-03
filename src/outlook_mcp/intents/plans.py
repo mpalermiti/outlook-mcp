@@ -784,8 +784,9 @@ class ActDeadline:
 
 
 # A tidy move reads its target folder again before writing (§5.11, review S1): the
-# well-known folders' ids (5, one $batch) and the folder with its parents (at most 7).
-TIDY_TARGET_READS = 12
+# well-known folders' ids (5, one $batch) and the folder with its parents, up to the
+# top (at most 1 + tidy.FOLDER_DEPTH_MAX = 11; review R2-1).
+TIDY_TARGET_READS = 16
 _TIDY_MOVES = frozenset({"archive", "move", "delete"})
 
 

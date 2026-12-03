@@ -226,12 +226,16 @@ async def _check_target(graph: IntentGraph, plan: Mapping[str, Any]) -> None:
         if error.status_code == 404:
             raise PlanRefusedError("plan_changed", changes=_TARGET_GONE) from None
         raise
+    except ValueError:
+        # The walk couldn't reach the top: where the folder is now is unknown (R2-1).
+        raise PlanRefusedError("plan_changed", changes=_TARGET_UNKNOWN) from None
     if now != plan["target"]:
         raise PlanRefusedError("plan_changed", changes=_TARGET_MOVED)
 
 
 _TARGET_GONE = "the folder this plan moves mail to is gone"
 _TARGET_MOVED = "the folder this plan moves mail to was renamed, moved or deleted"
+_TARGET_UNKNOWN = "where the folder this plan moves mail to sits can no longer be told"
 
 
 def _graph_code(reply: Mapping[str, Any]) -> tuple[str | None, str | None]:

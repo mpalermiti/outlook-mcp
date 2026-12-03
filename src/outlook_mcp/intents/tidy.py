@@ -97,7 +97,9 @@ SENDER_DOMAINS_MAX = 5
 SCAN_TOP = 100
 SCAN_PAGES = 10
 BY_SENDER_MAX = 10
-FOLDER_DEPTH_MAX = 6
+# Parents read above a folder before the walk must have reached the top. A folder
+# deeper than this is refused, never guessed to be outside a bin (review R2-1).
+FOLDER_DEPTH_MAX = 10
 LIST_SELECT = "id,from,receivedDateTime,subject,isRead,isReadReceiptRequested"
 CATEGORY_MAX = 255
 # Where an archive and a delete go: Graph's well-known names (§5.4: delete moves mail
@@ -109,8 +111,27 @@ WELL_KNOWN_READ = ("msgfolderroot", "deleteditems", "junkemail", "outbox", "arch
 WELL_KNOWN_TARGETS = frozenset({"deleteditems", "junkemail", "archive"})
 BINS = ("deleteditems", "junkemail")
 # Actions that could tell a sender something on unread mail that asks for a read
-# receipt: marking it read, or deleting it unread (review S5; unproven either way).
+# receipt: marking it read, or deleting it unread, which a move into a bin is too
+# (review S5, R2-4; unproven either way).
 READ_RECEIPT_ACTIONS = frozenset({"mark_read", "delete"})
+# Well-known folders every mailbox has: a failed read of one refuses the plan, since
+# without its id no folder could be seen inside it (review R2-2). The others may be
+# missing, and only a 404 says so.
+REQUIRED_WELL_KNOWN = frozenset({"msgfolderroot", "deleteditems", "junkemail"})
+
+
+def into_a_bin(target: object) -> bool:
+    """Whether a folder target is Junk Email, or sits below Deleted Items or Junk Email."""
+    return isinstance(target, Mapping) and (
+        target.get("within") is not None or target.get("well_known") == "junkemail"
+    )
+
+
+def withholds_read_receipts(action: str, target: object) -> bool:
+    """Whether this plan leaves out unread mail that asks for a read receipt."""
+    return action in READ_RECEIPT_ACTIONS or (action == "move" and into_a_bin(target))
+
+
 # A rule can keep doing these; the others have no rule action (§5.4).
 _RULE_VERBS = {
     "archive": "archive",
@@ -363,8 +384,8 @@ def check(plan: Mapping[str, Any]) -> None:
     if covered != len(ids) or not 1 <= covered <= plans.TIDY_MAX_MESSAGES:
         raise ValueError("count.covered is not the number of ids")
     withheld = plan["read_receipts"]
-    if withheld and action not in READ_RECEIPT_ACTIONS:
-        raise ValueError("only mark_read and delete leave out read-receipt requests")
+    if withheld and not withholds_read_receipts(action, target):
+        raise ValueError("only mark_read, delete and a move into a bin leave out receipts")
     if covered + withheld > plans.TIDY_MAX_MESSAGES:
         raise ValueError("the plan read more than 100 messages")
     total, remaining = count["total"], count["remaining"]
@@ -860,17 +881,36 @@ def _shown_name(name: object) -> str:
 
 async def well_known_ids(graph: IntentGraph) -> dict[str, str]:
     """The ids of the folders tidy knows by name (``WELL_KNOWN_READ``), in one ``$batch``:
-    a folder is recognised by its id, never by its display name (review M2). A folder
-    the mailbox lacks (an Archive never made) is left out."""
+    a folder is recognised by its id, never by its display name (review M2).
+
+    The top, Deleted Items and Junk Email must answer: without their ids no folder could
+    be seen inside a bin, so a failed read refuses (review R2-2). Archive and Outbox
+    may be missing from a mailbox, and only a 404 says so; any other failure refuses.
+    """
     urls = [f"/me/mailFolders/{name}?$select=id" for name in WELL_KNOWN_READ]
     found: dict[str, str] = {}
     for name, reply in zip(WELL_KNOWN_READ, await graph.batch(urls, ids=False), strict=True):
         body = reply.get("body") if isinstance(reply.get("body"), Mapping) else {}
-        if reply.get("status") == 200 and isinstance(body.get("id"), str):
+        status = reply.get("status")
+        if status == 200 and isinstance(body.get("id"), str):
             found[name] = shapes.check_id(body["id"], f"{name} id")
-    if "msgfolderroot" not in found:
-        raise GraphAPIError(0, "NoRootFolder", "The mailbox's folder tree could not be read.")
+        elif name in REQUIRED_WELL_KNOWN or status != 404:
+            raise GraphAPIError(
+                status if isinstance(status, int) else 0,
+                "WellKnownFolderUnread",
+                "The server couldn't read where the Inbox's top, Deleted Items, Junk Email, "
+                "Archive and Outbox are, so it can't tell whether a folder is inside Deleted "
+                "Items or Junk Email. Nothing was planned or done; try again.",
+            )
     return found
+
+
+_CANT_TELL = (
+    "The server can't tell where the folder {path} sits: it is more than {depth} folders "
+    "deep, or a folder above it couldn't be read. So it can't say whether that folder is "
+    "inside Deleted Items or Junk Email, and nothing was planned. Use a folder nearer the "
+    "top."
+)
 
 
 async def read_folder(graph: IntentGraph, ref: str, known: Mapping[str, str]) -> dict:
@@ -884,16 +924,26 @@ async def read_folder(graph: IntentGraph, ref: str, known: Mapping[str, str]) ->
     names = [_shown_name(row.get("displayName"))]
     above_ids: list[str] = []
     parent = row.get("parentFolderId")
-    for _ in range(FOLDER_DEPTH_MAX):
-        if not isinstance(parent, str) or parent == known["msgfolderroot"]:
+    root = known["msgfolderroot"]
+    if folder_id == root:
+        raise ValueError("The top of the mailbox is not a folder to tidy; name a folder in it.")
+    # Walk up to the top, collecting every folder above. A walk that can't reach the top,
+    # too deep or with a parent missing, refuses: never "not in a bin" (review R2-1).
+    reached = False
+    for _ in range(FOLDER_DEPTH_MAX + 1):
+        if parent == root:
+            reached = True
+            break
+        if not isinstance(parent, str) or len(above_ids) == FOLDER_DEPTH_MAX:
             break
         parent = shapes.check_id(parent, "parent folder id")
         above_ids.append(parent)
         above = await graph.get(f"/me/mailFolders/{quote(parent, safe='')}", select, ids=False)
         names.insert(0, _shown_name(above.get("displayName")))
         parent = above.get("parentFolderId")
-    else:
-        names.insert(0, "…")
+    if not reached:
+        shown = "/".join(names)[-80:]
+        raise ValueError(_CANT_TELL.format(path=shown, depth=FOLDER_DEPTH_MAX))
     path = shapes.check_plain("/".join(names)[:1_024], "folder path")
     well_known = next(
         (n for n, i in known.items() if i == folder_id and n != "msgfolderroot"), None
@@ -1007,22 +1057,24 @@ def check_target(
         )
 
 
-def left_out(rows: list[Mapping[str, Any]], action: str) -> tuple[list[dict], int]:
-    """The oldest 100 rows, less the unread ones that ask for a read receipt when the
-    action could answer one (mark_read, or deleting unread mail), and how many those were.
+def asks_for_read_receipt(row: Mapping[str, Any]) -> bool:
+    """Unread mail that may ask for a read receipt. Fail safe (review R2-3): only an
+    explicit ``isReadReceiptRequested: false``, or an explicit ``isRead: true``, says no."""
+    return row.get("isReadReceiptRequested") is not False and row.get("isRead") is not True
+
+
+def left_out(rows: list[Mapping[str, Any]], action: str, target: object) -> tuple[list[dict], int]:
+    """The oldest 100 rows, less the unread ones that may ask for a read receipt when the
+    plan could answer one (mark_read, a delete, a move into a bin), and how many those were.
 
     Unproven either way: whether Graph's mark-read or move sends a read receipt, or a
     "deleted without being read" notice, on a personal mailbox. Until a two-account live
-    probe settles it, such mail is left out and the summary says so (review S5).
+    probe settles it, such mail is left out and the summary says so (review S5, R2-3, R2-4).
     """
     first = sorted(rows, key=_received)[: plans.TIDY_MAX_MESSAGES]
-    if action not in READ_RECEIPT_ACTIONS:
+    if not withholds_read_receipts(action, target):
         return [dict(r) for r in first], 0
-    kept = [
-        dict(r)
-        for r in first
-        if not (r.get("isReadReceiptRequested") is True and r.get("isRead") is False)
-    ]
+    kept = [dict(r) for r in first if not asks_for_read_receipt(r)]
     return kept, len(first) - len(kept)
 
 
@@ -1140,7 +1192,7 @@ async def plan_tidy(
             rows, total, exact, scanned = await _listing(
                 graph, source["folder_id"], selection, action, as_of
             )
-            rows, withheld = left_out(rows, action)
+            rows, withheld = left_out(rows, action, target)
             was = None
             if from_now_on == "other" and rows:
                 was = await _override_was(graph, selection["from"][0])
