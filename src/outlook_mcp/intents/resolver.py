@@ -97,6 +97,8 @@ SENT_SELECT_PLAIN = (
 )
 SENT_SELECT = SENT_SELECT_PLAIN + ",microsoft.graph.eventMessage/meetingMessageType"
 SENT_PAGES = 3
+# Q1's query, newest first; `sent_table` and `get_with_sent_table` send it.
+_SENT_QUERY = {"$select": SENT_SELECT, "$orderby": "sentDateTime desc", "$top": 100}
 RECIPIENTS_SELECT = "toRecipients,ccRecipients,bccRecipients,sentDateTime,subject"
 # The phones too (the step-6 eval: "what's Sam's number?" took a contact read per
 # candidate after find had already read each contact).
@@ -239,28 +241,47 @@ class Lookup:
         """Q1, once per call and never kept after it (house rule; decision D6 is open).
         ``pages`` of 100 letters: three for a person, two for catch_up (G1)."""
         if self._sent is None:
-            query = {"$select": SENT_SELECT, "$orderby": "sentDateTime desc", "$top": 100}
             try:
-                body = await self.graph.get(SENT_PATH, query)
+                first: dict | GraphAPIError = await self.graph.get(SENT_PATH, _SENT_QUERY)
             except GraphAPIError as error:
-                # P-SI1: a mailbox that refuses the eventMessage cast is read without it;
-                # the type annotation and the subject still drop meeting messages.
-                if error.status_code != 400:
-                    raise
-                body = await self.graph.get(SENT_PATH, {**query, "$select": SENT_SELECT_PLAIN})
-            rows = list(body.get("value") or [])
-            for _ in range(pages - 1):
-                link = body.get("@odata.nextLink")
-                if not isinstance(link, str) or not link:
-                    break
-                body = await self.graph.follow(link)
-                rows += body.get("value") or []
-            left = body.get("@odata.nextLink")
-            self.sent_capped = isinstance(left, str) and bool(left)
-            times = [t for t in (parse_time(r.get("sentDateTime")) for r in rows) if t]
-            self.sent_oldest = min(times) if times else None
-            self._sent = build_sent_table(rows, signed_in=self.signed_in)
+                first = error
+            await self._build_sent(first, pages)
+        assert self._sent is not None
         return self._sent
+
+    async def get_with_sent_table(self, path: str, params: dict, pages: int = SENT_PAGES) -> dict:
+        """One read and Q1's first page in one request, when the table is not read yet:
+        neither depends on the other (step 7a, step 0). The read's failure raises as
+        ``graph.get`` would; the table is built as ``sent_table`` builds it."""
+        if self._sent is not None:
+            return await self.graph.get(path, params)
+        body, first = await self.graph.get_many([(path, params), (SENT_PATH, _SENT_QUERY)])
+        if isinstance(body, GraphAPIError):
+            raise body
+        await self._build_sent(first, pages)
+        return body
+
+    async def _build_sent(self, first: dict | GraphAPIError, pages: int) -> None:
+        """The sent table from Q1's first page (or its failure), and its later pages."""
+        if isinstance(first, GraphAPIError):
+            # P-SI1: a mailbox that refuses the eventMessage cast is read without it;
+            # the type annotation and the subject still drop meeting messages.
+            if first.status_code != 400:
+                raise first
+            first = await self.graph.get(SENT_PATH, {**_SENT_QUERY, "$select": SENT_SELECT_PLAIN})
+        body = first
+        rows = list(body.get("value") or [])
+        for _ in range(pages - 1):
+            link = body.get("@odata.nextLink")
+            if not isinstance(link, str) or not link:
+                break
+            body = await self.graph.follow(link)
+            rows += body.get("value") or []
+        left = body.get("@odata.nextLink")
+        self.sent_capped = isinstance(left, str) and bool(left)
+        times = [t for t in (parse_time(r.get("sentDateTime")) for r in rows) if t]
+        self.sent_oldest = min(times) if times else None
+        self._sent = build_sent_table(rows, signed_in=self.signed_in)
 
 
 @contextlib.asynccontextmanager
@@ -1109,9 +1130,14 @@ async def _mail(
         older_than=filters.before,
         has_attachments=True if kind == "file" else filters.has_file,
     )
-    body = await lookup.graph.get(
-        path, {"$search": search_kql(selection), "$select": select, "$top": SEARCH_TOP}
-    )
+    query = {"$search": search_kql(selection), "$select": select, "$top": SEARCH_TOP}
+    if kind == "draft":
+        body = await lookup.graph.get(path, query)  # the owner's own: no sent table
+    else:
+        # The search and the sent table in one request: neither needs the other, and
+        # the table's reply still sets the id family before the search's ids are
+        # translated (step 7a, step 0).
+        body = await lookup.get_with_sent_table(path, query)
     rows = [r for r in body.get("value") or [] if matches_locally(r, selection)]
     not_searched: list[str] = []
     if body.get("@odata.nextLink"):

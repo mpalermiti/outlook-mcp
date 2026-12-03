@@ -63,6 +63,7 @@ from outlook_mcp.intents.reading import (
     open_tasks,
     outcome_of,
     read_view,
+    read_views,
     task_item,
     thread_item,
     window_echo,
@@ -519,23 +520,35 @@ async def _person(ctx: _Context, words: str):
     async def mail() -> tuple[list[dict], dict]:
         """P2: from them in the window, outside Junk and Deleted Items; P3: letters to
         them (P-SE1: only exact addresses). Then the sender check of the messages
-        ``next`` may point at (review E1)."""
-        received = await lookup.graph.get(
-            "/me/messages",
-            {
-                "$filter": (
-                    f"receivedDateTime ge {utc(ctx.start)} and "
-                    f"from/emailAddress/address eq '{_literal(address)}'"
+        ``next`` may point at (review E1). P2 and P3 go out in one request: neither
+        needs the other (step 7a, step 0)."""
+        received, letters = await lookup.graph.get_many(
+            [
+                (
+                    "/me/messages",
+                    {
+                        "$filter": (
+                            f"receivedDateTime ge {utc(ctx.start)} and "
+                            f"from/emailAddress/address eq '{_literal(address)}'"
+                        ),
+                        "$orderby": "receivedDateTime desc",
+                        "$top": MAIL_TOP,
+                        "$select": MESSAGE_SELECT,
+                    },
                 ),
-                "$orderby": "receivedDateTime desc",
-                "$top": MAIL_TOP,
-                "$select": MESSAGE_SELECT,
-            },
+                (
+                    SENT_PATH,
+                    {
+                        "$search": f'"recipients:{address}"',
+                        "$select": LETTER_SELECT,
+                        "$top": MAIL_TOP,
+                    },
+                ),
+            ]
         )
-        letters = await lookup.graph.get(
-            SENT_PATH,
-            {"$search": f'"recipients:{address}"', "$select": LETTER_SELECT, "$top": MAIL_TOP},
-        )
+        for read in (received, letters):
+            if isinstance(read, GraphAPIError):
+                raise read
         # Only the newest MAIL_TOP each way are read: say so when there may be more.
         if _full(received, MAIL_TOP):
             not_covered.append(f"mail_from_them_beyond_{MAIL_TOP}")
@@ -961,17 +974,18 @@ async def _topic(ctx: _Context, words: str):
     selection = MailSelection(words=words, newer_than=ctx.start)
 
     async def mail():
-        # T1: the words, over all mail, within the look-back.
-        body = await lookup.graph.get(
+        # T1: the words, over all mail, within the look-back. As built, with the sent
+        # table (Q1), so a sender's `known` and the lookalike checks are real, beyond
+        # §12.5's arithmetic; in the same request, since neither needs the other (step
+        # 7a, step 0). Its list reply also sets the id family before the search's
+        # regular ids are translated (live round 1).
+        body = await lookup.get_with_sent_table(
             "/me/messages",
             {"$search": search_kql(selection), "$select": MESSAGE_SELECT, "$top": TOPIC_TOP},
         )
         if _full(body, TOPIC_TOP):
             topic_missed.append(f"search_hits_beyond_{TOPIC_TOP}")
         rows = [r for r in body.get("value") or [] if matches_locally(r, selection)]
-        # As built: the sent table (Q1), so a sender's `known` and the lookalike checks
-        # are real, beyond §12.5's arithmetic. Its list reply also sets the id family
-        # before the search's regular ids are translated (live round 1).
         table = await lookup.sent_table()
         return await _immutable(lookup, rows), table
 
@@ -983,15 +997,17 @@ async def _topic(ctx: _Context, words: str):
         calendars.sort(key=lambda c: 0 if getattr(c, "is_default_calendar", False) else 1)
         missed = ["calendars_beyond_5"] if len(calendars) > TOPIC_CALENDARS else []
         found: dict[str, tuple[dict, str]] = {}
-        for calendar in calendars[:TOPIC_CALENDARS]:
-            rows, more = await read_view(
-                lookup,
-                f"/me/calendars/{quote(calendar.id, safe='')}/calendarView",
-                ctx.now - MEETING_SPAN,
-                ctx.now + MEETING_SPAN,
-                TOPIC_EVENT_SELECT,
-                pages=1,
-            )
+        chosen = calendars[:TOPIC_CALENDARS]
+        # Every calendar's page in one request (step 7a, step 0).
+        views = await read_views(
+            lookup,
+            [f"/me/calendars/{quote(c.id, safe='')}/calendarView" for c in chosen],
+            ctx.now - MEETING_SPAN,
+            ctx.now + MEETING_SPAN,
+            TOPIC_EVENT_SELECT,
+            pages=1,
+        )
+        for calendar, (rows, more) in zip(chosen, views, strict=True):
             if more and "events_beyond_100" not in missed:
                 missed.append("events_beyond_100")
             for row in rows:

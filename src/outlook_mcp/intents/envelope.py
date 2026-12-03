@@ -326,6 +326,136 @@ def build_next(suggestions: Iterable[dict], loaded_tools: frozenset[str]) -> lis
     return [s for s in suggestions if s["tool"] in loaded_tools][:5]
 
 
+# ── What an answer leaves out ─────────────────────────────────────────────
+# Step-6 eval, test 4 (intents alone): intent answers were large and new on every
+# call, so the prompt cache wrote them in full, and that cost more than the tokens
+# saved. Measured over its 380 intent results, these fields repeated another field or
+# said nothing, and no agent read or passed them on. They are left out of what is
+# sent (contracts §1.4, as built). Ids an agent needs, `outcome`, `coverage`, the
+# trust fields (`sender_auth`'s result, `why`, `warnings`, `others_wrote`) stay.
+
+# Item fields that say nothing when null: absent means none.
+_NULL_MEANS_NONE = frozenset(
+    {
+        "flag",
+        "folder",
+        "first_seen",
+        "series_master_id",
+        "attendee_count",
+        "linked_message_id",
+        "message_count",
+        "name_match",
+    }
+)
+# An opaque folder id: the folder's path, when known, is `folder`.
+_NEVER_SENT = frozenset({"folder_id"})
+# `understood` echoes of a call's inputs that list every option, given or not.
+_ECHOES = ("filters", "selection")
+# Previews past a section's first few items are cut shorter: in test 4 an agent quoted
+# from a preview a quarter of the time on the first item, 9-15% further down.
+PREVIEW_FULL_ITEMS = 5
+PREVIEW_SHORT = 100
+
+
+def _domain(address: Any) -> str | None:
+    return address.rsplit("@", 1)[1] if isinstance(address, str) and "@" in address else None
+
+
+def _light_auth(auth: Any, address: Any) -> Any:
+    """``sender_auth`` with ``from_domain`` only where it says something: a domain other
+    than the address's own (a sign of spoofing), never null or the same again."""
+    if not isinstance(auth, dict):
+        return auth
+    domain = auth.get("from_domain")
+    if domain is None or domain == _domain(address):
+        return {k: v for k, v in auth.items() if k != "from_domain"}
+    return auth
+
+
+def _light_when(moment: Any, zone: str | None) -> Any:
+    """An event time without its zone's name when the answer names that zone."""
+    if isinstance(moment, dict) and zone is not None and moment.get("zone") == zone:
+        return {k: v for k, v in moment.items() if k != "zone"}
+    return moment
+
+
+def _says_nothing(signals: Any, kind: Any) -> bool:
+    """A non-person item's ``signals`` that name no match and no contact: only its score,
+    and the items are already in score order."""
+    return (
+        kind != "person"
+        and isinstance(signals, dict)
+        and signals.get("name_match") is None
+        and not signals.get("saved_contact")
+    )
+
+
+def _light_item(item: dict, zone: str | None, *, short: bool = False) -> dict:
+    """One item, lighter. ``short``: past its section's first few, so previews are cut."""
+    light: dict = {}
+    for key, value in item.items():
+        if key in _NEVER_SENT or (value is None and key in _NULL_MEANS_NONE):
+            continue
+        if key == "signals" and _says_nothing(value, item.get("kind")):
+            continue
+        if key == "signals" and isinstance(value, dict):
+            value = {k: v for k, v in value.items() if not (v is None and k in _NULL_MEANS_NONE)}
+        elif key == "others_wrote" and short and isinstance(value, dict):
+            value = {
+                k: cut(v, PREVIEW_SHORT) if k in ("preview", "body_preview") else v
+                for k, v in value.items()
+            }
+        elif key == "from" and isinstance(value, dict) and "sender_auth" in value:
+            value = {
+                **value,
+                "sender_auth": _light_auth(value["sender_auth"], value.get("address")),
+            }
+        elif key == "sender_auth":
+            # A thread's check is of its latest sender; a person's, of their address.
+            beside = (item.get("last_from") or {}).get("address") or item.get("address")
+            value = _light_auth(value, beside)
+        elif key in ("start", "end"):
+            value = _light_when(value, zone)
+        elif key == "events" and isinstance(value, list):
+            value = [_light_item(e, zone) if isinstance(e, dict) else e for e in value]
+        light[key] = value
+    if light.get("kind") == "thread":
+        # A thread's id is its conversation id, and its wait began with its latest message.
+        if light.get("conversation_id") == light.get("id"):
+            light.pop("conversation_id", None)
+        if light.get("last_at") == light.get("waiting_since"):
+            light.pop("last_at", None)
+    return light
+
+
+def lighten(env: dict) -> dict:
+    """``env`` without what repeats or says nothing (the rules above). A new envelope:
+    the input, and the items the tool built, are left as they were."""
+    understood = env.get("understood") or {}
+    window = understood.get("window") if isinstance(understood.get("window"), dict) else {}
+    zone = understood.get("zone") or window.get("zone")
+    zone = zone if isinstance(zone, str) else None
+    light_understood = dict(understood)
+    for key in _ECHOES:
+        echo = understood.get(key)
+        if isinstance(echo, dict):
+            light_understood[key] = {k: v for k, v in echo.items() if v is not None and v != []}
+    return {
+        **env,
+        "understood": light_understood,
+        "sections": [
+            {
+                **s,
+                "items": [
+                    _light_item(i, zone, short=n >= PREVIEW_FULL_ITEMS)
+                    for n, i in enumerate(s["items"])
+                ],
+            }
+            for s in env["sections"]
+        ],
+    }
+
+
 def build_envelope(
     *,
     tool: str,
@@ -359,7 +489,15 @@ def build_envelope(
         "next": next,
         "trimmed": False,
     }
+    env = lighten(env)
     return trim_to_cap(env) if trim else env
+
+
+def wire(env: dict) -> str:
+    """The envelope as it is sent: compact JSON, the form the size cap measures (§1.5).
+    The SDK would write a dict result with indent=2, about a third more characters
+    for the model to read (step-6 eval 4: 3.71M against 2.40M)."""
+    return json.dumps(env, ensure_ascii=False, separators=(",", ":"))
 
 
 def size_of(env: dict) -> int:
@@ -369,8 +507,7 @@ def size_of(env: dict) -> int:
 
 
 def _size(env: dict) -> int:
-    counted = {k: v for k, v in env.items() if k not in _UNCAPPED_KEYS}
-    return len(json.dumps(counted, ensure_ascii=False, separators=(",", ":")))
+    return len(wire({k: v for k, v in env.items() if k not in _UNCAPPED_KEYS}))
 
 
 def _all_others_wrote(node: Any) -> Iterable[dict]:

@@ -34,7 +34,7 @@ from outlook_mcp.errors import GraphAPIError, graph_json, wrap_http_status_error
 from outlook_mcp.intents import budget as _budget
 from outlook_mcp.intents import ids as _ids
 from outlook_mcp.intents.budget import RequestBudget, WeightedLimiter, batch_units
-from outlook_mcp.intents.ids import IdFamily, combine_prefer
+from outlook_mcp.intents.ids import IdFamily, combine_prefer, immutable_applied
 from outlook_mcp.throttle import retry_throttled_subrequests, send_with_retry
 from outlook_mcp.tools._delta import require_graph_url
 
@@ -197,13 +197,39 @@ class IntentGraph:
         response = await self._send("POST", GRAPH_BASE + path, units=1, content=json.dumps(body))
         return graph_json(response)
 
+    async def get_many(
+        self, requests: list[tuple[str, Mapping[str, Any] | None]], *, ids: bool = True
+    ) -> list[dict | GraphAPIError]:
+        """Independent GETs of ``(path, params)``, in one unordered ``$batch`` when there
+        are several: one request out instead of one each (step 7a, step 0: test 4 made
+        3.7 times classic's Graph requests). Each result is the body ``get`` would
+        return, or the ``GraphAPIError`` it would raise, for the caller to raise or
+        handle as it did. Counted as ``get`` would count them: one each."""
+        if len(requests) == 1:
+            path, params = requests[0]
+            try:
+                return [await self.get(path, params, ids=ids)]
+            except GraphAPIError as error:
+                return [error]
+        replies = await self.batch([build_url(p, q) for p, q in requests], ids=ids)
+        return [
+            reply["body"]
+            if isinstance(reply.get("status"), int)
+            and 200 <= reply["status"] < 300
+            and isinstance(reply.get("body"), dict)
+            else sub_error(reply)
+            for reply in replies
+        ]
+
     async def batch(self, urls: list[str], *, ids: bool = True) -> list[dict]:
         """GET each relative URL in unordered ``$batch`` envelopes of at most 20.
 
         Every sub-request is counted before the first envelope leaves, so a batch
         that would pass the budget sends nothing. Replies come back in input
         order as ``{status, headers, body}``; a failed sub-request is returned,
-        not raised, and ``sub_error`` reads it.
+        not raised, and ``sub_error`` reads it. With ``ids``, a successful
+        sub-response without ``Preference-Applied`` for immutable ids is read again
+        alone (one more request, counted), and that reply stands in for it.
         """
         if not urls:
             return []
@@ -246,10 +272,16 @@ class IntentGraph:
                     and 200 <= status < 300
                     and not _is_search(chunk[n])
                 ):
-                    # P-A4: whether a sub-request's own header is honoured, and its
-                    # Preference-Applied returned. A sub-response without it counts
-                    # as the regular family, so a mismatch shows up as "mixed".
-                    self.id_family.observe(_header(reply.get("headers"), "Preference-Applied"))
+                    applied = _header(reply.get("headers"), "Preference-Applied")
+                    if immutable_applied(applied):
+                        self.id_family.observe(applied)
+                    else:
+                        # P-A4 is unproven: a sub-response that doesn't say its ids are
+                        # immutable is read again alone, whose reply says which family
+                        # it is, as any lone read's does. Fail closed: a batch's
+                        # silence never hands out regular ids (review of #296, M1).
+                        body = await self._get_url(GRAPH_BASE + chunk[n], ids=True)
+                        reply = {"status": 200, "headers": {}, "body": body}
                 replies.append(reply)
         return replies
 

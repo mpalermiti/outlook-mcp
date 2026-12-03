@@ -64,6 +64,9 @@ class FakeGraph:
     seen: list[Seen] = field(default_factory=list)
     # What `Preference-Applied` says on id-bearing replies: the id family Graph granted.
     preference_applied: str | None = APPLIED
+    # Whether a `$batch` sub-response carries it too (P-A4). False: a Graph that honours
+    # the preference on lone requests but leaves the header off sub-responses.
+    batch_preference_applied: bool = True
     # (predicate, seconds): replies to matching requests are held this long.
     delays: list[tuple[Callable[[Seen], bool], float]] = field(default_factory=list)
 
@@ -116,6 +119,8 @@ class FakeGraph:
             in_batch=True,
         )
         status, payload, headers = self._dispatch(seen)
+        if not self.batch_preference_applied:
+            headers = {k: v for k, v in headers.items() if k != "Preference-Applied"}
         return {"id": sub["id"], "status": status, "headers": headers, "body": payload}
 
     def _dispatch(self, seen: Seen) -> tuple[int, Any, dict]:

@@ -283,7 +283,8 @@ async def test_a_message_item_has_its_fields(fake):
     assert first["from"] == {
         "address": "sam.jones@example.com",
         "known": True,
-        "sender_auth": {"result": "verified", "from_domain": "example.com"},
+        # The verified domain is the address's own, so it is not said twice.
+        "sender_auth": {"result": "verified"},
     }
     assert first["to_me"] == "to"
     assert first["received"] == "2026-11-21T09:00:00Z"
@@ -309,7 +310,7 @@ async def test_a_known_sender_with_one_message_is_single(fake):
 async def test_a_thread_waits_on_them_when_the_owner_wrote_last(fake):
     env = await run(fake, kind="thread", words="budget review")
     thread = env["sections"][0]["items"][0]
-    assert thread["conversation_id"] == "conv-budget"
+    assert thread["id"] == "conv-budget"  # a thread's id is its conversation id
     assert thread["last_message_id"] == "m3"
     assert thread["waits_on"] == "them"
     assert "you_wrote_in_thread" in {w["code"] for w in thread["why"]}
@@ -337,11 +338,8 @@ async def test_an_event_from_a_stranger_carries_the_warning(fake):
     item = env["sections"][0]["items"][0]
     assert item["id"] == "ev-2"
     assert "stranger_invite" in {w["code"] for w in item["warnings"]}
-    assert item["start"] == {
-        "utc": "2026-11-28T17:00:00Z",
-        "local": "2026-11-28T17:00:00+00:00",
-        "zone": "UTC",
-    }
+    assert item["start"] == {"utc": "2026-11-28T17:00:00Z", "local": "2026-11-28T17:00:00+00:00"}
+    assert env["understood"]["zone"] == "UTC"
     assert env["outcome"] == "candidates"
     assert env["next"] == []
 
@@ -605,7 +603,8 @@ async def test_p_f5_headers_missing_from_a_list_are_read_one_by_one(fake):
     )
     env = await run(fake, box, kind="person", words="newbie@example.net")
     person = env["sections"][0]["items"][0]
-    assert person["sender_auth"] == {"result": "verified", "from_domain": "example.net"}
+    # Verified for the address's own domain, so the domain is not said again.
+    assert person["sender_auth"] == {"result": "verified"}
     assert any(s.path == "/me/messages/r9" for s in fake.operations)
 
 
