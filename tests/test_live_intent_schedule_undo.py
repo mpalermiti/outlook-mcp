@@ -18,9 +18,11 @@ tools *send*. These assert what Graph *does* with it:
     undone: deleted with ``If-Match`` (P-B6 with a current etag), then gone from the
     calendar (it goes to Deleted Items, so the ``finally`` purges it);
   - the same booking key planned again changes that event (a PATCH with ``If-Match``)
-    rather than adding a second; undoing the change puts the time and place back;
-    after that, undoing the create is left out as changed since;
-  - a tidy move of messages the test made, undone: they go back to their folder;
+    rather than adding a second; undoing the change puts the time, place and note back,
+    the note in the format Graph held it in (review of #299, R4); after that, undoing
+    the create is left out as changed since;
+  - a tidy move of messages the test made, undone: the folder they go back to is read
+    again (review of #299, R1) and they go back to it;
   - a contact ``outlook_save_contact`` made, undone: deleted with ``If-Match``, and no
     longer among the contacts.
 
@@ -195,6 +197,12 @@ async def _event_or_none(client, event_id: str) -> dict | None:
         raise
 
 
+async def _note(client, event_id: str) -> str:
+    """An event's note as Graph holds it (no text rendering asked for)."""
+    row = await _get(client, f"/me/events/{quote(event_id, safe='')}", {"$select": "body"})
+    return (row.get("body") or {}).get("content") or ""
+
+
 async def _purge_event(client, event_id: str) -> None:
     """Remove an event the test made for good, wherever it is. A deleted event goes to
     Deleted Items on Outlook.com (found live, 7a step 4), where ``/me/events`` no longer
@@ -317,6 +325,7 @@ async def test_a_keyed_event_is_changed_not_doubled_and_the_change_undone(
                 start="+51h",
                 length="45m",
                 place="Moved room",
+                body="Live note",
                 key=key,
             )
             if second["plan"]["items"][0]["op"] == "update_by_key":
@@ -328,8 +337,11 @@ async def test_a_keyed_event_is_changed_not_doubled_and_the_change_undone(
         assert changed["outcome"] == "carried_out", changed["items"]
         (update,) = _ops(changed["receipt"], me)
         assert update["op"] == "updated" and update["id"] == op["id"]
+        # The note it replaced is kept in the format Graph holds it in (review of #299, R4).
+        assert update["was"]["bodyType"] in ("text", "html")
         event = await _event_or_none(client, op["id"])
         assert event["location"]["displayName"] == "Moved room"
+        assert "Live note" in await _note(client, op["id"])
         keyed = await _get(
             client,
             "/me/events",
@@ -346,6 +358,7 @@ async def test_a_keyed_event_is_changed_not_doubled_and_the_change_undone(
         assert [i["status"] for i in back["items"]] == ["done"], back["items"]
         event = await _event_or_none(client, op["id"])
         assert event["location"]["displayName"] == ""
+        assert "Live note" not in await _note(client, op["id"])
         assert event["start"]["dateTime"].startswith(
             first["plan"]["items"][0]["fields"]["start"]["utc"][:16]
         )

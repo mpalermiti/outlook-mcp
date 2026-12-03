@@ -111,9 +111,22 @@ RECEIPT_KINDS = (
 )
 # Why undo leaves a reversal out of its plan (7a step 4, §6.2): the item changed since
 # the receipt (or Graph gave no version to check that by), it is gone, reversing it
-# would email someone or keep acting, or this version doesn't reverse its kind.
-# `already_so` (already as it was) is shared with the other types.
-UNDO_LEFT_OUT = ("changed_since", "no_version", "gone", "would_notify", "keeps_acting", "not_built")
+# would email someone or keep acting, or this version doesn't reverse its kind. After
+# the review of #299: it could answer a read receipt (tidy's rule), or the folder a
+# message goes back to is gone, now in a bin, or can't be used (Outbox, or its place
+# can't be told). `already_so` (already as it was) is shared with the other types.
+UNDO_LEFT_OUT = (
+    "changed_since",
+    "no_version",
+    "gone",
+    "would_notify",
+    "keeps_acting",
+    "not_built",
+    "read_receipt",
+    "folder_gone",
+    "folder_in_bin",
+    "folder_unusable",
+)
 # Why an item was left out of a plan (§5.1).
 SKIPPED_REASONS = WARNING_CODES | {"over_cap", "clash", "already_so"} | set(UNDO_LEFT_OUT)
 FLAG_STATUSES = ("notFlagged", "flagged", "complete")
@@ -130,6 +143,8 @@ _ENUMS: dict[str, frozenset[str]] = {
     "show_as": frozenset({"free", "tentative", "busy", "oof", "workingElsewhere"}),
     "classify_as": frozenset({"focused", "other"}),
     "showAs": frozenset({"free", "tentative", "busy", "oof", "workingElsewhere", "unknown"}),
+    # An event note's format, kept so undo puts an HTML note back as HTML (#299 R4).
+    "bodyType": frozenset({"text", "html"}),
     "importance": frozenset({"low", "normal", "high"}),
     "status": frozenset({"notStarted", "inProgress", "completed", "waitingOnOthers", "deferred"}),
     "category": frozenset(VALID_CATEGORIES),
@@ -653,6 +668,7 @@ RESTORED_FIELDS = {
     "start": Field(_when_or_none),
     "end": Field(_when_or_none),
     "showAs": Field(_enum("showAs")),
+    "bodyType": Field(_enum("bodyType")),
     "importance": Field(_enum("importance")),
     "status": Field(_enum("status")),
     "dueDateTime": Field(_when_or_none),

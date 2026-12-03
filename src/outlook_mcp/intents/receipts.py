@@ -89,7 +89,7 @@ _RECEIPT_KEYS = frozenset(
 # `was.others_wrote` (§1.3); the rest at the top level. Anything else is refused.
 _TOP_FIELDS = {
     "contact": frozenset({"categories"}),
-    "event": frozenset({"start", "end", "showAs", "categories"}),
+    "event": frozenset({"start", "end", "showAs", "categories", "bodyType"}),
     "task": frozenset({"dueDateTime", "importance", "status", "categories"}),
 }
 _TEXT_FIELDS = {
@@ -404,6 +404,9 @@ def _check_was(kind: str, was: object, where: str) -> None:
             raise ValueError(f"{where}: holds a field undo may not restore")
     fields = {key: shapes.RESTORED_FIELDS[key] for key in top}
     shapes.check_fields(dict(was), fields, path=where, restore=True)
+    # A note's format goes with a note: on its own it would restore nothing.
+    if "bodyType" in was and "body" not in (was.get("others_wrote") or {}):
+        raise ValueError(f"{where}.bodyType: is the format of a note it doesn't hold")
 
 
 _EXPANDED_KEYS = {

@@ -16,6 +16,8 @@ sealed with the ops the private tools record otherwise.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from outlook_mcp.config import Config
@@ -145,6 +147,12 @@ def by_hand(env) -> dict:
     return {item["ref"]: item for item in left["items"]}
 
 
+def stored_plan(plan_store, env) -> dict:
+    """The plan as stored: the answer shows it without its items (review of #299, R3),
+    which its ``reversals`` section lists by number."""
+    return json.loads(plan_store._entries[env["plan_id"]].blob)
+
+
 # ── Receipts it plans from ────────────────────────────────────────────────
 
 
@@ -182,7 +190,8 @@ async def test_an_archive_is_moved_back_and_the_undo_can_be_redone(box, plan_sto
     env = await plan(box, plan_store, receipt)
     assert env["outcome"] == "planned" and env["tool"] == "outlook_undo"
     assert writes(box) == []
-    stored = env["plan"]
+    stored = stored_plan(plan_store, env)
+    assert "items" not in env["plan"] and env["plan"]["says"] == stored["says"]
     assert stored["type"] == "undo" and stored["route"] == plans.MAILBOX
     assert stored["needs"] == [{"category": CATEGORY_MAIL_TRIAGE, "doing": None, "emails": False}]
     assert stored["says"] == ["Move 3 messages back to «Inbox»"]
@@ -227,7 +236,8 @@ async def test_mail_refiled_since_is_left_where_the_person_put_it(box, plan_stor
         "Left out: 1 changed since",
     ]
     assert env["plan"]["not_undone"] == {"changed_since": 1}
-    assert "by hand" in by_hand(env)[box.messages[0]["id"]]["by_hand"]
+    assert by_hand(env)[box.messages[0]["id"]]["reason"] == "changed_since"
+    assert "by hand" in env["understood"]["by_hand"]["changed_since"]
     # One more is refiled after the plan: reported, and left where it is.
     box.messages[1]["parentFolderId"] = DELETED
     result = await carry(box, plan_store, env)
@@ -256,7 +266,7 @@ async def test_a_created_event_is_deleted_with_if_match_and_says_so_first(box, p
     assert env["plan"]["needs"] == [
         {"category": CATEGORY_CALENDAR_WRITE, "doing": None, "emails": False}
     ]
-    (item,) = env["plan"]["items"]
+    (item,) = stored_plan(plan_store, env)["items"]
     assert item["live"] == {
         "etag": event["@odata.etag"],
         "is_organizer": True,
@@ -299,7 +309,8 @@ async def test_an_event_with_attendees_is_by_hand_only(box, plan_store):
     env = await plan(box, plan_store, receipt)
     assert env["outcome"] == "nothing_to_do"
     left = by_hand(env)[event["id"]]
-    assert left["reason"] == "would_notify" and "Outlook" in left["by_hand"]
+    assert left["reason"] == "would_notify"
+    assert "Outlook" in env["understood"]["by_hand"]["would_notify"]
     assert writes(box) == []
 
 
@@ -501,7 +512,12 @@ async def test_hard_deletes_come_last_in_the_plan_and_first_in_the_summary(box, 
         ],
     )
     env = await plan(box, plan_store, receipt)
-    assert [i["op"] for i in env["plan"]["items"]] == ["restore_flag", "delete_task"]
+    assert [i["op"] for i in stored_plan(plan_store, env)["items"]] == [
+        "restore_flag",
+        "delete_task",
+    ]
+    (numbered,) = [s for s in env["sections"] if s["name"] == "reversals"]
+    assert [i["op"] for i in numbered["items"]] == ["restore_flag", "delete_task"]
     assert env["plan"]["says"][0] == "Can't be undone: delete the task «Send the invoice»"
 
 
@@ -546,11 +562,12 @@ async def test_the_check_refuses_a_hard_delete_before_a_reversible_item(box, pla
         ],
     )
     env = await plan(box, plan_store, receipt)
-    bad = {**env["plan"], "items": list(reversed(env["plan"]["items"]))}
+    stored = stored_plan(plan_store, env)
+    bad = {**stored, "items": list(reversed(stored["items"]))}
     with pytest.raises(ValueError):
         undo.check(bad)
-    no_etag = {**env["plan"]}
-    no_etag["items"] = [dict(i) for i in env["plan"]["items"]]
+    no_etag = {**stored}
+    no_etag["items"] = [dict(i) for i in stored["items"]]
     no_etag["items"][1] = {**no_etag["items"][1], "expect": {"etag": None}}
     with pytest.raises(ValueError):
         undo.check(no_etag)

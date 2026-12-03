@@ -173,7 +173,8 @@ async def test_lines_hold_to_the_prompt_width_with_a_long_or_right_to_left_title
     lines = env["plan"]["says"]
     assert all(display_width(line) <= PROMPT_WIDTH for line in lines)
     assert lines[0].startswith("Add «") and lines[0].endswith("» to your calendar")
-    assert lines[3].startswith("Note: «")
+    # Cut to fit, so its length is given (review of #299, nit 9).
+    assert lines[3].startswith("Note (900 characters): «")
     assert len(lines) <= 9
 
 

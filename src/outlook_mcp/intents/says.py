@@ -133,20 +133,27 @@ def _clean(text: str) -> str:
     return _ANGLE_RUNS.sub(r"\1", " ".join("".join(kept).split()))
 
 
-def slot(text: str | None, width: int = SLOT_MAX_WIDTH) -> str:
-    """The «…» slot's content for another person's ``text`` (a subject), without the marks.
+def cleaned(text: str | None) -> str:
+    """What the «…» slot keeps of ``text`` before cutting it to fit: control, format,
+    private-use and invisible characters taken out, look-alike brackets dropped, runs of
+    spaces and of angle brackets shrunk. Empty when nothing is left.
 
     Cleaned to a fixed point: taking a character out can leave a base next to a mark
     that NFC then composes, so the rules run again until nothing changes (review S6).
     """
     shown = sanitize_output(text or "")
     for _ in range(8):
-        cleaned = _clean(shown)
-        if cleaned == shown:
-            break
-        shown = cleaned
-    else:
-        shown = ""
+        again = _clean(shown)
+        if again == shown:
+            return shown
+        shown = again
+    return ""
+
+
+def slot(text: str | None, width: int = SLOT_MAX_WIDTH) -> str:
+    """The «…» slot's content for another person's ``text`` (a subject), without the marks:
+    ``cleaned``, then cut to ``width`` columns."""
+    shown = cleaned(text)
     return unicodedata.normalize("NFC", _cut(shown or _NO_SUBJECT, min(width, SLOT_MAX_WIDTH)))
 
 

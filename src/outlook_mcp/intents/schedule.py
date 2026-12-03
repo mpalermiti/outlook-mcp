@@ -25,25 +25,29 @@ configured zone, an offset or ``Z``, ``+2h``), not before today; ``length`` is a
 (a legacy abbreviation falls back to UTC, as the classic writes do). A date alone (an
 all-day event), a repeating event and an online meeting are not built yet.
 
-**What the person reads** (``summarize``): at most 10 lines of ``PROMPT_WIDTH`` columns
-(9 for a plan that can be carried out), so the summary fits an 80x24 approval prompt
-with no line wrapped (P-UI1). The title, place and note are the agent's words, a
+**What the person reads** (``summarize``): at most 10 lines of ``PROMPT_WIDTH`` columns,
+so the summary fits an 80x24 approval prompt with no line wrapped (P-UI1); a plan that
+would need more is refused, never cut. The title, place and note are the agent's words, a
 calendar's name the user's, and the keyed event's subject someone's: each sits in its
-line's «…» slot (§5.1). Times, the zone, counts and addresses are server text.
+line's «…» slot (§5.1). Times, the zone, counts and addresses are server text. After the
+review of #299: a title or place the slot would change is refused (``as_shown``), so what
+is written is what was shown; a note cut to fit gives its length; a change says "New
+note" (it replaces the old one) and a changed free/busy what it was.
 
 **Carrying it out** (``run_schedule``; §5.10 to §5.12). The calendar is checked to be
 yours again, and the route is recomputed from that live read: a stricter one refuses.
 A create looks for this plan's marker first (a run whose answer was lost), then POSTs
 once, carrying the marker and ``transactionId`` and no attendees. An update reads the
-event again: gone, edited since (its etag), or attendees added refuses the plan; one
-already as planned is ``already_so``; otherwise one PATCH with ``If-Match``. The receipt
-records what undo needs: the created event and its etag, or the fields changed as they
-were, in the event's own zone.
+event again: gone, edited since (its etag), or attendees added (or not given) refuses
+the plan; one already as planned is ``already_so``; otherwise one PATCH with
+``If-Match``. The receipt records what undo needs: the created event and its etag, or the
+fields changed as they were, in the event's own zone, the note in its own format.
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
@@ -66,7 +70,13 @@ from outlook_mcp.intents.envelope import (
     section,
     suggestion,
 )
-from outlook_mcp.intents.says import PROMPT_WIDTH, display_width, slot_line
+from outlook_mcp.intents.says import (
+    PROMPT_WIDTH,
+    SAYS_MAX_LINES,
+    cleaned,
+    display_width,
+    slot_line,
+)
 from outlook_mcp.intents.shapes import Field
 from outlook_mcp.intents.transport import IntentGraph, counted
 from outlook_mcp.tools.calendar_read import EVENT_KEY_PROPERTY_ID
@@ -168,6 +178,21 @@ def _people(people: object) -> list[str]:
     return found
 
 
+def as_shown(text: str, what: str) -> str:
+    """A title or place exactly as the summary's «…» slot shows it, or refused (review of
+    #299, nit 8): the slot takes out what a person can't read, so text holding any of it
+    would be written other than it was approved. NFC and runs of spaces are taken as the
+    slot shows them, since that changes no letter."""
+    shown = " ".join(unicodedata.normalize("NFC", text).split())
+    if cleaned(shown) != shown:
+        raise ValueError(
+            f"{what} holds characters the summary can't show as written: invisible, format "
+            "(such as right-to-left overrides) or private-use characters, «» or a look-alike, "
+            "or a run of < or >. Write it without them."
+        )
+    return shown
+
+
 def _note(body: object) -> str | None:
     if body is None:
         return None
@@ -230,9 +255,14 @@ def when_of(value: object, zone_name: object = None) -> dict | None:
 
 def attendee_addresses(row: Mapping[str, Any]) -> list[str]:
     """Every attendee's address as Graph gave it, an empty string when it gave none: a
-    list that is empty only when the event has no attendees at all (fail closed)."""
+    list that is empty only when the event has no attendees at all (fail closed). A
+    reply without ``attendees``, or with something other than a list there, counts as
+    one attendee nobody can name (review of #299, nit 7): never as nobody."""
+    listed = row.get("attendees")
+    if not isinstance(listed, list):
+        return [""]
     found = []
-    for attendee in row.get("attendees") or []:
+    for attendee in listed:
         email = attendee.get("emailAddress") if isinstance(attendee, Mapping) else None
         address = email.get("address") if isinstance(email, Mapping) else None
         found.append(address if isinstance(address, str) else "")
@@ -256,6 +286,11 @@ def event_ref_of(row: Mapping[str, Any], *, own_calendar: bool, account: str) ->
     etag = private.etag(row.get("@odata.etag"))
     if etag is None:
         raise ValueError("Graph returned the event without its version (etag).")
+    if not isinstance(row.get("attendees"), list):
+        raise ValueError(
+            "Graph returned the event without its attendees, so a change to it could email "
+            "someone this plan can't name. Try again, or change it in Outlook."
+        )
     attendees = attendee_addresses(row)
     try:
         attendees = [validate_email(a) for a in attendees]
@@ -387,20 +422,46 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
     if fields["agent_wrote"]["location"] is not None:
         lines.append(slot_line("Where: ", fields["agent_wrote"]["location"], width=width))
     if fields["agent_wrote"]["body"] is not None:
-        lines.append(slot_line("Note: ", fields["agent_wrote"]["body"], width=width))
+        lines.append(_note_line(item, fields["agent_wrote"]["body"]))
     status = []
-    if fields["show_as"] != "busy":
-        status.append(f"show as {_SHOW_AS_WORDS[fields['show_as']]}")
+    show, was = fields["show_as"], item.get("existing_show_as")
+    if item["op"] == "update_by_key" and was in SHOW_AS and was != show:
+        status.append(f"show as {_SHOW_AS_WORDS[show]} (was {_SHOW_AS_WORDS[was]})")
+    elif show != "busy":
+        status.append(f"show as {_SHOW_AS_WORDS[show]}")
     if item["conflicts"]:
         n = len(item["conflicts"])
         many = f"{n} or more" if n >= CONFLICTS_MAX else str(n)
         status.append(f"overlaps {many} other event{'' if n == 1 else 's'}")
-    if status:
-        text = "; ".join(status)
-        lines.append(text[0].upper() + text[1:])
+    joined = "; ".join(status)
+    for text in [joined] if display_width(joined) <= width else status:
+        if text:
+            lines.append(text[0].upper() + text[1:])
     if item["notify"]:
         lines.append(_people_line(item["notify"]))
+    if len(lines) > SAYS_MAX_LINES:
+        raise ValueError(TOO_LONG)
     return lines
+
+
+TOO_LONG = (
+    "This plan needs more lines than one approval shows, and a summary never hides what a "
+    "plan does. Plan fewer changes at once: leave out the place, the note or show_as."
+)
+
+
+def _note_line(item: Mapping[str, Any], note: str) -> str:
+    """ "Note: «…»", or "New note: «…»" for a change, which replaces the event's note. When
+    the slot can't show all of it, the line gives its length: "Note (1,240 characters):
+    «…»" (review of #299, nit 9), so the approver knows how much more is written."""
+    opening = "New note" if item["op"] == "update_by_key" else "Note"
+    line = slot_line(f"{opening}: ", note, width=PROMPT_WIDTH)
+    if line == f"{opening}: «{unicodedata.normalize('NFC', cleaned(note))}»":
+        return line
+    n = len(note)
+    return slot_line(
+        f"{opening} ({n:,} character{'' if n == 1 else 's'}): ", note, width=PROMPT_WIDTH
+    )
 
 
 def notify_of(attendees: list[Mapping[str, Any]], existing: Mapping[str, Any] | None) -> list[str]:
@@ -423,7 +484,7 @@ def check(plan: Mapping[str, Any]) -> None:
     """The schedule type's own strict check: every field agrees with the others."""
     (item,) = plan["items"]
     op = item.get("op")
-    wanted = _ITEM_KEYS | ({"existing"} if op == "update_by_key" else set())
+    wanted = _ITEM_KEYS | ({"existing", "existing_show_as"} if op == "update_by_key" else set())
     if set(item) != wanted:
         raise ValueError("a schedule item has exactly its own fields")
     if op not in shapes.SCHEDULE_OPS:
@@ -477,7 +538,16 @@ def check(plan: Mapping[str, Any]) -> None:
     summarize(plan)
 
 
-ITEM_FIELDS = {"calendar_name": Field(shapes.plain_text(255, optional=True))}
+def _show_as_read(value: object, where: str) -> None:
+    if value not in (*SHOW_AS, "unknown"):
+        raise ValueError(f"{where}: is not a free/busy status Graph gives")
+
+
+ITEM_FIELDS = {
+    "calendar_name": Field(shapes.plain_text(255, optional=True)),
+    # The keyed event's free/busy as read, for "Show as busy (was free)" (nit 9).
+    "existing_show_as": Field(_show_as_read),
+}
 plans.register(
     "schedule", plans.PlanKind(summarize=summarize, check=check, item_fields=ITEM_FIELDS)
 )
@@ -602,7 +672,7 @@ async def plan_schedule(
 
     plan_store = plan_store if plan_store is not None else STORE
     moment = (now or datetime.now(timezone.utc)).replace(microsecond=0)
-    subject = private.one_line(title, "title", TITLE_MAX)
+    subject = as_shown(private.one_line(title, "title", TITLE_MAX), "title")
     zone = private.write_zone(config.timezone)
     first = _instant(start, "start", zone, moment)
     if (end is None) == (length is None):
@@ -612,7 +682,9 @@ async def plan_schedule(
         raise ValueError("end must be after start.")
     if last - first > SPAN_MAX:
         raise ValueError("An event lasts at most 14 days.")
-    location = None if place is None else private.one_line(place, "place", PLACE_MAX)
+    location = (
+        None if place is None else as_shown(private.one_line(place, "place", PLACE_MAX), "place")
+    )
     note = _note(body)
     if show_as is not None and show_as not in SHOW_AS:
         raise ValueError(f"show_as is one of: {', '.join(SHOW_AS)}.")
@@ -677,6 +749,8 @@ async def plan_schedule(
     }
     if existing:
         item["existing"] = existing
+        live_show = existing_row.get("showAs")
+        item["existing_show_as"] = live_show if live_show in SHOW_AS else "unknown"
     understood = {
         "op": item["op"],
         "start": item["fields"]["start"],
@@ -777,22 +851,44 @@ def _patch_body(item: Mapping[str, Any]) -> dict:
     return body
 
 
+def note_of(live: Mapping[str, Any]) -> tuple[str, str]:
+    """An event's note as read, in its own format: ``(content, "text" | "html")``.
+
+    Read without asking Graph for a text rendering, so undo can put an HTML note back as
+    it was, links and all (review of #299, R4). A note whose format Graph doesn't give
+    is refused (``ValueError``): a receipt never records a guess."""
+    note = live.get("body") if isinstance(live.get("body"), Mapping) else {}
+    content = note.get("content") or ""
+    kind = note.get("contentType")
+    kind = kind.lower() if isinstance(kind, str) else None
+    if kind not in NOTE_TYPES:
+        if content:
+            raise ValueError("Graph returned the event's note without its format.")
+        kind = "text"
+    return content, kind
+
+
+NOTE_TYPES = ("text", "html")
+
+
 def was_of(live: Mapping[str, Any], item: Mapping[str, Any]) -> dict:
     """An update's ``was`` (§6.2.1): the fields the PATCH changes, as they are now, the
-    times in the event's own zone, so undo puts them back where they were."""
+    times in the event's own zone and the note in its own format (``bodyType``), so undo
+    puts them back as they were."""
     words = item["fields"]["agent_wrote"]
     text: dict[str, Any] = {"subject": live.get("subject") or ""}
     if words["location"] is not None:
         text["location"] = ((live.get("location") or {}).get("displayName")) or ""
-    if words["body"] is not None:
-        text["body"] = ((live.get("body") or {}).get("content")) or ""
     show = live.get("showAs")
-    return {
+    was: dict[str, Any] = {
         "start": when_of(live.get("start"), live.get("originalStartTimeZone")),
         "end": when_of(live.get("end"), live.get("originalEndTimeZone")),
         "showAs": show if show in (*SHOW_AS, "unknown") else "unknown",
-        "others_wrote": text,
     }
+    if words["body"] is not None:
+        text["body"], was["bodyType"] = note_of(live)
+    was["others_wrote"] = text
+    return was
 
 
 async def _marker_event(graph: IntentGraph, item: Mapping[str, Any]) -> dict | None:
@@ -854,7 +950,8 @@ async def _update(
     path = f"/me/events/{quote(existing['id'], safe='')}"
     select = EVENT_SELECT + (",body" if item["fields"]["agent_wrote"]["body"] is not None else "")
     try:
-        live = await graph.get(path, {"$select": select}, prefer='outlook.body-content-type="text"')
+        # The note in its own format (`note_of`): never a text rendering of an HTML note.
+        live = await graph.get(path, {"$select": select})
     except GraphAPIError as error:
         if error.status_code == 404:
             raise PlanRefusedError(

@@ -31,14 +31,31 @@ or a ``$ref``. All of that happens before any request.
   At carry-out an event that gained attendees since the plan refuses the whole plan;
 - a rule or a Focused Inbox override, which keeps acting (``keeps_acting``); and any kind
   this version doesn't reverse (``not_built``). No 7a tool records either;
-- what is gone, or already as it was.
+- what is gone, or already as it was;
+- after the review of #299, two of tidy's rules (``guard``):
+  - **where mail goes back to** is read as tidy reads a target (``tidy.read_folder``: the
+    folder ids walked to the top, Deleted Items and Junk Email known by id). A folder
+    that is gone (``folder_gone``), now inside Deleted Items or Junk Email
+    (``folder_in_bin``), Outbox, or whose place can't be told (``folder_unusable``) gets
+    no mail. At carry-out it is read again, and a move whose folder is no longer as the
+    plan read it is reported (``failed``, ``folder_changed``) and not made;
+  - **read receipts** (tidy reviews S5, R2-3, R2-4): undo never marks read, and never
+    moves into Junk Email or Deleted Items, unread mail that may ask for a read receipt
+    (``read_receipt``; ``tidy.asks_for_read_receipt``, so a row without the field counts
+    as asking). A draft is the user's own, unsent: no receipt can go to anyone.
 
 So an undo plan is always ``mailbox``: it reaches no one and leaves nothing acting.
 
 **What the person reads** (``summarize``): what can't be undone first, then what goes
-to Deleted Items, then the rest, then one line on what was left out, each within
-``PROMPT_WIDTH`` columns. Counts aggregate. A subject, title, name or folder path sits
-in its line's «…» slot; nothing else of anyone's text reaches a line.
+to Deleted Items, then the rest, then what was left out, each within ``PROMPT_WIDTH``
+columns. Counts aggregate. A subject, title, name or folder path sits in its line's
+«…» slot; nothing else of anyone's text reaches a line.
+
+**What the agent reads** (review of #299, R3): the plan without its items, which a
+``reversals`` section lists once, by the number ``skip`` takes, with each one's op, id
+and name; a ``left_out`` section of the same shape, with the reason; and each reason's
+by-hand line once, in ``understood.by_hand``. A 100-item answer stays within the
+24,000-character cap.
 """
 
 from __future__ import annotations
@@ -66,6 +83,7 @@ from outlook_mcp.intents.schedule import (
     SHOW_AS,
     attendee_addresses,
     graph_time,
+    note_of,
     owns,
     when_of,
 )
@@ -134,12 +152,31 @@ BY_HAND = {
     "gone": "It no longer exists.",
     "already_so": "It is already as it was before.",
     "cannot_undo": "No tool can reverse this. Deal with it by hand.",
+    "read_receipt": (
+        "It is unread and may ask for a read receipt, so marking it read, or moving it into "
+        "Junk Email or Deleted Items, could tell the sender. Change it by hand if that is "
+        "still wanted."
+    ),
+    "folder_gone": "The folder it goes back to no longer exists. File it by hand.",
+    "folder_in_bin": (
+        "The folder it goes back to is now inside Deleted Items or Junk Email, where mail "
+        "can be removed for good. Move it by hand if that is still wanted."
+    ),
+    "folder_unusable": (
+        "Undo won't move mail into the folder it goes back to: it is Outbox, where mail "
+        "can be sent, or where it sits can't be told (too deep, or a folder above it "
+        "couldn't be read). Move it by hand."
+    ),
 }
 # The "Left out" line's words, in the order shown.
 _LEFT_WORDS = {
     "changed_since": "{n} changed since",
     "no_version": "{n} with no version",
     "would_notify": "{n} that would email people",
+    "read_receipt": "{n} asking for a read receipt",
+    "folder_gone": "{n} whose folder is gone",
+    "folder_in_bin": "{n} whose folder is in a bin",
+    "folder_unusable": "{n} whose folder can't be used",
     "keeps_acting": "{n} that keep acting",
     "not_built": "{n} not reversible here",
     "gone": "{n} gone",
@@ -163,7 +200,7 @@ def _q(value: str) -> str:
     return quote(value, safe="")
 
 
-_MESSAGE_SELECT = "id,parentFolderId,isRead,categories,flag,isDraft,subject"
+_MESSAGE_SELECT = "id,parentFolderId,isRead,isReadReceiptRequested,categories,flag,isDraft,subject"
 # A contact's restorable fields (§6.2.1) as Graph names them; `phones` stands for three.
 _CONTACT_GRAPH = {
     "phones": ("mobilePhone", "businessPhones", "homePhones"),
@@ -338,6 +375,76 @@ def classify(rev: Mapping[str, Any], live: Live, known: Mapping[str, str]) -> st
     return "proceed"
 
 
+# Where a message goes back to, as read: tidy's target shape, or why it can't be used.
+Where = Mapping[str, Any] | str
+
+
+async def read_destinations(
+    graph: IntentGraph, folders: list[str], known: Mapping[str, str]
+) -> dict[str, Where]:
+    """Each folder messages go back to, read now as tidy reads a target
+    (``tidy.read_folder``: its path, and from the folder ids walked to the top whether it
+    is a well-known folder or sits inside a bin). A 404 is ``folder_gone``; a walk that
+    can't reach the top is ``folder_unusable``, never "not in a bin" (tidy review R2-1).
+    Any other failure is raised, so nothing is planned or written on a guess."""
+    found: dict[str, Where] = {}
+    for folder in dict.fromkeys(folders):
+        try:
+            found[folder] = await tidy.read_folder(graph, _real(folder, known), known)
+        except GraphAPIError as error:
+            if error.status_code != 404:
+                raise
+            found[folder] = "folder_gone"
+        except ValueError:
+            found[folder] = "folder_unusable"
+    return found
+
+
+def _as_tidy_action(rev: Mapping[str, Any], where: Where | None) -> str | None:
+    """The tidy action a reversal amounts to, for tidy's read-receipt rule: a move back
+    into Deleted Items is a delete, any other a move; setting a message read is mark_read."""
+    if rev["op"] == "move_back":
+        known = where if isinstance(where, Mapping) else {}
+        return "delete" if known.get("well_known") == "deleteditems" else "move"
+    if rev["op"] == "restore_read_state":
+        return "mark_read" if (rev.get("set") or {}).get("isRead") is True else "mark_unread"
+    return None
+
+
+def guard(
+    rev: Mapping[str, Any],
+    body: Mapping[str, Any],
+    where: Where | None,
+    planned: Mapping[str, Any] | None = None,
+) -> str:
+    """After ``classify`` says ``proceed``, what the item alone can't tell (review of #299):
+
+    - a move back: the folder as read now (``read_destinations``) is gone, can't be used
+      (Outbox, or its place unknown), or is inside a bin; at carry-out, ``planned`` is the
+      folder as the plan read it, and anything different is ``folder_changed``;
+    - tidy's read-receipt rule, reused, not copied (``tidy.withholds_read_receipts``,
+      ``tidy.asks_for_read_receipt``): unread mail that may ask for a receipt is never
+      marked read, or moved into Junk Email or Deleted Items (``read_receipt``).
+    """
+    if rev["op"] == "move_back":
+        if not isinstance(where, Mapping):
+            return where if isinstance(where, str) else "folder_unusable"
+        if planned is not None and dict(where) != dict(planned):
+            return "folder_changed"
+        if where.get("within") is not None:
+            return "folder_in_bin"
+        if where.get("well_known") == "outbox":
+            return "folder_unusable"
+    action = _as_tidy_action(rev, where)
+    if (
+        action is not None
+        and tidy.withholds_read_receipts(action, where)
+        and tidy.asks_for_read_receipt(body)
+    ):
+        return "read_receipt"
+    return "proceed"
+
+
 def _name(rev: Mapping[str, Any], body: Mapping[str, Any]) -> dict:
     """What the person reads to know which item: someone's words, for the «…» slot."""
     if rev["kind"] in ("event", "draft"):
@@ -372,23 +479,34 @@ def _path(path: str, before: str, after: str = "") -> str:
 
 
 def _move_lines(items: list[Mapping[str, Any]]) -> list[str]:
-    """One line per folder messages go back to, at most two; then a count."""
+    """One line per folder messages go back to, at most two; then a count. Deleted Items
+    and Junk Email always get a line of their own: a count never hides a bin."""
     by_folder: dict[tuple[str, bool], list] = {}
+    bins: set[tuple[str, bool]] = set()
     for item in items:
         out_of_bin = item["from_folder"] == DELETED_ITEMS
-        by_folder.setdefault((item["folder_path"], out_of_bin), []).append(item)
-    if len(by_folder) > 2:
-        return [f"Move {_plural(len(items), 'message')} back to {len(by_folder)} folders"]
+        key = (item["folder"]["folder_path"], out_of_bin)
+        by_folder.setdefault(key, []).append(item)
+        if item["folder"]["well_known"] in tidy.BINS:
+            bins.add(key)
+    named = [key for key in by_folder if key in bins]
+    rest = [key for key in by_folder if key not in bins]
+    if len(rest) > 2:
+        n = sum(len(by_folder[key]) for key in rest)
+        tail = [f"Move {_plural(n, 'message')} back to {len(rest)} folders"]
+    else:
+        named += rest
+        tail = []
     lines = []
-    for (path, out_of_bin), group in by_folder.items():
-        messages = _plural(len(group), "message")
+    for path, out_of_bin in named:
+        messages = _plural(len(by_folder[(path, out_of_bin)]), "message")
         before = (
             f"Restore {messages} from Deleted Items to "
             if out_of_bin
             else f"Move {messages} back to "
         )
         lines.append(slot_line(before, _path(path, before), width=PROMPT_WIDTH))
-    return lines
+    return lines + tail
 
 
 def _one_or_many(
@@ -453,9 +571,14 @@ def _effect_lines(items: list[Mapping[str, Any]]) -> list[str]:
 
 
 def _left_lines(counts: Mapping[str, int]) -> list[str]:
+    """What was left out, its parts packed into lines of ``PROMPT_WIDTH``. Every part
+    gets a place: past three lines they keep coming, and ``summarize`` refuses a plan
+    whose lines pass 10, rather than drop one."""
     parts = [_LEFT_WORDS[r].format(n=counts[r]) for r in _LEFT_WORDS if counts.get(r)]
     lines: list[str] = []
-    for opening in ("Left out: ", "Also left out: ", "And left out: "):
+    openings = ("Left out: ", "Also left out: ")
+    while parts:
+        opening = openings[len(lines)] if len(lines) < len(openings) else "And left out: "
         line, rest = "", []
         for part in parts:
             trial = f"{line}, {part}" if line else f"{opening}{part}"
@@ -463,11 +586,10 @@ def _left_lines(counts: Mapping[str, int]) -> list[str]:
                 line = trial
             else:
                 rest.append(part)
-        if line:
-            lines.append(line)
+        if not line:  # pragma: no cover - every part fits a line of its own
+            raise ValueError(TOO_MANY_KINDS)
+        lines.append(line)
         parts = rest
-        if not parts:
-            break
     return lines
 
 
@@ -492,7 +614,25 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
 
 
 _ITEM_KEYS = frozenset({"op", "kind", "id", "parent", "set", "expect", "live", "others_wrote"})
-_MOVE_KEYS = frozenset({"from_folder", "to_folder", "folder_path"})
+_MOVE_KEYS = frozenset({"from_folder", "to_folder", "folder"})
+# Where a message goes back to, as the plan read it: tidy's target shape.
+_FOLDER_KEYS = frozenset({"folder_id", "folder_path", "well_known", "within"})
+_WELL_KNOWN = frozenset(tidy.WELL_KNOWN_READ) - {"msgfolderroot"}
+
+
+def _folder(value: object, where: str) -> None:
+    if not isinstance(value, Mapping) or set(value) != _FOLDER_KEYS:
+        raise ValueError(f"{where}: must be {{folder_id, folder_path, well_known, within}}")
+
+
+def _well_known(value: object, where: str) -> None:
+    if value is not None and value not in _WELL_KNOWN:
+        raise ValueError(f"{where}: is not a folder known by name")
+
+
+def _within(value: object, where: str) -> None:
+    if value is not None and value not in tidy.BINS:
+        raise ValueError(f"{where}: must be deleteditems, junkemail or null")
 
 
 def _check_counts(value: object, where: str) -> None:
@@ -523,7 +663,17 @@ def check(plan: Mapping[str, Any]) -> None:
         if op == "move_back":
             if not _MOVE_KEYS <= set(item) or expect != {"folder": item["from_folder"]}:
                 raise ValueError(f"item {n}: a move back starts where the receipt left it")
-            shapes.check_plain(item["folder_path"], f"item {n}.folder_path")
+            folder = item["folder"]
+            _folder(folder, f"item {n}.folder")
+            _well_known(folder["well_known"], f"item {n}.folder.well_known")
+            _within(folder["within"], f"item {n}.folder.within")
+            if folder["folder_id"] != item["to_folder"] and (
+                item["to_folder"].casefold() not in _WELL_KNOWN
+            ):
+                raise ValueError(f"item {n}: the folder read is the one it goes back to")
+            # Never into a folder inside a bin, or Outbox (review of #299, R1).
+            if folder["within"] is not None or folder["well_known"] == "outbox":
+                raise ValueError(f"item {n}: undo moves no mail into a bin's folder or Outbox")
         if op in _VERSIONED and not expect.get("etag"):
             raise ValueError(f"item {n}: a {op} needs the version it expects")
         if op == "draft_to_deleted_items" and expect.get("is_draft") is not True:
@@ -552,7 +702,17 @@ def check(plan: Mapping[str, Any]) -> None:
 
 
 FIELDS = {"not_undone": Field(_check_counts)}
-ITEM_FIELDS = {"folder_path": Field(shapes.plain_text())}
+ITEM_FIELDS = {
+    "folder": Field(
+        _folder,
+        {
+            "folder_id": Field(shapes.check_id),
+            "folder_path": Field(shapes.plain_text()),
+            "well_known": Field(_well_known),
+            "within": Field(_within),
+        },
+    )
+}
 plans.register(
     "undo", plans.PlanKind(summarize=summarize, check=check, fields=FIELDS, item_fields=ITEM_FIELDS)
 )
@@ -562,17 +722,17 @@ plans.register(
 
 
 def _left_item(rev: Mapping[str, Any], reason: str, body: Mapping[str, Any] | None = None) -> dict:
-    return {
-        "ref": rev["id"],
-        "op": rev["op"],
-        "kind": rev["kind"],
-        "reason": reason,
-        "by_hand": BY_HAND[reason],
-        "others_wrote": _name(rev, body or {}),
-    }
+    """One left-out reversal as the answer lists it: its id, op and reason, and its name
+    when it has one. The reason's by-hand line is given once, in ``understood.by_hand``
+    (review of #299, R3: a line repeated a hundred times passed the size cap)."""
+    item = {"ref": rev["id"], "op": rev["op"], "reason": reason}
+    name = _name(rev, body or {})
+    if name:
+        item["others_wrote"] = name
+    return item
 
 
-def _planned(rev: dict, live: Live, paths: Mapping[str, str]) -> dict:
+def _planned(rev: dict, live: Live, wheres: Mapping[str, Where]) -> dict:
     item = dict(rev)
     body = live.body or {}
     name = _name(rev, body)
@@ -586,8 +746,45 @@ def _planned(rev: dict, live: Live, paths: Mapping[str, str]) -> dict:
             "attendees": [],
         }
     if rev["op"] == "move_back":
-        item["folder_path"] = paths[rev["to_folder"]]
+        item["folder"] = dict(wheres[rev["to_folder"]])
     return item
+
+
+async def judge(
+    graph: IntentGraph,
+    revs: list[Mapping[str, Any]],
+    reads: list[Live],
+    known: Mapping[str, str],
+    *,
+    planned: bool = False,
+) -> tuple[list[str], dict[str, Where]]:
+    """Every reversal's verdict, the same at plan time and at carry-out: ``classify`` on
+    the item as read, then, for those that may go ahead, the folders messages go back to
+    (read once each) and ``guard``. ``planned``: at carry-out, a folder must also be as
+    the plan read it. Returns the verdicts and the folders as read."""
+    verdicts = [classify(rev, live, known) for rev, live in zip(revs, reads, strict=True)]
+    folders = [
+        rev["to_folder"]
+        for rev, verdict in zip(revs, verdicts, strict=True)
+        if verdict == "proceed" and rev["op"] == "move_back"
+    ]
+    wheres = await read_destinations(graph, folders, known)
+    for n, (rev, live) in enumerate(zip(revs, reads, strict=True)):
+        if verdicts[n] == "proceed":
+            verdicts[n] = guard(
+                rev,
+                live.body or {},
+                wheres.get(rev.get("to_folder")),
+                rev.get("folder") if planned else None,
+            )
+    return verdicts, wheres
+
+
+def _preview(plan: Mapping[str, Any]) -> dict:
+    """The plan as the answer shows it: everything but its items and ``skipped``, which
+    the ``reversals`` and ``left_out`` sections list once each (§5.9 ``ids_preview``, as
+    tidy leaves out its ids; review of #299, R3)."""
+    return {k: v for k, v in plan.items() if k not in ("items", "skipped")}
 
 
 async def plan_undo(
@@ -634,47 +831,37 @@ async def plan_undo(
             moves = [r for r in todo if r["op"] in ("move_back", "draft_to_deleted_items")]
             known = await tidy.well_known_ids(graph) if moves else {}
             reads = await read_items(graph, todo) if todo else []
-            proceed = []
-            for rev, live in zip(todo, reads, strict=True):
-                verdict = classify(rev, live, known)
-                if verdict == "proceed":
-                    proceed.append((rev, live))
-                else:
-                    left.append(_left_item(rev, verdict, live.body))
-            paths: dict[str, str] = {}
-            for folder in dict.fromkeys(
-                r["to_folder"] for r, _ in proceed if r["op"] == "move_back"
-            ):
-                where = await tidy.read_folder(graph, _real(folder, known), known)
-                paths[folder] = where["folder_path"]
+            verdicts, wheres = await judge(graph, todo, reads, known)
         except BudgetExhausted:
             raise ValueError(
                 f"Planning used up this call's {spent.limit} requests reading what the receipt "
                 "names."
             ) from None
-    planned = [_planned(rev, live, paths) for rev, live in proceed]
+    proceed = []
+    for rev, live, verdict in zip(todo, reads, verdicts, strict=True):
+        if verdict == "proceed":
+            proceed.append((rev, live))
+        else:
+            left.append(_left_item(rev, verdict, live.body))
+    planned = [_planned(rev, live, wheres) for rev, live in proceed]
     # Reversible changes first, hard deletes last (§5.10 step 5); newest first within each.
     planned.sort(key=lambda item: item["op"] in _HARD)
     counts: dict[str, int] = {}
     for entry in left:
         counts[entry["reason"]] = counts.get(entry["reason"], 0) + 1
-    by_hand = list(left) + [
-        {
-            "ref": entry["ref"],
-            "op": None,
-            "kind": None,
-            "reason": "cannot_undo",
-            "by_hand": f"{BY_HAND['cannot_undo']} ({entry['what']})",
-            "others_wrote": {},
-        }
+    listed = list(left) + [
+        {"ref": entry["ref"], "reason": "cannot_undo", "what": entry["what"]}
         for entry in data["cannot_undo"]
     ]
     understood = {
         "receipt": {"from_tool": data["from_tool"], "run": data["run"], "made": data["made"]},
         "changes": len(reversals),
         "left_out": counts,
+        "by_hand": {
+            reason: BY_HAND[reason] for reason in dict.fromkeys(entry["reason"] for entry in listed)
+        },
     }
-    sections = [section("left_out", by_hand, cap=UNDO_MAX)]
+    sections = [section("left_out", listed, cap=UNDO_MAX)]
     if not planned:
         env = build_envelope(
             tool=TOOL,
@@ -702,16 +889,19 @@ async def plan_undo(
     )
     blocked = plans.blocked_for(config, plan)
     if blocked is not None:
-        preview = plans.review_only(plan, blocked)
+        preview = _preview(plans.review_only(plan, blocked))
         stored_id, outcome, offers = None, "blocked", []
     else:
-        preview = plan_store.issue(plan)
+        preview = _preview(plan_store.issue(plan))
         stored_id, outcome = plan_id, "planned"
         offers = [suggestion("carry_out", "outlook_carry_out", {"plan_id": plan_id})]
-    numbered = [
-        {"n": n, "op": item["op"], "ref": item["id"], "others_wrote": item.get("others_wrote", {})}
-        for n, item in enumerate(planned, 1)
-    ]
+    # One numbered list, the numbers `skip` takes: no field the agent can't use.
+    numbered = []
+    for n, item in enumerate(planned, 1):
+        entry = {"n": n, "op": item["op"], "ref": item["id"]}
+        if item.get("others_wrote"):
+            entry["others_wrote"] = item["others_wrote"]
+        numbered.append(entry)
     env = build_envelope(
         tool=TOOL,
         outcome=outcome,
@@ -826,7 +1016,9 @@ def _event_patch(wanted: Mapping[str, Any]) -> dict:
     if "location" in text:
         body["location"] = {"displayName": text["location"] or ""}
     if "body" in text:
-        body["body"] = {"contentType": "text", "content": text["body"] or ""}
+        # In the format it was read in (review of #299, R4): an HTML note stays HTML.
+        kind = wanted.get("bodyType") or "text"
+        body["body"] = {"contentType": kind, "content": text["body"] or ""}
     return body
 
 
@@ -846,7 +1038,7 @@ def _event_was(wanted: Mapping[str, Any], live: Mapping[str, Any]) -> dict:
         if key == "location":
             text[key] = ((live.get("location") or {}).get("displayName")) or ""
         elif key == "body":
-            text[key] = ((live.get("body") or {}).get("content")) or ""
+            text[key], was["bodyType"] = note_of(live)
         else:
             text[key] = live.get(key) or ""
     if text:
@@ -871,13 +1063,15 @@ async def _write_single(
         call = lambda: graph.delete(path, if_match=etag)  # noqa: E731
         return await act.send_one(claim, index, call, after=lambda reply: [], records=False)
     wanted = item["set"]
-    if op == "patch_contact":
-        body, was = _contact_patch(wanted), _contact_was(wanted, live)
-    else:
-        body, was = _event_patch(wanted), _event_was(wanted, live)
     try:
+        if op == "patch_contact":
+            body, was = _contact_patch(wanted), _contact_was(wanted, live)
+        else:
+            body, was = _event_patch(wanted), _event_was(wanted, live)
         before = receipts.updated(item["kind"], item_id, was=was, etag_after=etag)
     except (TypeError, ValueError):
+        # No redo can be recorded, so nothing is written (a write never goes out
+        # without its receipt op).
         return act.item_result_for(claim, index, "failed", "unrecordable"), False
 
     def after(reply: Mapping[str, Any]) -> list[dict]:
@@ -890,8 +1084,10 @@ async def _write_single(
 
 async def run_undo(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline) -> list[dict]:
     """Carry out an undo plan: read every item again, refuse the plan if an event would
-    now email anyone, leave out what changed since, then write: messages in ``$batch``es,
-    the rest one at a time, hard deletes last. One ``ItemResult`` per item."""
+    now email anyone, then judge each item as the plan did (``judge``, with every folder
+    mail goes back to read again and held to what the plan read), leave out what changed
+    since, and write: messages in ``$batch``es, the rest one at a time, hard deletes last.
+    One ``ItemResult`` per item."""
     items = claim.plan["items"]
     results: dict[int, dict] = {}
 
@@ -908,11 +1104,9 @@ async def run_undo(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
         revs = [{**items[i], "index": i} for i in todo]
         known: dict[str, str] = {}
         if any(r["op"] in ("move_back", "draft_to_deleted_items") for r in revs):
-            body = await graph.get(f"/me/mailFolders/{DELETED_ITEMS}", {"$select": "id"}, ids=False)
-            known[DELETED_ITEMS] = body.get("id")
+            known = await tidy.well_known_ids(graph)
         reads = await read_items(graph, revs)
         facts: dict[int, Any] = {}
-        verdicts = {}
         for rev, live in zip(revs, reads, strict=True):
             if rev["kind"] == "event":
                 facts[rev["index"]] = (
@@ -924,19 +1118,19 @@ async def run_undo(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
                         "is_organizer": live.body.get("isOrganizer"),
                     }
                 )
-            verdicts[rev["index"]] = classify(rev, live, known)
         # An event that would now email anyone refuses the whole plan, before any write.
         claim.check_live_route(facts)
+        verdicts, _ = await judge(graph, revs, reads, known, planned=True)
         batch: list[act.Write] = []
         single: list[tuple[dict, dict]] = []
-        for rev, live in zip(revs, reads, strict=True):
-            verdict = verdicts[rev["index"]]
+        for rev, live, verdict in zip(revs, reads, verdicts, strict=True):
             if verdict == "gone":
                 result(rev["index"], "gone", "not_found")
             elif verdict == "already_so":
                 result(rev["index"], "already_so")
             elif verdict != "proceed":
-                # Changed since the plan: reported, and left as the person has it now.
+                # Changed since the plan, or where it goes no longer as the plan read it:
+                # reported, and left as the person has it now.
                 result(rev["index"], "failed", verdict)
             elif rev["op"] in _MESSAGE_OPS:
                 try:

@@ -680,9 +680,14 @@ def test_act_ceilings():
     assert plans.act_ceiling(make("clear_time", [clear_item(n=n) for n in range(20)])) == 42
     # 7a step 4: a schedule plan reads at most 3 and writes once; undo reads each item
     # (again alone if its batch reply doesn't confirm the id family), an event's calendar,
-    # and writes it, plus Deleted Items' id and the default calendar.
+    # and writes it, plus the default calendar. When mail moves back (review of #299,
+    # R1), the well-known folders' ids and each folder it goes back to, up to the top.
     assert plans.act_ceiling(make("schedule", [schedule_item()])) == 6
-    assert plans.act_ceiling(make("undo", [reverse_op()] * 3)) == 16
+    assert plans.act_ceiling(make("undo", [reverse_op()] * 3)) == 16 + plans.TIDY_TARGET_READS
+    two_folders = [reverse_op(), reverse_op(to_folder="AAMkReceipts")]
+    assert plans.act_ceiling(make("undo", two_folders)) == 12 + 5 + 2 * 11
+    no_moves = [reverse_op("restore_read_state")] * 3
+    assert plans.act_ceiling(make("undo", no_moves)) == 16
 
 
 # ── §5.12 markers ─────────────────────────────────────────────────────────
