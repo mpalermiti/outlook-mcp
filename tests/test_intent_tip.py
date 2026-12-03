@@ -77,8 +77,17 @@ def _intents_loaded(selection: str) -> frozenset[str]:
 LIVE = {
     classic: newer
     for classic, newer in toolsets.TIP_MAP.items()
-    if toolsets.TOOL_GROUPS.get(newer) == toolsets.INTENTS
+    if toolsets.TOOL_GROUPS.get(newer) == toolsets.INTENTS and newer in toolsets.TIP_TARGETS
 }
+
+
+def test_a_new_intent_tool_leaves_the_tip_as_it_was():
+    """7a: outlook_tidy exists, and the tip still names only the three the owner chose."""
+    assert toolsets.TIP_TARGETS == {"outlook_find", "outlook_agenda", "outlook_catch_up"}
+    assert toolsets.TOOL_GROUPS["outlook_tidy"] == toolsets.INTENTS
+    for tool in ("outlook_batch_triage", "outlook_move_message", "outlook_delete_message"):
+        assert toolsets.TIP_MAP[tool] == "outlook_tidy"
+        assert toolsets.tip_for(tool, _classic_loaded()) is None, tool
 
 
 @pytest.fixture

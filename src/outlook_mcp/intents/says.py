@@ -28,7 +28,11 @@ reorder a line: under the bidi algorithm, digits and punctuation right after it 
 its run and are drawn on the other side. So every line starts with a Latin letter
 (the line reads left to right), and the server text after a slot, if any, starts
 with a Latin letter after its spaces ("… on Thu 27 Nov 19:00", never "… 19:00"),
-which anchors what follows. ``check_says`` holds both for every line.
+which anchors what follows. ``check_says`` holds both for every line, and the same
+rule for the server's own text outside the slot: a folder path or category name the
+user made can be right-to-left too, so right-to-left text there must meet a Latin
+letter before any digit or the slot (review R2-2). A plan type that writes such a
+name puts it in the slot, or where nothing but letters or the line's end follows.
 """
 
 from __future__ import annotations
@@ -167,10 +171,48 @@ def slot_line(before: str, subject: str | None, after: str = "") -> str:
         raise ValueError("a summary line starts with a Latin letter")
     if not _anchored_after(after):
         raise ValueError("server text after a slot starts with a Latin letter")
+    if _unanchored_right_to_left(before + OPEN):
+        raise ValueError("right-to-left text before a slot must meet a Latin letter first")
     room = min(SLOT_MAX_WIDTH, SAYS_MAX_WIDTH - display_width(before + after) - 2)
     if room < SLOT_MIN_WIDTH:
         raise ValueError("the template leaves no room for the «…» slot")
     return f"{before}{OPEN}{slot(subject, room)}{CLOSE}{after}"
+
+
+_RIGHT_TO_LEFT = frozenset({"R", "AL"})
+_NUMBERS = frozenset({"EN", "AN"})
+
+
+def _unanchored_right_to_left(line: str) -> bool:
+    """Whether right-to-left text outside the «…» slot runs into a digit, or into the
+    slot, before it meets a Latin letter (review R2-2).
+
+    The slot's own rule covers what follows a slot. This covers the server's text: a
+    folder path or category name the user made can be Hebrew or Arabic, and its run
+    would carry the digits after it to its other side ("Move 12 to תיקייה 3, …").
+    What a slot holds is skipped: a subject may reorder only itself.
+    """
+    pending = False
+    inside = False
+    for char in line:
+        if char == OPEN:
+            if pending:
+                return True
+            inside = True
+            continue
+        if char == CLOSE:
+            inside = False
+            continue
+        if inside:
+            continue
+        kind = unicodedata.bidirectional(char)
+        if kind in _RIGHT_TO_LEFT:
+            pending = True
+        elif kind == "L":
+            pending = False
+        elif kind in _NUMBERS and pending:
+            return True
+    return False
 
 
 def _check_line(line: object, number: int) -> str:
@@ -200,6 +242,11 @@ def _check_line(line: object, number: int) -> str:
             raise ValueError(f"says line {number} puts a mark on the slot's opening")
         if not _anchored_after(line[line.index(CLOSE) + 1 :]):
             raise ValueError(f"says line {number}: text after the slot must start with a letter")
+    if _unanchored_right_to_left(line):
+        raise ValueError(
+            f"says line {number}: right-to-left text outside the slot must meet a Latin "
+            "letter before any digit or the slot"
+        )
     return line
 
 

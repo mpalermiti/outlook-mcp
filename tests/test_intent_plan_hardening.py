@@ -595,3 +595,92 @@ def test_a_claim_carries_the_settings_its_plan_needs():
 
 def test_when_is_unchanged_by_the_zone_fixture():
     assert shapes.when_at(NOW, ZONE)["zone"] == ZONE
+
+
+# ── Round 2 (R2-2, R2-3): found on re-review, fixed with the first plan type ──
+#
+# R2-2  The Latin-letter rule held only for text after the «…» slot. A folder path or a
+#       category name the user made can be right-to-left too, and it sits in server
+#       text: its run would pull the digits after it across ("Move 12 to תיקייה 3, …").
+#       Now every line holds it: right-to-left text outside the slot must meet a Latin
+#       letter before any digit or the slot.
+# R2-3  A plan type could redefine a shared field (`notify`, say) with a looser check.
+
+HEBREW = "תיקייה"
+ARABIC = "مجلد"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"Move 12 messages to {HEBREW} 3, from 4 senders",
+        f"Move to {HEBREW}: 12 messages",
+        f"Move to {ARABIC} (12 messages)",
+        f"Move to {HEBREW} $5",
+        f"Move to {HEBREW} «Dinner»",
+        f"Move to {ARABIC} «12»",
+        f"Move to {HEBREW} ١٢",
+    ],
+)
+def test_r2_2_right_to_left_text_outside_the_slot_must_meet_a_latin_letter(line):
+    with pytest.raises(ValueError, match="right-to-left"):
+        says.check_says([line])
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"Move 12 messages to {HEBREW}",
+        f"Move 12 messages to {HEBREW} and 3 more",
+        f"Move 12 messages to {HEBREW}/{ARABIC}/Receipts 2026",
+        f"Add the category «{HEBREW} 2024» to 12 messages",
+        f"Move 12 messages to «{HEBREW} 3»",
+        f"Move to {HEBREW}, then «Dinner» on Thu",
+    ],
+)
+def test_r2_2_right_to_left_text_that_meets_a_letter_or_the_end_is_fine(line):
+    assert says.check_says([line]) == [line]
+
+
+def test_r2_2_slot_line_refuses_a_right_to_left_template_before_its_slot():
+    with pytest.raises(ValueError, match="right-to-left"):
+        says.slot_line(f"Move to {HEBREW} ", "Dinner")
+
+
+def test_r2_3_a_plan_type_cannot_redefine_a_shared_plan_field(monkeypatch):
+    loose = plans.PlanKind(
+        summarize=plans.KINDS["tidy"].summarize,
+        check=lambda plan: None,
+        fields={"from_now_on": shapes.Field(lambda value, where: None)},
+    )
+    monkeypatch.setitem(plans.KINDS, "tidy", loose)
+    with pytest.raises(ValueError, match="shared field"):
+        make("tidy")
+
+
+def test_r2_3_a_plan_type_cannot_redefine_a_shared_item_field(monkeypatch):
+    loose = plans.PlanKind(
+        summarize=plans.KINDS["clear_time"].summarize,
+        check=lambda plan: None,
+        item_fields={"notify": shapes.Field(lambda value, where: None)},
+    )
+    monkeypatch.setitem(plans.KINDS, "clear_time", loose)
+    with pytest.raises(ValueError, match="shared field"):
+        make("clear_time")
+
+
+def test_r2_3_register_refuses_a_shadowing_type_and_a_second_registration(monkeypatch):
+    monkeypatch.delitem(plans.KINDS, "undo")
+    shadow = plans.PlanKind(
+        summarize=lambda plan: ["x"],
+        check=lambda plan: None,
+        item_fields={"op": shapes.Field(lambda value, where: None)},
+    )
+    with pytest.raises(ValueError, match="shared field"):
+        plans.register("undo", shadow)
+    fine = plans.PlanKind(summarize=lambda plan: ["x"], check=lambda plan: None)
+    plans.register("undo", fine)
+    with pytest.raises(ValueError, match="already registered"):
+        plans.register("undo", fine)
+    with pytest.raises(ValueError, match="unknown plan type"):
+        plans.register("nonsense", fine)

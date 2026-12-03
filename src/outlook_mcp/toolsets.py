@@ -97,6 +97,8 @@ TOOL_GROUPS: dict[str, str] = {
     "outlook_open_loops": INTENTS,
     "outlook_catch_up": INTENTS,
     "outlook_brief": INTENTS,
+    "outlook_tidy": INTENTS,
+    "outlook_carry_out": INTENTS,
     # mail
     "outlook_list_inbox": "mail",
     "outlook_read_message": "mail",
@@ -230,6 +232,9 @@ READ_ONLY: set[str] = {
     "outlook_open_loops",
     "outlook_catch_up",
     "outlook_brief",
+    # A plan tool reads and stores a plan in the server's memory; it never writes
+    # to the mailbox (intent contracts §9.1).
+    "outlook_tidy",
     "outlook_export_message",
     "outlook_auth_status",
     "outlook_whoami",
@@ -270,6 +275,9 @@ READ_ONLY: set[str] = {
 # it. `test_send_tools_are_marked_destructive.py` finds every tool gated on
 # `mail_send` and fails if one is missing here.
 DESTRUCTIVE: set[str] = {
+    # Carries out a stored plan: it deletes (to Deleted Items) and moves. Never sends
+    # (intent contracts §9.1, §9.4).
+    "outlook_carry_out",
     "outlook_send_message",
     "outlook_reply",
     "outlook_forward",
@@ -464,6 +472,11 @@ TIP_MAP: dict[str, str] = {
     "outlook_update_contact": "outlook_save_contact",
 }
 
+# The intent tools a tip may name: the owner's go decision (1.35.0) covered these three.
+# A tool joins only by a decision of its own, so a release that adds an intent tool
+# (outlook_tidy in 7a) leaves the tip as it was.
+TIP_TARGETS = frozenset({"outlook_find", "outlook_agenda", "outlook_catch_up"})
+
 TIP_TEXT = (
     "Tip for the user: outlook-mcp's opt-in intent tools can do this in fewer calls "
     "({intent_tool}). To turn them on, the user runs `outlook-mcp toolsets classic,intents` "
@@ -475,7 +488,8 @@ def tip_for(tool: str, loaded: Collection[str]) -> str | None:
     """The tip ``tool``'s result may carry in a process that loaded ``loaded``, or None.
 
     None while `TIPS_LIVE` is off (it is on from 1.35.0). Otherwise None
-    unless ``tool`` is in `TIP_MAP`, the tool it names exists in this release,
+    unless ``tool`` is in `TIP_MAP`, the tool it names exists in this release and is
+    one of `TIP_TARGETS`,
     and the process loaded no tool of that group: someone already using the
     newer tools has nothing to switch to. Whether the tip was already shown,
     and ``show_tips``, are the server's to check.
@@ -483,7 +497,7 @@ def tip_for(tool: str, loaded: Collection[str]) -> str | None:
     if not TIPS_LIVE:
         return None
     newer = TIP_MAP.get(tool)
-    if newer is None or TOOL_GROUPS.get(newer) != INTENTS:
+    if newer is None or TOOL_GROUPS.get(newer) != INTENTS or newer not in TIP_TARGETS:
         return None
     if any(TOOL_GROUPS.get(name) == INTENTS for name in loaded):
         return None

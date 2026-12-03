@@ -510,13 +510,23 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # five read and find tools are 958, against the design's ~264 each; default + intents
 # is 76 / 12,164; `intents` alone 7 / 1,063; all groups 83 / 13,318. Raised from 800
 # and 12,120.
-INTENT_TOOLS_CEILING = 970
-INTENTS_SELECTION_CEILING = 12_290
+#
+# 7a step 3, the first plan tool and its act tool, one deliberate raise for the pair,
+# at the owner's ~200 per tool (the 7a plan's budget decision, below the design's 264):
+# `outlook_tidy` (§5.4) is 219, a 289-character description and eight arguments,
+# `action` an enum of eight; `outlook_carry_out` (§5.10) is 120, a 130-character
+# description that stays within the two lines an approval prompt folds to (P-UI1),
+# and three arguments. The seven are 1,309; default + intents is 78 / 12,515;
+# `intents` alone 16 / 2,513; all groups 85 / 13,669. Raised from 970, 12,290 and
+# 2,190, with ~1% headroom.
+INTENT_TOOLS_CEILING = 1_325
+INTENTS_SELECTION_CEILING = 12_640
 
 # `intents` on its own (the contracts' template selection, §10.7): the intent tools,
 # the follow-up core of seven classic tools their suggestions point to (§10.5) and
-# the two account tools. Measured 14 / 2,162 with the core; 7 / 1,063 before it.
-INTENTS_ALONE_CEILING = 2_190
+# the two account tools. Measured 14 / 2,162 with the core; 7 / 1,063 before it;
+# 16 / 2,513 with tidy and carry_out.
+INTENTS_ALONE_CEILING = 2_540
 
 
 def test_the_intent_tools_fit_their_own_ceiling_and_leave_the_default_alone():
@@ -528,7 +538,13 @@ def test_the_intent_tools_fit_their_own_ceiling_and_leave_the_default_alone():
     assert {e["name"] for e in intent_tools} == intent_names
     assert [e for e in enabled if e["name"] not in intent_names] == default
     assert _proxy_tokens(default) <= DEFAULT_SURFACE_CEILING
-    assert all(e["annotations"]["readOnlyHint"] is True for e in intent_tools)
+    # The read and plan tools read; the act tool is destructive (§9.1).
+    for e in intent_tools:
+        if e["name"] == "outlook_carry_out":
+            assert e["annotations"]["destructiveHint"] is True
+            assert e["annotations"]["readOnlyHint"] is False
+        else:
+            assert e["annotations"]["readOnlyHint"] is True, e["name"]
     assert _proxy_tokens(intent_tools) <= INTENT_TOOLS_CEILING, (
         f"The intent tools cost {_proxy_tokens(intent_tools)} proxy tokens, over their "
         f"{INTENT_TOOLS_CEILING} ceiling."

@@ -6,7 +6,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added (preview)
+- Intent tools: `outlook_tidy` and `outlook_carry_out`, the first plan tool and its act tool (85 tools; the default 71 are unchanged, and nothing changes unless `intents` is loaded). `outlook_tidy` plans a cleanup of the oldest 100 messages in one folder that match a sender (addresses or domains), dates and read state: archive, move, delete to Deleted Items, mark read or unread, add a category, flag or clear a flag. It changes nothing: it returns the plan's summary for the person to approve, a `plan_id`, and the messages numbered. `outlook_carry_out` carries out such a plan exactly as approved: the summary passed back must match the one the server recomputes from the plan it stored, a plan that would reach anyone or keep acting is refused, and each message is checked to still be in its folder before anything is written. It returns each item's result and a sealed receipt. A plan that would keep acting after the call (a rule, or a Focused Inbox override) is shown for review only until a later version adds its act tool.
+
 ### Changed (preview)
+- Intent tools: the instructions under `intents` say how a plan is approved and carried out (show its summary, pass it back unchanged, and tell the person about a refusal before planning again), and leave out the delta tools' polling rule, which `outlook_catch_up`'s cursor replaces. A plan's summary lines now also keep right-to-left text the server writes, such as a Hebrew folder name, from moving the numbers after it.
 - Intent tools: the groundwork for acting on plans, offline only, with no new tools yet. A plan is held by the server for 15 minutes and sealed with a key that lives only in the running process; carrying one out takes its id and the exact summary the person approved, recomputed from the stored plan, and refuses anything else, the wrong act tool, or live state that would now reach someone. Also undo receipts, sealed with the same in-memory key, so an undo works until the server restarts; after that the changes are reversed by hand. And the summary rules from the approval-prompt check (at most 10 lines of 70 characters).
 
 ## [1.35.1] — 2026-11-29

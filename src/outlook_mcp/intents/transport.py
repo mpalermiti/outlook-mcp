@@ -253,6 +253,58 @@ class IntentGraph:
                 replies.append(reply)
         return replies
 
+    async def batch_write(self, writes: list[dict]) -> list[dict]:
+        """Send writes, each ``{method, url, body}``, in unordered ``$batch`` envelopes of
+        at most 20: the act tools' moves and PATCHes (contracts §5.10 step 5).
+
+        Counted per sub-request before the first envelope leaves, held on all four
+        limiter units, and carrying the id preference, so a move returns the moved
+        message in the process's family. Only throttled sub-requests (429, 503: not
+        run) are sent again (``retry_throttled_subrequests``); nothing else is ever
+        repeated. Replies come back in input order; a failed sub-request is returned,
+        not raised, and one Graph never answered is a ``status: 0`` reply.
+        """
+        if not writes:
+            return []
+        if len(writes) > MAX_BATCH:
+            raise ValueError(f"at most {MAX_BATCH} writes per batch")
+        for write in writes:
+            if write.get("method") not in ("POST", "PATCH") or not str(write.get("url")).startswith(
+                "/me/messages/"
+            ):
+                raise ValueError("batch_write sends POST and PATCH to /me/messages only")
+        self.budget.spend(len(writes))
+        requests = [
+            {
+                "id": str(n),
+                "method": write["method"],
+                "url": write["url"],
+                "body": write["body"],
+                "headers": {"Prefer": combine_prefer(None), "Content-Type": "application/json"},
+            }
+            for n, write in enumerate(writes)
+        ]
+
+        async def post(reqs: list[dict], units: int = batch_units(ordered=False)) -> dict:
+            response = await self._send(
+                "POST", GRAPH_BASE + "/$batch", units=units, content=json.dumps({"requests": reqs})
+            )
+            return graph_json(response)
+
+        by_id = await retry_throttled_subrequests(post, requests)
+        replies = []
+        for n in range(len(writes)):
+            reply = by_id.get(str(n)) or {
+                "status": 0,
+                "headers": {},
+                "body": {"error": {"code": "NoResponse", "message": "no sub-response"}},
+            }
+            status = reply.get("status")
+            if isinstance(status, int) and 200 <= status < 300:
+                self.id_family.observe(_header(reply.get("headers"), "Preference-Applied"))
+            replies.append(reply)
+        return replies
+
 
 class _Counted:
     """An SDK client, or any builder under it, whose requests spend and hold the limiter.

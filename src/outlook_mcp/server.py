@@ -39,12 +39,14 @@ from outlook_mcp.errors import (
     wrap_http_status_error,
 )
 from outlook_mcp.graph import GraphClient
+from outlook_mcp.intents import act as intent_act
 from outlook_mcp.intents import agenda as intent_agenda
 from outlook_mcp.intents import brief as intent_brief
 from outlook_mcp.intents import catch_up as intent_catch_up
 from outlook_mcp.intents import find as intent_find
 from outlook_mcp.intents import ids as intent_ids
 from outlook_mcp.intents import open_loops as intent_open_loops
+from outlook_mcp.intents import tidy as intent_tidy
 from outlook_mcp.tools import (
     admin,
     batch,
@@ -2424,6 +2426,63 @@ async def outlook_brief(
         zone=_get_config(ctx).timezone,
         signed_in=auth.saved_username(),
         loaded_tools=LOADED_TOOLS,
+    )
+
+
+@mcp.tool()
+@_wrap_tool_errors
+async def outlook_tidy(
+    ctx: Context,
+    action: Literal[
+        "archive", "move", "delete", "mark_read", "mark_unread", "categorize", "flag", "unflag"
+    ],
+    folder: str = "inbox",
+    sender: list[str] | None = None,
+    older_than: str | None = None,
+    newer_than: str | None = None,
+    unread: bool | None = None,
+    to: str | None = None,
+    from_now_on: Literal["rule", "other"] | None = None,
+) -> dict:
+    """Plan tidying one folder's oldest 100 matching messages. Changes nothing: returns
+    `says` for the person to approve, and a plan_id. sender: addresses or domains.
+    older_than, newer_than: 30d or a date. to: folder (move) or category (categorize).
+    from_now_on: a rule, or Focused Inbox "other"."""
+    return await intent_tidy.plan_tidy(
+        _get_graph_client(ctx),
+        action=action,
+        folder=folder,
+        sender=sender,
+        older_than=older_than,
+        newer_than=newer_than,
+        unread=unread,
+        to=to,
+        from_now_on=from_now_on,
+        config=_get_config(ctx),
+        zone=_get_config(ctx).timezone,
+        signed_in=auth.saved_username(),
+        loaded_tools=LOADED_TOOLS,
+    )
+
+
+@mcp.tool()
+@_wrap_tool_errors
+async def outlook_carry_out(
+    ctx: Context,
+    summary: list[str],
+    plan_id: str,
+    skip: list[int] | None = None,
+) -> dict:
+    """Do an approved plan exactly: pass its `says` unchanged as summary.
+    Changes only your own mailbox. skip: item numbers to leave out."""
+    return await intent_act.carry_out(
+        _get_graph_client(ctx),
+        tool="outlook_carry_out",
+        summary=summary,
+        plan_id=plan_id,
+        skip=skip,
+        config=_get_config(ctx),
+        account=auth.saved_username(),
     )
 
 

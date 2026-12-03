@@ -217,10 +217,37 @@ def test_under_intents_a_parameter_rule_goes_only_where_a_tool_takes_it():
     assert "is_markdown=True" in both
 
 
-def test_classic_intents_keeps_every_classic_rule():
+def test_classic_intents_keeps_every_classic_rule_an_intent_tool_does_not_replace():
     text = guidance.build_instructions(_loaded({"classic", "intents"}))
     for rule in guidance.CLASSIC_RULES:
-        assert rule in text
+        if rule in guidance.SUPERSEDED_UNDER_INTENTS:
+            assert rule not in text
+        else:
+            assert rule in text
+    # Polling is outlook_catch_up's cursor under intents (§10.9 budget, 7a step 3).
+    assert set(guidance.SUPERSEDED_UNDER_INTENTS) == {guidance.POLLING_RULE}
+    assert guidance.SUPERSEDED_UNDER_INTENTS[guidance.POLLING_RULE] == "outlook_catch_up"
+    classic = guidance.build_instructions(_loaded({"classic"}))
+    assert guidance.POLLING_RULE in classic
+
+
+def test_the_plan_rule_says_how_a_plan_is_approved_and_carried_out():
+    text = guidance.build_instructions(_loaded({"intents"}))
+    (rule,) = [b for b in _bullets(text) if "`says`" in b]
+    flat = " ".join(rule.split())
+    assert "changes nothing" in flat
+    assert "only once they approve" in flat
+    assert "unchanged as `summary`" in flat
+    assert "If refused, tell them why before planning again" in flat
+
+
+def test_the_undo_rule_waits_for_outlook_undo_and_still_fits():
+    (undo,) = [r for r in guidance.INTENT_RULES if "outlook_undo" in r]
+    for label, loaded in INTENT_SELECTIONS:
+        assert undo not in guidance.build_instructions(loaded), label
+        with_undo = guidance.build_instructions(loaded | {"outlook_undo"})
+        assert undo in with_undo
+        assert len(with_undo) <= 4_000, label
 
 
 def test_every_bullet_is_sent_whole_or_not_at_all():

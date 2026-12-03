@@ -48,6 +48,9 @@ OUTCOMES = {
     "outlook_open_loops": frozenset({"answered", "incomplete", "candidates"}),
     "outlook_catch_up": frozenset({"answered", "incomplete"}),
     "outlook_brief": frozenset({"answered", "incomplete", "candidates"}),
+    # Plan and act tools (§1.2). tidy names no person, so it never has `candidates`.
+    "outlook_tidy": frozenset({"planned", "blocked", "nothing_to_do"}),
+    "outlook_carry_out": frozenset({"carried_out", "partly_carried_out"}),
 }
 
 SECTION_STATUSES = frozenset({"ok", "failed", "skipped_budget", "skipped_time"})

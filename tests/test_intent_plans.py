@@ -624,7 +624,9 @@ def test_a_plan_that_can_be_carried_out_is_not_blocked():
     ],
     ids=["read-only", "category", "setting"],
 )
-def test_a_blocked_plan_is_for_review_only(config, plan_kwargs, reason, fragment):
+def test_a_blocked_plan_is_for_review_only(config, plan_kwargs, reason, fragment, monkeypatch):
+    # As if the far-reaching act tool were built (7b), so each reason shows on its own.
+    monkeypatch.setattr(plans, "BUILT_ACT_TOOLS", frozenset(plans.ACT_TOOLS.values()))
     plan = make(**plan_kwargs)
     blocked = plans.blocked_for(config, plan)
     assert blocked is not None
@@ -684,3 +686,21 @@ def test_markers_and_transaction_ids():
     )
     with pytest.raises(ValueError):
         plans.plan_marker("not-a-plan-id", 0)
+
+
+def test_a_far_reaching_plan_needs_a_later_version_until_its_act_tool_is_built():
+    # 7a registers only outlook_carry_out: a far-reaching plan is for review only, and
+    # that reason comes first, whatever else is withheld.
+    assert plans.BUILT_ACT_TOOLS == frozenset({"outlook_carry_out"})
+    plan = make("schedule", [schedule_item(attendees=("s@example.com",))])
+    blocked = plans.blocked_for(Config(read_only=True), plan)
+    assert blocked["later_version"] is True and blocked["read_only"] is True
+    assert "outlook_carry_out_far_reaching" in blocked["message"]
+    assert "a later version" in blocked["message"]
+    preview = plans.review_only(plan, blocked)
+    assert (
+        preview["says"][0] == "Review only: this plan can't be carried out — needs a later version"
+    )
+    mailbox = make("schedule", [schedule_item()])
+    assert plans.blocked_for(Config(), mailbox) is None
+    assert plans.blocked_for(Config(read_only=True), mailbox)["later_version"] is False
