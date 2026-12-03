@@ -12,7 +12,8 @@ time, `check_permission` consults the active Config:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING, Any
 
 from outlook_mcp.errors import PermissionDeniedError, ReadOnlyError
 
@@ -66,6 +67,19 @@ def check_permission(config: Config, category: str, tool_name: str) -> None:
         raise PermissionDeniedError(tool_name, category)
 
     return None
+
+
+def missing_categories(config: Config, needs: Iterable[Mapping[str, Any]]) -> list[dict]:
+    """The needs whose category ``allow_categories`` withholds, without raising.
+
+    For the intent plan tools, which never gate (intent contracts §9.1): a plan whose
+    needs are withheld comes back for review only, not stored (§5.8). Each need is a
+    ``{category, doing, emails}`` dict; ``read_only`` is the caller's separate check.
+    An empty ``allow_categories`` withholds nothing.
+    """
+    if not config.allow_categories:
+        return []
+    return [dict(need) for need in needs if need["category"] not in config.allow_categories]
 
 
 def mail_send_withheld(config: Config) -> bool:

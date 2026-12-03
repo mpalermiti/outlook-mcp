@@ -387,6 +387,122 @@ class NoMatchError(OutlookMCPError):
         )
 
 
+# The act tools' refusals of a stored plan (intent contracts §11.1): code → (message,
+# action). Every refusal of an act call says nothing was done; the fields are filled
+# by the caller from server-made values (times, tool names, counts, `says` lines).
+# `plan_integrity` is not in the contracts: the per-process seal over a stored plan
+# failed to verify (intents/store.py), so the stored copy is not the one the server made.
+_PLAN_REFUSALS: dict[str, tuple[str, str | None]] = {
+    "plan_unknown": (
+        "No plan with this id: it expired and was pruned, or was made by an earlier run "
+        "of the server. Nothing was done.",
+        "Make the plan again.",
+    ),
+    "plan_expired": (
+        "This plan expired at {at}. Nothing was done.",
+        "Ask {plan_tool} for a new plan.",
+    ),
+    "plan_finished": (
+        "This plan was already carried out at {at}. Nothing was done.",
+        "Make a new plan if something changed.",
+    ),
+    "plan_running": (
+        "This plan is being carried out right now, by another call.",
+        "Wait for that call to return; don't call again.",
+    ),
+    "plan_account": (
+        "This plan was made for a different sign-in. Nothing was done.",
+        "Make the plan again.",
+    ),
+    "plan_too_large": (
+        "This plan is over the limit of {limit}, so it was not stored.",
+        "Ask for fewer items in one plan.",
+    ),
+    "plan_summary_mismatch": (
+        "Line {line} of the summary doesn't match what this plan does: expected "
+        "{expected}. Nothing was done.",
+        "Pass the plan's `says` lines unchanged as `summary`.",
+    ),
+    "plan_store_full": (
+        "Too many plans are waiting or in progress.",
+        "Carry out or let some expire, then try again.",
+    ),
+    "plan_evicted": (
+        "This plan was evicted to make room before it was carried out. Nothing was done.",
+        "Make the plan again.",
+    ),
+    "plan_wrong_tool": (
+        "This plan {effect}; carry it out with {tool}. Nothing was done.",
+        None,
+    ),
+    "plan_changed": (
+        "Something changed since this plan was made: {changes}. Nothing was done.",
+        "Make a new plan from the current state.",
+    ),
+    "plan_integrity": (
+        "This plan failed the server's integrity check and was discarded. Nothing was done.",
+        "Make the plan again.",
+    ),
+}
+PLAN_REFUSAL_CODES = frozenset(_PLAN_REFUSALS)
+
+
+class PlanRefusedError(OutlookMCPError):
+    """An act tool refused a stored plan before doing anything (intent contracts §11.1).
+
+    ``code`` is one of ``PLAN_REFUSAL_CODES``; ``fields`` fill its template. A code
+    outside the table, or a missing field, is a bug and raises at once rather than
+    sending the model a blank. Field values are sanitized and cut: they are server-made,
+    but a ``says`` line carries one subject in its «…» slot.
+    """
+
+    def __init__(self, code: str, **fields: object):
+        from outlook_mcp.validation import sanitize_output
+
+        if code not in _PLAN_REFUSALS:
+            raise ValueError(f"unknown plan refusal {code!r}")
+        message, action = _PLAN_REFUSALS[code]
+        shown = {name: sanitize_output(str(value))[:600] for name, value in fields.items()}
+        super().__init__(
+            code,
+            message.format_map(shown),
+            action.format_map(shown) if action else None,
+        )
+
+
+_RECEIPT_REFUSALS: dict[str, tuple[str, str | None]] = {
+    "ref_literal": (
+        "This is a reference to a receipt, not the receipt. Nothing was planned.",
+        "Pass the receipt object itself.",
+    ),
+    "receipt_invalid": (
+        "This receipt can't be used: {problem}. Nothing was planned.",
+        "Pass the receipt exactly as the tool that made it returned it.",
+    ),
+    "receipt_account": (
+        "This receipt was made for a different sign-in. Nothing was planned.",
+        None,
+    ),
+}
+
+
+class ReceiptError(OutlookMCPError):
+    """``outlook_undo`` refused a receipt (intent contracts §6.1, §11.1).
+
+    ``problem`` names what is wrong in server words (``receipt_invalid``); it never
+    quotes the receipt back.
+    """
+
+    def __init__(self, code: str, problem: str | None = None):
+        from outlook_mcp.validation import sanitize_output
+
+        if code not in _RECEIPT_REFUSALS:
+            raise ValueError(f"unknown receipt refusal {code!r}")
+        message, action = _RECEIPT_REFUSALS[code]
+        shown = sanitize_output(problem or "its shape is wrong")[:200]
+        super().__init__(code, message.format(problem=shown), action)
+
+
 class ToolInputError(OutlookMCPError, ValueError):
     """A tool argument the caller can fix, raised as an anticipated failure.
 

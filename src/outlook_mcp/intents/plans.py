@@ -1,0 +1,642 @@
+"""Plans: the common header, routing, needs, blocked plans and the limits (contracts §5).
+
+A plan tool builds a concrete plan, stores it in the server's memory
+(``store.py``), and writes nothing. An act tool takes the ``plan_id`` and the
+``summary`` the person approved, and carries out exactly the stored plan. The
+agent never holds the plan it carries out, and nothing it sends back is trusted.
+
+What this module computes, all of it pure and all of it from the plan's items,
+never from a stored conclusion:
+
+- ``says`` (``summarize``): the summary the person approves, from the plan type's
+  registered summarizer (``KINDS``), within the rules of ``says.py``;
+- ``route``: which act tool may carry the plan out (§5.2). ``far_reaching`` for
+  anything that reaches other people or keeps acting after the call;
+  ``mailbox`` only for one-time changes to the user's own mailbox. Computed again
+  from live state at carry-out time (``check_live_route``), where only a stricter
+  route can result, and a stricter one refuses;
+- ``needs``: the permission categories the act tools gate on (§9.1);
+- whether a plan is blocked (§5.8), for review only and never stored.
+
+The plan types (§5.4) register themselves in ``KINDS``; until one is registered, no
+plan of that type can be made or stored. ``route`` and ``needs`` already know every
+type's items, so a later step adds a tool, not a rule.
+
+**Contract decisions here.** ``EventRef`` and schedule items carry
+``own_calendar`` (whether the calendar is the user's, as ``calendar_resolver``
+decides), which §5.2 needs and §5.3 lacks; its absence routes ``far_reaching``.
+tidy's units are its ``ids`` (§5.5 "tidy id indexes"); every other type's are its
+``items``. ``skip`` takes item numbers from 1 (amendment P-UI1).
+"""
+
+from __future__ import annotations
+
+import secrets
+import time
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Any
+
+from outlook_mcp.errors import LEAVE_SETTINGS_TO_THE_USER, PlanRefusedError
+from outlook_mcp.intents import receipts, shapes
+from outlook_mcp.intents.budget import INTENT_DEADLINE_S
+from outlook_mcp.intents.envelope import utc
+from outlook_mcp.intents.says import SAYS_MAX_LINES, check_says, check_summary
+from outlook_mcp.permissions import (
+    CATEGORY_CALENDAR_WRITE,
+    CATEGORY_MAIL_RULES,
+    CATEGORY_MAIL_SEND,
+    CATEGORY_MAIL_TRIAGE,
+    VALID_CATEGORIES,
+    missing_categories,
+)
+from outlook_mcp.tools.calendar_read import EVENT_KEY_PROPERTY_ID
+
+if TYPE_CHECKING:
+    from outlook_mcp.config import Config
+
+PLAN_TYPES = shapes.PLAN_TYPES
+CALENDAR_TYPES = frozenset({"schedule", "change_meeting", "clear_time", "answer_invites"})
+# The plan tool for each type, for refusals that say where to make a new plan.
+PLAN_TOOLS = {kind: f"outlook_{kind}" for kind in PLAN_TYPES}
+MAILBOX, FAR_REACHING = shapes.MAILBOX, shapes.FAR_REACHING
+ACT_TOOLS = {MAILBOX: "outlook_carry_out", FAR_REACHING: "outlook_carry_out_far_reaching"}
+ROUTE_OF_TOOL = {tool: route for route, tool in ACT_TOOLS.items()}
+_EFFECT = {
+    MAILBOX: "changes only your own mailbox, once",
+    FAR_REACHING: "reaches other people or keeps acting",
+}
+
+# §5.7: a plan is usable for 15 minutes after it is made.
+PLAN_TTL = timedelta(seconds=900)
+# §5.9 limits.
+TIDY_MAX_MESSAGES = 100
+CALENDAR_MAX_EVENTS = 20
+ATTENDEES_MAX_ADDED = 50
+PLAN_MAX_BYTES = 65_536
+SKIP_MAX = 100
+ACT_DEADLINE_S = INTENT_DEADLINE_S
+# A blocked plan's preview adds one line ahead of the type's own.
+REVIEW_ONLY = "Review only: this plan can't be carried out — "
+SKIPPED_REASONS = shapes.WARNING_CODES | {"over_cap", "clash", "already_so"}
+
+# §5.12: the hidden property a created event carries, so a rerun finds it. Same GUID
+# as the EventKey property (`calendar_read`).
+INTENT_PLAN_PROPERTY_ID = EVENT_KEY_PROPERTY_ID.rsplit(" Name ", 1)[0] + " Name IntentPlan"
+
+# What a meeting change emails, for `needs`' refusal text (§9.1).
+_DOING = {
+    "update": "change a meeting, which emails its attendees",
+    "skip": "change a meeting, which emails its attendees",
+    "end_series": "change a meeting, which emails its attendees",
+    "move": "change a meeting, which emails its attendees",
+    "cancel": "cancel a meeting, which emails every attendee",
+    "delete": "cancel a meeting, which emails every attendee",
+    "propose_time": "propose a new time to the organizer",
+    "accept": "answer the organizer",
+    "decline": "answer the organizer",
+    "tentative": "answer the organizer",
+}
+_INVITE = "invite attendees"
+_ANSWER = "answer invitations"
+_SOMEONE_ELSES = "write to someone else's calendar"
+
+_HEADER = (
+    "plan_id",
+    "says",
+    "route",
+    "type",
+    "made",
+    "expires",
+    "account",
+    "needs",
+    "zone",
+    "items",
+    "skipped",
+)
+
+
+@dataclass(frozen=True)
+class PlanKind:
+    """What a plan type registers: its pure summarizer, and optionally a strict check
+    of its own shape (§5.4), run after the shared checks."""
+
+    summarize: Callable[[Mapping[str, Any]], list[str]]
+    check: Callable[[Mapping[str, Any]], None] | None = None
+
+
+# Filled by the plan types as they are built (steps 3 and 4). Empty, nothing is storable.
+KINDS: dict[str, PlanKind] = {}
+
+
+# ── Ids and markers ───────────────────────────────────────────────────────
+
+
+def new_plan_id() -> str:
+    """128 random bits, URL-safe: unguessable, and the store's key (§5.1)."""
+    return secrets.token_urlsafe(16)
+
+
+def plan_marker(plan_id: str, index: int) -> str:
+    """The ``IntentPlan`` value a created event carries: ``<plan_id>:<i>`` (§5.12)."""
+    if not shapes.is_plan_id(plan_id) or isinstance(index, bool) or not 0 <= index < 1000:
+        raise ValueError("a marker names a plan id and an item")
+    return f"{plan_id}:{index}"
+
+
+def transaction_id(plan_id: str, index: int) -> str:
+    """The ``transactionId`` an event create sends: ``<plan_id>-<i>`` (§5.11, P-T1)."""
+    return plan_marker(plan_id, index).replace(":", "-")
+
+
+# ── Units: what an act tool runs over ─────────────────────────────────────
+
+
+def units(plan: Mapping[str, Any]) -> list:
+    """tidy's message ids, or any other type's items."""
+    return list(plan["ids"] if plan["type"] == "tidy" else plan["items"])
+
+
+def item_count(plan: Mapping[str, Any]) -> int:
+    return len(units(plan))
+
+
+def item_ref(plan: Mapping[str, Any], index: int) -> str | None:
+    """The id an item acts on, for ``ItemResult.ref``; ``None`` for an event not yet made."""
+    unit = units(plan)[index]
+    if isinstance(unit, str):
+        return unit
+    for holder in ("event", "existing"):
+        if isinstance(unit.get(holder), Mapping):
+            return unit[holder]["id"]
+    return unit.get("id")
+
+
+def parse_skip(skip: object, count: int) -> frozenset[int]:
+    """``skip``'s item numbers (from 1, as the plan numbers them) as 0-based indexes.
+
+    It only removes items: a number outside the plan, a repeat, a non-integer, or
+    more than ``SKIP_MAX`` of them is refused (``ValueError``).
+    """
+    if skip is None:
+        return frozenset()
+    if not isinstance(skip, list):
+        raise ValueError("skip takes a list of item numbers, like [3, 17]")
+    if len(skip) > SKIP_MAX:
+        raise ValueError(f"skip takes at most {SKIP_MAX} item numbers")
+    seen: set[int] = set()
+    for number in skip:
+        if isinstance(number, bool) or not isinstance(number, int):
+            raise ValueError("skip takes item numbers, like [3, 17]")
+        if not 1 <= number <= count:
+            raise ValueError(f"skip: there is no item {number}; this plan has {count}")
+        if number - 1 in seen:
+            raise ValueError(f"skip: item {number} is named twice")
+        seen.add(number - 1)
+    return frozenset(seen)
+
+
+# ── §5.2 Routing ──────────────────────────────────────────────────────────
+
+# Live facts per item index, read by an act tool before it writes: the event's
+# attendees and whether it is on the user's own calendar. `None` means the item is
+# gone and nothing will be written to it.
+LiveFacts = Mapping[int, "Mapping[str, Any] | None"]
+_STORED_ONLY = object()
+_NOT_READ = object()
+
+
+def _event_reasons(organizer_side: bool, own: object, attendees: object, facts: object) -> list:
+    reasons = []
+    if own is not True:
+        reasons.append("is not on your own calendar")
+    if organizer_side and (not isinstance(attendees, list) or attendees):
+        reasons.append("has attendees")
+    if facts is _STORED_ONLY:
+        return reasons
+    if facts is _NOT_READ or not isinstance(facts, Mapping):
+        return [*reasons, "was not read before acting"]
+    if facts.get("own_calendar") is not True:
+        reasons.append("is not on your own calendar now")
+    live_attendees = facts.get("attendees")
+    if organizer_side and (not isinstance(live_attendees, list) or live_attendees):
+        reasons.append("has attendees now")
+    return reasons
+
+
+def _item_reasons(kind: str, item: Mapping[str, Any], facts: object) -> list[str]:
+    """Why one item reaches other people or keeps acting; empty for a mailbox item."""
+    reasons = []
+    if item.get("notify"):
+        reasons.append("emails people")
+    if item.get("send_response") is True:
+        reasons.append("sends a response")
+    if kind == "undo":
+        if item.get("op") in shapes.FAR_REVERSALS or item.get("kind") in ("rule", "override"):
+            reasons.append("changes what keeps acting on new mail")
+        if item.get("kind") == "event":
+            stored = item.get("live") if isinstance(item.get("live"), Mapping) else {}
+            reasons += _event_reasons(
+                True, stored.get("calendar_owner_is_user"), stored.get("attendees"), facts
+            )
+        return reasons
+    if kind == "schedule":
+        existing = item.get("existing") if isinstance(item.get("existing"), Mapping) else {}
+        attendees = [w.get("address") for w in item.get("attendees") or []]
+        attendees += list(existing.get("attendees") or [])
+        return reasons + _event_reasons(True, item.get("own_calendar"), attendees, facts)
+    event = item.get("event") if isinstance(item.get("event"), Mapping) else {}
+    if kind == "answer_invites":
+        return reasons + _event_reasons(False, event.get("own_calendar"), [], facts)
+    # change_meeting and clear_time. Anything not plainly an attendee's answer is
+    # treated as the organizer's write.
+    if item.get("action") == "propose_time":
+        reasons.append("sends a proposal")
+    organizer_side = item.get("role") != "attendee"
+    attendees = list(event.get("attendees") or [])
+    attendees += [w.get("address") for w in item.get("attendees_added") or []]
+    return reasons + _event_reasons(organizer_side, event.get("own_calendar"), attendees, facts)
+
+
+def _touches_events(kind: str, item: Mapping[str, Any]) -> bool:
+    return kind in CALENDAR_TYPES or (kind == "undo" and item.get("kind") == "event")
+
+
+def far_reasons(plan: Mapping[str, Any], live: LiveFacts | None = None) -> list[tuple[str, str]]:
+    """``(ref, reason)`` for every item that makes ``plan`` far-reaching.
+
+    With ``live``, each event item is judged on its stored state *and* its live
+    state: an item whose live state wasn't read fails closed, and a gone item
+    (``None``) is skipped, since nothing will be written to it.
+    """
+    kind = plan.get("type")
+    if kind not in PLAN_TYPES:
+        raise ValueError(f"unknown plan type {kind!r}")
+    if kind == "tidy":
+        if plan.get("from_now_on") is not None:
+            return [("from_now_on", "keeps acting on new mail")]
+        return []
+    found = []
+    for index, item in enumerate(plan["items"]):
+        facts: object = _STORED_ONLY
+        if live is not None and _touches_events(kind, item):
+            facts = live.get(index, _NOT_READ)
+            if facts is None:
+                continue
+        ref = item_ref(plan, index) or f"item {index + 1}"
+        found += [(ref, reason) for reason in _item_reasons(kind, item, facts)]
+    return found
+
+
+def route(plan: Mapping[str, Any], live: LiveFacts | None = None) -> str:
+    """``far_reaching`` if any item reaches other people or keeps acting, else ``mailbox``.
+
+    A pure function of the items (and, at carry-out, the live facts). It never reads
+    ``others_wrote`` or ``agent_wrote``, nor a stored route.
+    """
+    return FAR_REACHING if far_reasons(plan, live) else MAILBOX
+
+
+def _tool_route(tool: str) -> str:
+    if tool not in ROUTE_OF_TOOL:
+        raise ValueError(f"{tool!r} is not an act tool that carries out plans")
+    return ROUTE_OF_TOOL[tool]
+
+
+def check_route(plan: Mapping[str, Any], tool: str) -> str:
+    """The route recomputed from the stored items; ``plan_wrong_tool`` if it isn't ``tool``'s."""
+    wanted, actual = _tool_route(tool), route(plan)
+    if actual != wanted:
+        raise PlanRefusedError("plan_wrong_tool", effect=_EFFECT[actual], tool=ACT_TOOLS[actual])
+    return actual
+
+
+def check_live_route(plan: Mapping[str, Any], tool: str, live: LiveFacts) -> None:
+    """Refuse (``plan_changed``) when live state makes the route stricter than ``tool``'s.
+
+    Someone added to a meeting since the plan was made would otherwise get mail the
+    approval never showed. Live state that became quieter never loosens a route.
+    """
+    if _tool_route(tool) == FAR_REACHING:
+        return
+    reasons = far_reasons(plan, live)
+    if reasons:
+        shown = "; ".join(f"{ref} {reason}" for ref, reason in reasons[:10])
+        raise PlanRefusedError("plan_changed", changes=shown)
+
+
+# ── Needs (§5.4, §9.1) ────────────────────────────────────────────────────
+
+
+def _need(category: str, doing: str | None = None, emails: bool = False) -> dict:
+    return {"category": category, "doing": doing, "emails": emails}
+
+
+def _sends(kind: str, item: Mapping[str, Any]) -> Iterable[tuple[str, bool]]:
+    """``(doing, emails)`` for each way one calendar item reaches someone (D5)."""
+    if kind == "schedule":
+        if item.get("attendees") or item.get("notify"):
+            yield _INVITE, True
+        own = item.get("own_calendar")
+    else:
+        event = item.get("event") if isinstance(item.get("event"), Mapping) else {}
+        own = event.get("own_calendar")
+        if kind == "answer_invites":
+            if item.get("send_response") is True:
+                yield _ANSWER, True
+        else:
+            action = item.get("action")
+            organizer_with_attendees = item.get("role") != "attendee" and (
+                event.get("attendees") or item.get("attendees_added")
+            )
+            if (
+                item.get("notify")
+                or item.get("send_response") is True
+                or action == "propose_time"
+                or organizer_with_attendees
+            ):
+                yield _DOING.get(action, _DOING["update"]), True
+    if own is not True:
+        yield _SOMEONE_ELSES, False
+
+
+def needs(plan: Mapping[str, Any]) -> list[dict]:
+    """The categories carrying ``plan`` out needs, computed from its items (§9.1).
+
+    The act tools gate on this value, computed again when they run, never on the
+    ``needs`` stored in the plan.
+    """
+    kind = plan["type"]
+    found: list[dict] = []
+
+    def add(need: dict) -> None:
+        if need not in found:
+            found.append(need)
+
+    if kind == "tidy":
+        add(_need(CATEGORY_MAIL_TRIAGE))
+        if isinstance(plan.get("from_now_on"), Mapping) and "rule" in plan["from_now_on"]:
+            add(_need(CATEGORY_MAIL_RULES))
+    elif kind == "undo":
+        for item in plan["items"]:
+            add(_need(receipts.reverse_category(item["op"], item["kind"])))
+            if item["kind"] == "event":
+                stored = item.get("live") if isinstance(item.get("live"), Mapping) else {}
+                if stored.get("attendees"):
+                    add(_need(CATEGORY_MAIL_SEND, _DOING["update"], True))
+    elif kind in CALENDAR_TYPES:
+        add(_need(CATEGORY_CALENDAR_WRITE))
+        for item in plan["items"]:
+            for doing, emails in _sends(kind, item):
+                add(_need(CATEGORY_MAIL_SEND, doing, emails))
+    else:
+        raise ValueError(f"unknown plan type {kind!r}")
+    return found
+
+
+def needs_settings(plan: Mapping[str, Any]) -> list[str]:
+    """Settings carrying ``plan`` out needs: inbox rules need ``mailbox_settings_write``."""
+    rule = plan["type"] == "tidy" and isinstance(plan.get("from_now_on"), Mapping)
+    rule = rule and "rule" in plan["from_now_on"]
+    rule = rule or (
+        plan["type"] == "undo" and any(i.get("op") == "delete_rule" for i in plan["items"])
+    )
+    return ["mailbox_settings_write"] if rule else []
+
+
+# ── Making and checking plans ─────────────────────────────────────────────
+
+
+def summarize(plan: Mapping[str, Any]) -> list[str]:
+    """``says``, from the plan type's registered summarizer, within the line rules."""
+    kind = KINDS.get(plan["type"])
+    if kind is None:
+        raise LookupError(f"plan type {plan['type']!r} is not built yet")
+    return check_says(kind.summarize(plan))
+
+
+def check_summarized(summary: object, plan: Mapping[str, Any]) -> list[str]:
+    """``says`` recomputed from the stored plan, refusing a ``summary`` that differs."""
+    lines = summarize(plan)
+    check_summary(summary, lines)
+    return lines
+
+
+def make_plan(
+    kind: str,
+    *,
+    plan_id: str,
+    account: str,
+    zone: str,
+    made: datetime,
+    items: list | None = None,
+    skipped: Iterable[Mapping[str, Any]] = (),
+    **fields: Any,
+) -> dict:
+    """A plan with the §5.1 header, its ``route``, ``needs`` and ``says`` computed.
+
+    ``items`` for every type but tidy, whose messages are ``fields["ids"]``. A plan
+    tool never sets ``route``, ``needs`` or ``says`` itself.
+    """
+    if kind not in PLAN_TYPES:
+        raise ValueError(f"unknown plan type {kind!r}")
+    for computed in ("says", "route", "needs", "blocked", "expires", "type"):
+        if computed in fields:
+            raise TypeError(f"{computed} is computed, never given")
+    plan: dict[str, Any] = {
+        "plan_id": plan_id,
+        "says": [],
+        "route": MAILBOX,
+        "type": kind,
+        "made": utc(made),
+        "expires": utc(made + PLAN_TTL),
+        "account": account.strip().casefold(),
+        "needs": [],
+        "zone": zone,
+        "items": [] if kind == "tidy" else list(items or []),
+        "skipped": [dict(s) for s in skipped],
+        **fields,
+    }
+    if kind == "tidy":
+        del plan["items"]
+    plan["route"] = route(plan)
+    plan["needs"] = needs(plan)
+    plan["says"] = summarize(plan)
+    validate_plan(plan)
+    return plan
+
+
+def _check_header(plan: Mapping[str, Any]) -> None:
+    if not isinstance(plan, Mapping):
+        raise TypeError("a plan is an object")
+    kind = plan.get("type")
+    if kind not in PLAN_TYPES:
+        raise ValueError(f"unknown plan type {kind!r}")
+    required = [k for k in _HEADER if not (k == "items" and kind == "tidy")]
+    if kind == "tidy":
+        required.append("ids")
+    missing = [key for key in required if key not in plan]
+    if missing:
+        raise ValueError(f"plan is missing {', '.join(missing)}")
+    if "blocked" in plan:
+        raise ValueError("a blocked plan is never stored (§5.8)")
+    if not shapes.is_plan_id(plan["plan_id"]):
+        raise ValueError("plan_id is not a plan id")
+    check_says(plan["says"])
+    if plan["route"] not in shapes.ROUTES:
+        raise ValueError("route is unknown")
+    made = shapes.check_utc(plan["made"], "made")
+    if shapes.check_utc(plan["expires"], "expires") != made + PLAN_TTL:
+        raise ValueError("expires is not 15 minutes after made")
+    account = plan["account"]
+    if (
+        not isinstance(account, str)
+        or not account
+        or account != account.strip().casefold()
+        or len(account) > 320
+        or any(c.isspace() for c in account)
+    ):
+        raise ValueError("account must be the casefolded sign-in")
+    shapes.check_plain(account, "account")
+    shapes.check_zone(plan["zone"])
+    if not isinstance(plan["needs"], list):
+        raise ValueError("needs must be a list")
+    for n, need in enumerate(plan["needs"]):
+        if not isinstance(need, Mapping) or set(need) != {"category", "doing", "emails"}:
+            raise ValueError(f"needs[{n}] must be {{category, doing, emails}}")
+        if need["category"] not in VALID_CATEGORIES:
+            raise ValueError(f"needs[{n}].category is unknown")
+        if need["doing"] is not None:
+            shapes.check_plain(need["doing"], f"needs[{n}].doing", 120)
+        shapes.check_bool(need["emails"], f"needs[{n}].emails")
+    skipped = plan["skipped"]
+    if not isinstance(skipped, list) or len(skipped) > 50:
+        raise ValueError("skipped must be a list of at most 50")
+    for n, entry in enumerate(skipped):
+        if not isinstance(entry, Mapping) or set(entry) != {"ref", "reason"}:
+            raise ValueError(f"skipped[{n}] must be {{ref, reason}}")
+        shapes.check_id(entry["ref"], f"skipped[{n}].ref")
+        if entry["reason"] not in SKIPPED_REASONS:
+            raise ValueError(f"skipped[{n}].reason is not a known reason")
+    the_units = plan["ids"] if kind == "tidy" else plan["items"]
+    if not isinstance(the_units, list) or not the_units:
+        raise ValueError("a plan acts on at least one item")
+    if kind != "tidy" and not all(isinstance(item, Mapping) for item in the_units):
+        raise ValueError("items must be objects")
+    if kind in ("schedule", "change_meeting") and len(the_units) != 1:
+        raise ValueError(f"a {kind} plan has exactly one item")
+
+
+def _too_large(limit: str) -> PlanRefusedError:
+    return PlanRefusedError("plan_too_large", limit=limit)
+
+
+def _check_caps(plan: Mapping[str, Any]) -> None:
+    """§5.9: the caps are lowered rather than chunked, so a plan over one is refused."""
+    kind = plan["type"]
+    if kind == "tidy" and len(plan["ids"]) > TIDY_MAX_MESSAGES:
+        raise _too_large(f"{TIDY_MAX_MESSAGES} messages")
+    if kind in CALENDAR_TYPES:
+        if len(plan["items"]) > CALENDAR_MAX_EVENTS:
+            raise _too_large(f"{CALENDAR_MAX_EVENTS} events")
+        for item in plan["items"]:
+            added = item.get("attendees_added") or []
+            if kind == "schedule":
+                added = item.get("attendees") or []
+            if len(added) > ATTENDEES_MAX_ADDED:
+                raise _too_large(f"{ATTENDEES_MAX_ADDED} attendees added to an event")
+
+
+def canonical(plan: Mapping[str, Any]) -> bytes:
+    """The serialization a plan is sized, stored and sealed in."""
+    return shapes.canonical(plan)
+
+
+def validate_plan(plan: Mapping[str, Any]) -> None:
+    """Refuse a plan that breaks any rule of §5.1, §1.3 or §5.9.
+
+    The header and its types; the caps; other people's text only under
+    ``others_wrote`` and the agent's under ``agent_wrote``; every steering field
+    checked by type wherever it appears; ``says``, ``route`` and ``needs`` equal to
+    what the items give; the plan type's own check; at most 64 KiB.
+    """
+    _check_header(plan)
+    _check_caps(plan)
+    shapes.check_tree({k: v for k, v in plan.items() if k != "says"}, path="plan")
+    if plan["route"] != route(plan):
+        raise ValueError("route is not the route the items give")
+    if plan["needs"] != needs(plan):
+        raise ValueError("needs are not the needs the items give")
+    if plan["says"] != summarize(plan):
+        raise ValueError("says is not the summary the items give")
+    kind = KINDS[plan["type"]]
+    if kind.check is not None:
+        kind.check(plan)
+    if len(canonical(plan)) > PLAN_MAX_BYTES:
+        raise _too_large("64 KiB")
+
+
+# ── §5.8 Blocked plans ────────────────────────────────────────────────────
+
+
+def blocked_for(config: Config, plan: Mapping[str, Any]) -> dict | None:
+    """Why ``plan`` can't be carried out under ``config``, or ``None`` if it can.
+
+    Plan tools never gate (§9.1): this is the non-raising check. A blocked plan
+    comes back in full for review, is not stored, and has no ``plan_id``.
+    """
+    missing = missing_categories(config, needs(plan))
+    settings = [s for s in needs_settings(plan) if not getattr(config, s)]
+    if not (config.read_only or missing or settings):
+        return None
+    parts = []
+    if config.read_only:
+        parts.append("The server is in read-only mode, so this plan can't be carried out.")
+    if missing:
+        named = ", ".join(sorted({need["category"] for need in missing}))
+        parts.append(f"Carrying it out needs {named}, which allow_categories withholds.")
+    if settings:
+        parts.append(f"Carrying it out needs the {', '.join(settings)} setting.")
+    return {
+        "read_only": bool(config.read_only),
+        "missing": missing,
+        "needs_setting": settings,
+        "message": " ".join([*parts, LEAVE_SETTINGS_TO_THE_USER]),
+    }
+
+
+def review_only(plan: Mapping[str, Any], blocked: Mapping[str, Any]) -> dict:
+    """The preview of a blocked plan: ``says[0]`` says so, and there is no ``plan_id``."""
+    categories = sorted({need["category"] for need in blocked["missing"]})
+    if blocked["read_only"]:
+        reason = "read-only mode"
+    elif len(categories) == 1:
+        reason = f"needs {categories[0]}"
+    elif categories:
+        reason = f"needs {len(categories)} permissions"
+    else:
+        reason = "needs a setting"
+    lines = check_says([REVIEW_ONLY + reason, *plan["says"]], max_lines=SAYS_MAX_LINES + 1)
+    return {**plan, "plan_id": None, "says": lines, "blocked": dict(blocked)}
+
+
+# ── §5.9 The deadline, and the act tools' request ceiling ─────────────────
+
+
+class ActDeadline:
+    """No new batch or action starts once ``ACT_DEADLINE_S`` have passed (§5.10 step 6)."""
+
+    def __init__(self, seconds: float = ACT_DEADLINE_S, clock: Callable[[], float] | None = None):
+        self._clock = clock or time.monotonic
+        self._ends = self._clock() + seconds
+
+    def may_start(self) -> bool:
+        return self._clock() < self._ends
+
+
+def act_ceiling(plan: Mapping[str, Any]) -> int:
+    """Counted Graph requests a carry-out may make (§1.8): tidy 2 + items + 2; the
+    others 2 per item + 2."""
+    count = item_count(plan)
+    return 4 + count if plan["type"] == "tidy" else 2 + 2 * count
