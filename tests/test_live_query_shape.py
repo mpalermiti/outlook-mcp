@@ -348,21 +348,43 @@ async def test_search_cursor_moves_to_the_next_page(real_graph_client, folder):
 
 
 async def _well_known_id(client, name: str) -> str | None:
-    """The id of a well-known folder (one GET), or None when the mailbox has none."""
+    """The id of a well-known folder (one GET), or None when the mailbox has none (a
+    404). Any other failure raises: a skip list that silently came back empty is how
+    the test picked Deleted Items again (review of #294, S5)."""
+    from kiota_abstractions.api_error import APIError
+
     try:
         folder = await client.me.mail_folders.by_mail_folder_id(name).get()
-    except Exception:  # a mailbox without it: nothing to skip
+    except APIError as error:
+        if getattr(error, "response_status_code", None) != 404:
+            raise
         return None
     return getattr(folder, "id", None)
+
+
+def _outside(folders: list[dict], skipped: set[str]) -> list[dict]:
+    """The folders that are not in ``skipped`` and not below one of them."""
+    parent = {f["id"]: f.get("parent_id") for f in folders}
+
+    def below_skipped(folder_id: str | None) -> bool:
+        seen: set[str] = set()
+        while folder_id is not None and folder_id not in seen:
+            if folder_id in skipped:
+                return True
+            seen.add(folder_id)
+            folder_id = parent.get(folder_id)
+        return False
+
+    return [f for f in folders if not below_skipped(f["id"])]
 
 
 async def test_a_search_graph_cut_short_says_so(real_graph_client):
     """Walk a populated folder's search and compare it with the folder's own count.
 
-    Defaults to the largest folder in the first top-level listing (one GET), never
-    Deleted Items or Junk (one GET each, for their ids).
-    OUTLOOK_MCP_LIVE_SEARCH_FOLDER selects a name or ID instead, including a
-    folder beyond that page. No mailbox writes or fixtures are needed.
+    Defaults to the largest mail folder anywhere in the tree, child folders included,
+    never Deleted Items or Junk or a folder below them (their ids, one GET each).
+    OUTLOOK_MCP_LIVE_SEARCH_FOLDER selects a name or ID instead. No mailbox writes or
+    fixtures are needed: with no folder past 300 messages, it skips and says so.
 
     The folder's `totalItemCount` is the answer key: Graph counts it without
     searching. Exchange Online and Outlook.com have been observed stopping at 275
@@ -383,21 +405,30 @@ async def test_a_search_graph_cut_short_says_so(real_graph_client):
         total = folder.total_item_count or 0
         folder_label = getattr(folder, "display_name", None) or requested
     else:
-        listing = await list_folders(client)
-        # Deleted Items and Junk are never the pick. Deleted Items' `totalItemCount`
-        # counts deleted events, contacts and tasks too, which no mail search returns
-        # (the test account once held 419 of them and no messages), so the key was
-        # wrong there; and Junk is not mail anyone searches. Told apart by id, read
-        # from their well-known names, since display names are localized.
+        listing = await list_folders(client, recursive=True)
+        # Deleted Items and Junk are never the pick, nor anything below them. Deleted
+        # Items' `totalItemCount` counts deleted events, contacts and tasks too, which
+        # no mail search returns (the test account once held 419 of them and no
+        # messages), so the key was wrong there; and Junk is not mail anyone searches.
+        # Told apart by id, read from their well-known names, since display names are
+        # localized.
         skipped = {await _well_known_id(client, name) for name in ("deleteditems", "junkemail")}
-        folders = [f for f in listing["folders"] if f["id"] not in skipped]
+        folders = _outside(listing["folders"], skipped - {None})
         if not folders:
             pytest.skip(
-                "No top-level mail folders; set OUTLOOK_MCP_LIVE_SEARCH_FOLDER to a name or ID"
+                "No mail folder outside Deleted Items and Junk; set "
+                "OUTLOOK_MCP_LIVE_SEARCH_FOLDER to a name or ID"
             )
         folder = max(folders, key=lambda item: item["total"])
         folder_id, total = folder["id"], folder["total"]
-        folder_label = folder.get("name") or folder_id
+        folder_label = folder.get("path") or folder.get("name") or folder_id
+        if total <= 300:
+            pytest.skip(
+                "no mail folder outside Deleted Items and Junk holds more than 300 "
+                f"messages (the largest, {folder_label!r}, holds {total}), so Graph's "
+                "search limit can't be reached here; set OUTLOOK_MCP_LIVE_SEARCH_FOLDER "
+                "to a folder holding more than 300"
+            )
     if total <= 300:
         pytest.skip(
             f"folder {folder_label!r} holds {total} messages, "

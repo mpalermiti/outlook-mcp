@@ -90,7 +90,8 @@ _CUT_WORDS = [
     (r"sent_beyond_(\d+)", "only your newest {n} letters were read"),
     (r"inbox_beyond_(\d+)", "only the newest {n} Inbox messages were read"),
     (r"archive_beyond_(\d+)", "only the newest {n} Archive messages were read"),
-    (r"flagged_letters_beyond_(\d+)", "only {n} older flagged letters were checked"),
+    (r"flagged_letters_beyond_(\d+)", "only {n} older flagged messages were checked for a reply"),
+    (r"flagged_mail_unread", "flagged mail could not be read"),
     (r"searched_conversations_beyond_(\d+)", "only {n} older matching conversations were read"),
     (r"attachments_unread", "some messages' files could not be read"),
     (r"junk_not_told_apart", "Junk could not be told apart"),
@@ -548,6 +549,7 @@ def open_loops(env: dict, loaded: Collection[str]) -> str:
         cuts={
             **_common_cuts(loaded),
             "search_hits": "fewer, more exact words or a shorter window",
+            "flagged_mail_unread": "call again",
             "conversations_not_judged": narrow,
             "searched_conversations": narrow,
         },

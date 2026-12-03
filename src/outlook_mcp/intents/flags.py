@@ -23,6 +23,7 @@ reply" or "answered".
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -141,6 +142,9 @@ class ReplyCheck:
     reply: dict | None = None
     reply_from: str | None = None
     unconfirmed: bool = False
+    # The newest later message that is not the owner's (not in Sent Items), as read:
+    # where a received flag's conversation stands (open_loops, review of #294, S4).
+    latest_other: dict | None = None
 
 
 # Well-known folders whose mail never settles a follow-up.
@@ -181,8 +185,13 @@ async def reply_checks(
     *,
     sent_folder: str | None,
     me: frozenset[str],
+    confirm: Collection[str] | None = None,
 ) -> dict[str, ReplyCheck]:
     """F2 for each ``(flagged row, the time it was sent or received)``, by message id.
+
+    ``confirm``: the flags whose candidate replies are confirmed (all when ``None``).
+    A caller that only needs to know whether the owner answered passes the others
+    over, and spends nothing on confirming theirs.
 
     A later message counts as their reply only when it is from one of the people the
     flagged message waits on, outside Junk and Deleted Items, and its headers say
@@ -211,6 +220,9 @@ async def reply_checks(
             if sent_folder is not None and later.get("parentFolderId") == sent_folder:
                 if at is not None and (check.you_replied is None or at > check.you_replied):
                     check.you_replied = at
+                continue
+            check.latest_other = later  # oldest first, so the newest is kept
+            if confirm is not None and str(row.get("id")) not in confirm:
                 continue
             if sender_of(later)[0] in waited_on and isinstance(later.get("id"), str):
                 candidates.setdefault(str(row.get("id")), []).append(later)
