@@ -667,7 +667,8 @@ async def test_the_worst_case_stays_within_thirty_eight_requests(fake):
     assert len([s for s in batched if s.path.startswith("/me/messages/")]) == 13
     assert len([s for s in batched if "gt" in (s.filter or "")]) == 5
     assert len([s for s in batched if s.params.get("$top") == "3"]) == 4
-    assert len([s for s in batched if s.path.startswith("/me/mailFolders/")]) == 2
+    # The Junk and Deleted Items ids, and L1, L2 and L3's first pages (one request).
+    assert len([s for s in batched if s.path.startswith("/me/mailFolders/")]) == 5
     # L7 (3: an address reads only the sent table), L8 1, L1 3, L2 3, L3 1, L9 4, L4 1,
     # L5 5, the Junk and Deleted Items ids 2, the replies' headers 5, L6 8.
     assert fake.counted == 36

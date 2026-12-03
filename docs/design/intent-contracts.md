@@ -98,6 +98,10 @@ Reason / Warning
 
 **`partial` follows the line** (the PR 288 review's nit: the line said "Partial" for shown messages whose sender was not checked while the field stayed false). The same function settles both, from the same facts: `partial` is true exactly when the status says Incomplete, Trimmed or Partial. A section listed only to its cap ("Shown in part", "Counted, not listed") was read whole, so that alone leaves it false. A `partial` with no cause the line has words for still says "Partial: part of it was not read (see understood)".
 
+**What is sent** (step 7a, step 0). Test 4 of the step-6 eval, intent tools alone, used fewer tokens than classic and cost more: the answers were large and new on every call, so the prompt cache wrote them in full. Two changes followed, measured over test 4's 380 recorded intent results with `scripts/intent_answer_sizes.py` (3.71M characters before, 2.05M after, −45%):
+- The envelope goes out as one text block of compact JSON (`envelope.wire`, the form 1.5 measures), not the SDK's indent=2. That indentation was a third of the characters.
+- `envelope.lighten` leaves out what repeats another field or says nothing, before the size cap. No agent in test 4 read or passed on any of it. The fields are listed in 1.4 under "Left out". Ids an agent needs, `outcome`, `coverage`, and the trust fields (`sender_auth.result`, `why`, `warnings`, `others_wrote`) are never left out.
+
 ### 1.2 `outcome` values
 
 | Tool kind | Values |
@@ -129,12 +133,12 @@ These value types may appear outside `others_wrote`; nothing else may:
 
 Keys inside `others_wrote`, each with a length cap:
 - `subject` 120
-- `preview` 160
+- `preview` 160 (100 past a section's fifth item, 1.4 "Left out")
 - `name` 64, the display name
 - `location` 80
 - `title` 120, for a task or rule
 - `file_name` 120
-- `body_preview` 160
+- `body_preview` 160 (likewise)
 - `organizer_name` 64
 - `address_text` 254
 
@@ -180,9 +184,20 @@ Item fields by kind. All of them also carry `why`, `warnings` and `others_wrote`
 | `NO_HEADER` or `UNREADABLE` | `unverified` |
 | headers not fetched | `not_checked` |
 
+**Left out** (as built, step 7a step 0, `envelope.lighten`):
+- A message's `folder_id`. It is an opaque id that no agent used (0 of 559 in test 4). `folder` names the folder when it is known.
+- These fields when null, since absent means none: `flag`, `folder`, `first_seen`, `series_master_id`, `attendee_count`, `linked_message_id`, `message_count`, and `signals.name_match`.
+- `sender_auth.from_domain` when it is null or the domain of the address beside it. It is shown when it differs, which is the case that matters.
+- In a thread, `conversation_id` when it equals `id` (a thread's id is its conversation id), and `last_at` when it equals `waiting_since`.
+- An event time's `zone` when it is the answer's zone (`understood.zone`, or `understood.window.zone`).
+- A non-person item's `signals` when they name no match and no contact: the items already come in score order. A person keeps them.
+- Previews past a section's fifth item are cut to 100 characters. In test 4, an agent quoted from the first item's preview a quarter of the time, and from those further down 9-15% of the time.
+- Every agenda event, in `overlaps` and `invites` too, names its calendar by its index in `understood.calendars`, as a day's events already did.
+- `understood.filters` and `understood.selection` (find) list only the options that have a value.
+
 ### 1.5 Size cap
 
-The serialized result (`json.dumps(env, ensure_ascii=False, separators=(",", ":"))`) is capped at **24,000 characters**, about 6,000 proxy tokens. The cap does not apply to `plan`, `receipt` and `cursor`, which have their own limits (§5.9, §6.1, §7.1).
+The serialized result (`json.dumps(env, ensure_ascii=False, separators=(",", ":"))`, which is also what is sent, 1.1) is capped at **24,000 characters**, about 6,000 proxy tokens. The cap does not apply to `plan`, `receipt` and `cursor`, which have their own limits (§5.9, §6.1, §7.1).
 
 Trimming is deterministic and stops as soon as the result fits:
 1. Remove items from the last section, then the one before it, keeping at least one item per section. `total` stays as it was. An item with a follow-up flag reason (`flag_due`, `flag_overdue`, `flagged`) is not removed in this step.
@@ -248,6 +263,8 @@ Rules:
 | a `$batch` chained with `dependsOn` | 1: Graph sends its sub-requests one at a time **[doc I1]** |
 
   The limiter is per process, and every request from the Graph client goes through it, intent and classic tools alike. Sections run concurrently under it.
+- **Independent reads go out together** (as built, step 7a step 0: test 4 made 3.7 times classic's Graph requests). Reads that don't depend on one another share one unordered `$batch` (`IntentGraph.get_many`). Each result is the body or the `GraphAPIError` a lone read would give, so fallbacks (P-SI1, P-H1a, a missing Archive) work as before. The batched reads are agenda's and brief's calendar views, To Do lists after the first, find's and brief's search with the sent table (Q1), open_loops' L1 to L3, and brief's P2 and P3. Each sub-request still spends one from the budget, so the ceilings below don't change; what drops is the HTTP requests, an estimated 24% on test 4's workload (24.2 a run to about 18.4).
+  - **Ids stay immutable inside a batch, or the read goes alone** (review of #296, M1). A successful id-bearing sub-response whose `Preference-Applied` does not say `IdType="ImmutableId"` is read again as a lone request, whose reply sets the family as any lone read's does. So a batch never hands out regular ids on its silence; if Graph ever stops returning the header on sub-responses, the cost is requests, not correctness. P-A4 has a live guard, `test_p_a4_a_batched_read_says_its_ids_are_immutable`, which also follows a nextLink out of a batched first page.
 - **Error routing:**
   - These propagate at once and fail the whole call: `AuthRequiredError`, a refused token refresh, `ReadOnlyError`, `PermissionDeniedError`, and any `OutlookMCPError` that isn't a `GraphAPIError`.
   - A `GraphAPIError` inside a section becomes a `Failure`.
@@ -1810,7 +1827,7 @@ Every page uses the same conventions:
 | rule | 1 |
 | folder | ≤ 2 |
 
-Maximum **23**, under a ceiling of 30. As built since live round 1, every `$search` whose ids are handed out (Q2, and the message, thread, file and draft searches) is followed by one `POST /me/translateExchangeIds`: live, a `$search` returns regular ids while lists return immutable ones (P-SR1). The light path is then at most 6.
+Maximum **23**, under a ceiling of 30. As built since step 7a step 0, a mail search and the sent table (Q1) go out in one `$batch` (1.8). As built since live round 1, every `$search` whose ids are handed out (Q2, and the message, thread, file and draft searches) is followed by one `POST /me/translateExchangeIds`: live, a `$search` returns regular ids while lists return immutable ones (P-SR1). The light path is then at most 6.
 
 **Docstring** (at most 450 characters): what each kind finds; that words are names or search words, never roles; that a single match is acted on only when it's an exact id or address or someone you've written to, and otherwise candidates come back.
 
@@ -1969,6 +1986,7 @@ Rank: flagged first (a conversation with a flagged message among those read, due
 - L6 reads the 8 top-ranked waits, known senders included (review C1), and `draft_reply` goes only to a wait whose check ran and did not fail. L9 reads 4 conversations, the newest 3 messages each, and judges a conversation by its latest message that is not a draft.
 - When a window read is cut at its cap, only conversations whose latest message is at least as new as the oldest message read from every capped folder are judged; `understood.judged_since` and `conversations_not_judged` say so, and the answer is `incomplete` (review C2).
 - One deadline from the start of the call covers the person and word lookups and the core read too (review C3).
+- L1, L2 and L3's first pages go out in one `$batch` (1.8, step 7a step 0); later pages are followed one at a time.
 - Worst case 36 requests (L7 3-5, L8 1, L1 3, L2 3, L3 1, L9 4, L4 1, L5 5, the two folder ids, 5 confirmations, L6 8); 38 with both P-SI1 fallbacks.
 - A conversation whose latest message is a meeting message is skipped, not read by its message before.
 - L1 also selects `parentFolderId`, `subject`, `bodyPreview` and the eventMessage cast (P-SI1, read again without the cast on a 400). F1 also selects the recipients and the subject, so a flagged letter says whom it waits on.
@@ -2045,9 +2063,9 @@ Rank: flagged first (a conversation with a flagged message among those read, due
   - a day item carries `events_total`, and its events are concise (times local, no organizer);
   - free time never starts before now, so a past day has none;
   - each view is read with `$orderby=start/dateTime`, so a capped read is the window's head; past the last event read on a capped calendar nothing is free, `understood.events_read_until` says where, the calendar sections are `total_exact: false` and the answer is `incomplete`;
-  - a day's events name their calendar by its index in `understood.calendars`; when the answer is too long, day events lose their location, then the last days lose their events (counted in `events_total`), before the envelope's own trim;
+  - every event names its calendar by its index in `understood.calendars` (a day's events from the start; overlaps and invites since step 7a step 0); when the answer is too long, day events lose their location, then the last days lose their events (counted in `events_total`), before the envelope's own trim;
   - an overlap item names at most five others;
-  - P-H1a's refusal is remembered for the call, so the fallback costs one request;
+  - P-H1a's refusal is remembered for the call, so the fallback costs one request: the first list is read alone, and the others then go out together in one `$batch` (1.8); every calendar's first page goes out in one `$batch` too;
   - `brief_meeting` is offered only for a meeting the owner organizes or has accepted.
   - "The owner organizes it" is Graph's `isOrganizer`, never the organizer's address (live round 1, P-SI1 (b): the owner's own events read true; a received meeting naming the owner reads false with response `organizer`). In catch_up and brief, that response on a meeting the owner doesn't organize carries `stranger_invite`, as in find.
 
@@ -2148,6 +2166,7 @@ Sections:
 
 **As built:**
 - M0 reuses the resolver's event search (up to 3 pages on each of 5 calendars, and the sent table), so the meeting path is at most 25, not 15. The topic path also reads the sent table (Q1), so a sender's `known` and the lookalike checks are real: at most 22, not 19.
+- Requests that go out together (1.8, step 7a step 0): P2 with P3; T1 with the sent table; T2's calendar views.
 - P3 keeps only letters that list the exact address (P-SE1) and fall within the window. The owner's mail is what is in Sent Items; a message elsewhere that only claims the owner's address is on neither side of a loop.
 - M3's search is built from the subject, which someone else may have written: it runs, but is not echoed in `understood.queries` (`understood.queries_not_echoed` counts it). A message matches when one of the event's people other than the owner is on it.
 - `others_wrote` gains `company`, `job_title`, `phones` and `birthday` for a saved contact's details. Attendee items are people (§2.4's `Who`) with `response` and `type`.
@@ -2281,7 +2300,7 @@ Fetched 2026-11-26. "Allowed" means the "Delegated (personal Microsoft account)"
 | **P-MK1** | WRITE | Create an event with the `IntentPlan` property; query it with the `find_events_by_key` filter at 0 s, 1 s, 5 s and 30 s | found at 0 s means the marker guards a fast retry. Later means `transactionId` is the only fast guard | §5.12 |
 | P-A2 | GET | `GET /me/mailFolders/inbox/messages?$top=1&$select=id` with and without `Prefer: IdType="ImmutableId"` | `Preference-Applied` present means immutable. This sets expectations only; each process detects at run time (§6.3) | — |
 | P-A3 | WRITE | With the header, move to `deleteditems`, then GET the same id | 200 means stable | §6.3 |
-| P-A4 | GET | a `$batch` sub-request carrying the header | its id is immutable, and `Preference-Applied` shows in the sub-response headers | §6.3 |
+| P-A4 | GET | a `$batch` sub-request carrying the header | its id is immutable, and `Preference-Applied` shows in the sub-response headers. As built: a live guard (`test_live_intent_read_queries.py`), and a sub-response without it is read again alone (1.8) | §6.3 |
 | P-A6 | GET | a To Do task id with and without the header | identical means unaffected | §6.3 |
 | P-B1 | WRITE | A stale `If-Match` on (a) a single-event PATCH and (b) an `accept` POST on B's invite | 412 or 2xx, each. If (b) is ignored, a real response goes to B: between test accounts only | §5.11 |
 | P-B2 | WRITE | A stale `If-Match` on a message PATCH | 412 or 2xx | §5.11 |
