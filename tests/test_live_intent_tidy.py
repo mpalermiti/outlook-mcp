@@ -196,6 +196,8 @@ async def _make_message(sdk, made: _Made, folder_id: str, n: int) -> str:
         )
     )
     made.messages.append(message.id)
+    # Unread, whatever a create leaves it as, so mark_read has something to do.
+    await sdk.me.messages.by_message_id(message.id).patch(Message(is_read=False))
     return message.id
 
 
@@ -296,7 +298,7 @@ async def test_a_tidy_is_planned_carried_out_and_read_back(real_graph_client):
                 plan_store=plan_store,
             )
         assert refused.value.code == "plan_summary_mismatch"
-        assert all((await _state(sdk, i)).is_read is False for i in ids)
+        assert [(await _state(sdk, i)).is_read for i in ids] == [False] * 3
 
         # Read state, skipping item 3 by its number.
         result = await act.carry_out(
@@ -321,13 +323,14 @@ async def test_a_tidy_is_planned_carried_out_and_read_back(real_graph_client):
             real_graph_client, plan_store, account, source, action="flag"
         )
         assert flagged["outcome"] == "carried_out"
-        assert all((await _state(sdk, i)).flag.flag_status.value == "flagged" for i in ids)
+        assert [(await _state(sdk, i)).flag.flag_status.value for i in ids] == ["flagged"] * 3
         category = "outlook-mcp live-write guard"
         _, tagged = await _plan_and_run(
             real_graph_client, plan_store, account, source, action="categorize", to=category
         )
         assert tagged["outcome"] == "carried_out"
-        assert all(category in ((await _state(sdk, i)).categories or []) for i in ids)
+        tags = [(await _state(sdk, i)).categories or [] for i in ids]
+        assert all(category in t for t in tags)
 
         # A move to the test's other folder: each message is found where the move put it.
         _, moved = await _plan_and_run(
@@ -338,7 +341,7 @@ async def test_a_tidy_is_planned_carried_out_and_read_back(real_graph_client):
         assert [o["op"] for o in ops] == ["moved"] * 3
         new_ids = [o["id"] for o in ops]
         made.messages += [i for i in new_ids if i not in made.messages]
-        assert all((await _state(sdk, i)).parent_folder_id == target for i in new_ids)
+        assert [(await _state(sdk, i)).parent_folder_id for i in new_ids] == [target] * 3
 
         # A delete, from there: to Deleted Items, never a hard delete.
         _, deleted = await _plan_and_run(
@@ -349,7 +352,7 @@ async def test_a_tidy_is_planned_carried_out_and_read_back(real_graph_client):
         assert [o["op"] for o in ops] == ["deleted"] * 3
         made.messages += [o["id"] for o in ops if o["id"] not in made.messages]
         bin_id = (await sdk.me.mail_folders.by_mail_folder_id("deleteditems").get()).id
-        assert all((await _state(sdk, o["id"])).parent_folder_id == bin_id for o in ops)
+        assert [(await _state(sdk, o["id"])).parent_folder_id for o in ops] == [bin_id] * 3
     finally:
         await _remove(sdk, made)
 
