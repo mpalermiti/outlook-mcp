@@ -262,6 +262,7 @@ Rules:
 
   The limiter is per process, and every request from the Graph client goes through it, intent and classic tools alike. Sections run concurrently under it.
 - **Independent reads go out together** (as built, step 7a step 0: test 4 made 3.7 times classic's Graph requests). Reads that don't depend on one another share one unordered `$batch` (`IntentGraph.get_many`). Each result is the body or the `GraphAPIError` a lone read would give, so fallbacks (P-SI1, P-H1a, a missing Archive) work as before. The batched reads are agenda's and brief's calendar views, To Do lists after the first, find's and brief's search with the sent table (Q1), open_loops' L1 to L3, and brief's P2 and P3. Each sub-request still spends one from the budget, so the ceilings below don't change; what drops is the HTTP requests, an estimated 24% on test 4's workload (24.2 a run to about 18.4).
+  - **Ids stay immutable inside a batch, or the read goes alone** (review of #296, M1). A successful id-bearing sub-response whose `Preference-Applied` does not say `IdType="ImmutableId"` is read again as a lone request, whose reply sets the family as any lone read's does. So a batch never hands out regular ids on its silence; if Graph ever stops returning the header on sub-responses, the cost is requests, not correctness. P-A4 has a live guard, `test_p_a4_a_batched_read_says_its_ids_are_immutable`, which also follows a nextLink out of a batched first page.
 - **Error routing:**
   - These propagate at once and fail the whole call: `AuthRequiredError`, a refused token refresh, `ReadOnlyError`, `PermissionDeniedError`, and any `OutlookMCPError` that isn't a `GraphAPIError`.
   - A `GraphAPIError` inside a section becomes a `Failure`.
@@ -2253,7 +2254,7 @@ Fetched 2026-11-26. "Allowed" means the "Delegated (personal Microsoft account)"
 | **P-MK1** | WRITE | Create an event with the `IntentPlan` property; query it with the `find_events_by_key` filter at 0 s, 1 s, 5 s and 30 s | found at 0 s means the marker guards a fast retry. Later means `transactionId` is the only fast guard | §5.12 |
 | P-A2 | GET | `GET /me/mailFolders/inbox/messages?$top=1&$select=id` with and without `Prefer: IdType="ImmutableId"` | `Preference-Applied` present means immutable. This sets expectations only; each process detects at run time (§6.3) | — |
 | P-A3 | WRITE | With the header, move to `deleteditems`, then GET the same id | 200 means stable | §6.3 |
-| P-A4 | GET | a `$batch` sub-request carrying the header | its id is immutable, and `Preference-Applied` shows in the sub-response headers | §6.3 |
+| P-A4 | GET | a `$batch` sub-request carrying the header | its id is immutable, and `Preference-Applied` shows in the sub-response headers. As built: a live guard (`test_live_intent_read_queries.py`), and a sub-response without it is read again alone (1.8) | §6.3 |
 | P-A6 | GET | a To Do task id with and without the header | identical means unaffected | §6.3 |
 | P-B1 | WRITE | A stale `If-Match` on (a) a single-event PATCH and (b) an `accept` POST on B's invite | 412 or 2xx, each. If (b) is ignored, a real response goes to B: between test accounts only | §5.11 |
 | P-B2 | WRITE | A stale `If-Match` on a message PATCH | 412 or 2xx | §5.11 |
