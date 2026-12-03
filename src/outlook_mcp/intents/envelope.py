@@ -51,6 +51,11 @@ OUTCOMES = {
     # Plan and act tools (§1.2). tidy names no person, so it never has `candidates`.
     "outlook_tidy": frozenset({"planned", "blocked", "nothing_to_do"}),
     "outlook_carry_out": frozenset({"carried_out", "partly_carried_out"}),
+    # The private tools (§1.2): written, or a name was unclear and nothing was.
+    "outlook_compose": frozenset({"done", "candidates"}),
+    "outlook_capture_task": frozenset({"done", "candidates"}),
+    "outlook_follow_up": frozenset({"done", "candidates"}),
+    "outlook_save_contact": frozenset({"done", "candidates"}),
 }
 
 SECTION_STATUSES = frozenset({"ok", "failed", "skipped_budget", "skipped_time"})
@@ -75,6 +80,15 @@ OTHERS_WROTE_CAPS = {
     "birthday": 10,
     # The name of the To Do list a task is on: its owner typed it.
     "task_list": 64,
+    # A contact's fields before outlook_save_contact changed them (§12.6): whoever
+    # saved the contact typed them, and that may have been an agent reading mail.
+    "given_name": 64,
+    "surname": 64,
+    "mobile_phone": 40,
+    # Every number of the list a new one replaces.
+    "business_phone": 120,
+    "home_phone": 120,
+    "notes": 160,
 }
 
 # §1.6: exhaustive. A code outside these lists is a bug, refused where it is built.

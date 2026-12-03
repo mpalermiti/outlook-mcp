@@ -43,9 +43,10 @@ Rules for ``live_write``, which exists precisely because it breaks that:
 * Double-gated — the marker is deselected by default *and* the tier skips
   unless ``OUTLOOK_MCP_LIVE_WRITE=1``. A cached token alone must never be
   enough to write to someone's calendar.
-* Calendar, contacts, To Do and unsent drafts only — the surfaces whose writes
-  have no outward side effect. Nothing here may send, and a stray send is not
-  recoverable: a draft is created, read back and deleted, never sent
+* Calendar, contacts, To Do, unsent drafts and the follow-up flags on them only —
+  the surfaces whose writes have no outward side effect. Nothing here may send,
+  and a stray send is not recoverable: a draft is created, read back and deleted,
+  never sent
   (``tests/test_live_tiers_never_send.py`` checks the tier's files for a send,
   and every request a live_write test makes is refused before it leaves if it
   would send: ``live_guard.NeverSends``, see "What may leave" below).
@@ -239,15 +240,17 @@ def live_write_config(real_config, tmp_path):
     # The real config may whitelist only some write categories (`allow_categories`
     # is a policy for the *server*, e.g. "my agent may not touch contacts"). The
     # tier's job is to exercise Graph, and the permission gate is unit-tested on
-    # its own, so open the four surfaces this tier is allowed to write on an
-    # in-process copy. ~/.outlook-mcp/config.json is never modified. Never
-    # `mail_send`: nothing in this tier may send.
+    # its own, so open the surfaces this tier is allowed to write on an
+    # in-process copy: the four above, and `mail_triage` for a follow-up flag on a
+    # draft the tier made (`outlook_follow_up`). ~/.outlook-mcp/config.json is never
+    # modified. Never `mail_send`: nothing in this tier may send.
     update = {"attachments_dir": str(tmp_path / "attachments")}
     if real_config.allow_categories:
         from outlook_mcp.permissions import (
             CATEGORY_CALENDAR_WRITE,
             CATEGORY_CONTACTS_WRITE,
             CATEGORY_MAIL_DRAFTS,
+            CATEGORY_MAIL_TRIAGE,
             CATEGORY_TODO_WRITE,
         )
 
@@ -255,6 +258,7 @@ def live_write_config(real_config, tmp_path):
             CATEGORY_CALENDAR_WRITE,
             CATEGORY_CONTACTS_WRITE,
             CATEGORY_MAIL_DRAFTS,
+            CATEGORY_MAIL_TRIAGE,
             CATEGORY_TODO_WRITE,
         }
         update["allow_categories"] = sorted(set(real_config.allow_categories) | needed)

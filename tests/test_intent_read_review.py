@@ -940,13 +940,14 @@ async def test_live_brief_a_letter_found_by_search_carries_its_immutable_id(fake
 def test_live_every_intent_search_translates_its_ids():
     """Tripwire (live round 1): an intents module that sends `$search` calls find's
     `_immutable` at least as often, so no search id leaves it untranslated. The
-    exceptions: the resolver (find's own, with its own tests) and open_loops, whose word
-    search keeps only conversation ids (guarded above)."""
+    exceptions: the resolver (find's own, with its own tests), open_loops, whose word
+    search keeps only conversation ids (guarded above), and compose, whose search of
+    older sent mail (Q7) reads only recipients and hands out no id."""
     from pathlib import Path
 
     import outlook_mcp.intents as intents
 
-    exempt = {"resolver.py", "open_loops.py"}
+    exempt = {"resolver.py", "open_loops.py", "compose.py"}
     checked = []
     for path in sorted(Path(intents.__file__).parent.glob("*.py")):
         text = path.read_text(encoding="utf-8")

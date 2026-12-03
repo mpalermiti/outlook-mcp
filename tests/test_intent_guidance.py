@@ -39,7 +39,7 @@ GROUPS = sorted(set(toolsets.TOOL_GROUPS.values()) - toolsets.ALWAYS_ON_GROUPS -
 # Hint targets the contracts name that this release does not have yet (the step 5-7
 # tools): `build_next` drops them, so they never reach an answer. One that becomes
 # real must then load with `intents`, which the static test below checks.
-FUTURE_TOOLS = frozenset({"outlook_compose", "outlook_follow_up", "outlook_answer_invites"})
+FUTURE_TOOLS = frozenset({"outlook_answer_invites"})
 
 # main's INSTRUCTIONS (2ce198a), as a stock install receives them: what every selection
 # without `intents` must still get, byte for byte.

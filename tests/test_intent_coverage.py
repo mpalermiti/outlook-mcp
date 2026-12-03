@@ -582,11 +582,15 @@ async def test_coverage_carries_no_text_from_graph(fake, call):
 def test_descriptions_claim_no_more_than_the_answer_holds():
     """S4: "It answers in full" with no condition, and agenda's "all your calendars"
     while it reads at most five."""
-    # The read tools answer with `coverage` (§1.1); a plan tool answers with a plan and
-    # an act tool with its items, so neither has the line.
-    plan_and_act = {"outlook_tidy", "outlook_carry_out"}
-    intent = [n for n, g in toolsets.TOOL_GROUPS.items() if g == toolsets.INTENTS]
-    for name in (n for n in intent if n not in plan_and_act):
+    # The read tools: the private tools write, and answer with a receipt, not coverage;
+    # the plan tool (read-only too) answers with a plan, and the act tool with its items.
+    intent = [
+        n
+        for n, g in toolsets.TOOL_GROUPS.items()
+        if g == toolsets.INTENTS and n in toolsets.READ_ONLY and n != "outlook_tidy"
+    ]
+    assert len(intent) == 5
+    for name in intent:
         doc = getattr(server, name).__doc__ or ""
         flat = " ".join(doc.split())
         assert "`coverage`" in flat, name
