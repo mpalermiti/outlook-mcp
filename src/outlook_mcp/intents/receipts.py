@@ -246,7 +246,12 @@ def created(
 
 
 def updated(kind: str, item_id: str, *, was: Mapping[str, Any], etag_after: str) -> dict:
-    """Something changed in place; ``was`` holds only the restorable fields (§6.2.1)."""
+    """Something changed in place; ``was`` holds only the restorable fields (§6.2.1).
+
+    Refused (``ValueError``) when no receipt could hold it: ``build_receipts`` splits
+    ops across receipts but never one op, so an op it can't hold would fail the call
+    after its write. A 20,000-character note in four-byte characters is 80 KB (review
+    of #299, round 2, N3)."""
     op = {
         "op": "updated",
         "kind": kind,
@@ -255,6 +260,8 @@ def updated(kind: str, item_id: str, *, was: Mapping[str, Any], etag_after: str)
         "etag_after": etag_after,
     }
     check_op(op)
+    if len(shapes.canonical(_receipt(_LARGEST_HEADER, [op], []))) > RECEIPT_MAX_BYTES:
+        raise ValueError("it is larger than a whole receipt")
     return op
 
 
@@ -298,6 +305,18 @@ def _seal(receipt: Mapping[str, Any]) -> str:
     body = {k: v for k, v in receipt.items() if k != "seal"}
     tag = keys.PROCESS_KEY.mac(keys.RECEIPT_SEAL, shapes.canonical(body))
     return base64.urlsafe_b64encode(tag).decode("ascii").rstrip("=")
+
+
+# The longest header a receipt carries, for sizing one op before its write (`updated`).
+_LARGEST_HEADER = {
+    "v": RECEIPT_VERSION,
+    "type": "receipt",
+    "from_tool": "outlook_carry_out_far_reaching",
+    "run": "p" * 64,
+    "made": "2026-12-03T17:00:00Z",
+    "account": "a" * 320,
+    "id_family": "immutable",
+}
 
 
 def _receipt(header: dict, ops: list[dict], undoable: list[dict]) -> dict:

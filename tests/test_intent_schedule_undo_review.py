@@ -1,4 +1,4 @@
-"""The security review of PR #299 (``outlook_schedule`` and ``outlook_undo``), round 1.
+"""The security review of PR #299 (``outlook_schedule`` and ``outlook_undo``), rounds 1 and 2.
 
 Each test is a finding, written red before its fix; the reviewer's repro names are kept.
 
@@ -16,11 +16,18 @@ Each test is a finding, written red before its fix; the reviewer's repro names a
 - **Nit 7:** an event read without its ``attendees`` counts as having some.
 - **Nit 8:** schedule refuses a title or place the summary's slot would change.
 - **Nit 9:** schedule's summary gives a cut note's length and a free/busy change.
+
+Round 2, the re-check of 4e80555 (N1 to N8, at the end of the file): an undo of a
+100-message tidy fits the store with Outlook's id lengths (each folder once per plan);
+emoji titles are written as shown, and a refusal names its code points; a note the
+receipt can't keep is refused when planning; lengths and "(was unknown)" in the summary;
+a failed folder read at carry-out fails only its moves.
 """
 
 from __future__ import annotations
 
 import json
+import random
 import unicodedata
 from itertools import product
 
@@ -34,6 +41,7 @@ from outlook_mcp.intents import (
     ids,
     plans,
     receipts,
+    says,
     schedule,
     store,
     tidy,
@@ -52,6 +60,7 @@ from tests.intent_tidy_fakes import (
     NOW,
     OUTBOX,
     RECEIPTS,
+    ROOT,
     ZONE,
     message,
 )
@@ -321,19 +330,18 @@ async def test_r1_the_plan_records_where_each_folder_was_read(box, plan_store):
     receipt = await tidied(box, plan_store, folder="Inbox/Receipts")
     env = await plan_undo(box, plan_store, receipt)
     plan = stored(plan_store, env)
-    assert {json.dumps(i["folder"], sort_keys=True) for i in plan["items"]} == {
-        json.dumps(
-            {
-                "folder_id": RECEIPTS,
-                "folder_path": "Inbox/Receipts",
-                "well_known": None,
-                "within": None,
-            },
-            sort_keys=True,
-        )
-    }
+    # Once per plan, not per move (round 2, N1).
+    assert plan["folders"] == [
+        {
+            "to_folder": RECEIPTS,
+            "folder_id": RECEIPTS,
+            "folder_path": "Inbox/Receipts",
+            "well_known": None,
+            "within": None,
+        }
+    ]
     bad = json.loads(json.dumps(plan))
-    bad["items"][0]["folder"]["within"] = "deleteditems"
+    bad["folders"][0]["within"] = "deleteditems"
     with pytest.raises(ValueError):
         undo.check(bad)
 
@@ -638,7 +646,9 @@ def _crowd(box, n: int = schedule.CONFLICTS_MAX) -> None:
         box.event(100 + k, subject=f"Busy {k}", start=24 * 60 + 6 * 60 + 5, minutes=30, cal=KIDS)
 
 
-@pytest.mark.parametrize(("was", "now"), list(product(schedule.SHOW_AS, repeat=2)))
+@pytest.mark.parametrize(
+    ("was", "now"), list(product((*schedule.SHOW_AS, "unknown"), schedule.SHOW_AS))
+)
 async def test_r9_every_line_fits_and_a_plan_that_can_be_done_fits_ten(box, plan_store, was, now):
     """The longest plan that can be carried out: another calendar, a long zone, a rename,
     a new time, a place, a long note, a free/busy change and 10 overlaps."""
@@ -699,3 +709,403 @@ def test_every_left_out_reason_gets_a_line_or_the_plan_is_refused():
     for reason in counts:
         assert undo._LEFT_WORDS[reason].format(n=100) in shown, reason
     assert all(display_width(line) <= PROMPT_WIDTH for line in lines)
+
+
+# ══ Round 2: the re-check of 4e80555 (N1 to N8) ══════════════════════════
+
+# Ids as long as Outlook's (N1): a message id runs to about 152 characters and a folder
+# id to about 120. The fakes' own are a dozen, which hid the plan's size.
+OUTLOOK_FOLDER = "AQMkADAwATM0MDAAMS1iNjY3LTQ3ZjEtMDACLTAwCgAuAAAD" + "F" * 72
+OUTLOOK_ARCHIVE = "AQMkADAwATM0MDAAMS1iNjY3LTQ3ZjEtMDACLTAwCgAuAAAD" + "A" * 72
+
+
+def _outlook_sized(box, n: int, name: str = "Receipts") -> str:
+    """``n`` messages in a folder under Inbox, every id as long as Outlook's; the path."""
+    assert len(OUTLOOK_FOLDER) == len(OUTLOOK_ARCHIVE) == 120
+    del box.folders[RECEIPTS]  # the fixture's own Inbox/Receipts, with a short id
+    box.folders[OUTLOOK_FOLDER] = {
+        "id": OUTLOOK_FOLDER,
+        "displayName": name,
+        "parentFolderId": INBOX,
+    }
+    box.folders[OUTLOOK_ARCHIVE] = {**box.folders.pop(ARCHIVE), "id": OUTLOOK_ARCHIVE}
+    box.WELL_KNOWN = {**box.WELL_KNOWN, "archive": OUTLOOK_ARCHIVE}
+    box.messages = [message(i, folder=OUTLOOK_FOLDER) for i in range(n)]
+    for k, row in enumerate(box.messages):
+        row["id"] = f"AAMkADAwATM0MDAAMS1iNjY3{k:03d}" + "x" * 125
+        assert len(row["id"]) == 152
+    return f"Inbox/{name}"
+
+
+@pytest.mark.parametrize("name", ["Receipts", "Receipts " + "r" * 240])
+async def test_n1_a_100_message_tidy_can_be_undone_with_outlooks_id_lengths(box, plan_store, name):
+    """N1: at 4e80555 each move held its folder five times, and a 100-message undo
+    was over the store's 64 KiB, with "ask for fewer" the only advice."""
+    path = _outlook_sized(box, 100, name)
+    receipt = await tidied(box, plan_store, folder=path)
+    env = await plan_undo(box, plan_store, receipt)
+    assert env["outcome"] == "planned" and env["plan_id"] is not None
+    assert len(plan_store._entries[env["plan_id"]].blob) <= plans.PLAN_MAX_BYTES
+    assert env["plan"]["says"][0].startswith("Move 100 messages back to «Inbox/")
+    result = await carry(box, plan_store, env)
+    assert result["outcome"] == "carried_out"
+    assert {m["parentFolderId"] for m in box.messages} == {OUTLOOK_FOLDER}
+
+
+async def test_n1_each_folder_is_stored_once_per_plan(box, plan_store):
+    _outlook_sized(box, 3)
+    receipt = await tidied(box, plan_store, folder="Inbox/Receipts")
+    env = await plan_undo(box, plan_store, receipt)
+    plan = stored(plan_store, env)
+    assert plan["folders"] == [
+        {
+            "to_folder": OUTLOOK_FOLDER,
+            "folder_id": OUTLOOK_FOLDER,
+            "folder_path": "Inbox/Receipts",
+            "well_known": None,
+            "within": None,
+        }
+    ]
+    for item in plan["items"]:
+        assert item["to_folder"] == OUTLOOK_FOLDER
+        assert item["expect"] == {"folder": OUTLOOK_ARCHIVE}
+        assert "folder" not in item and "from_folder" not in item
+    # Three moves' `to_folder`, and the folder's entry: nothing else repeats it.
+    assert plan_store._entries[env["plan_id"]].blob.count(OUTLOOK_FOLDER.encode()) == 5
+    assert "folders" not in env["plan"]  # the answer leaves it out, as it does the items
+
+
+async def test_n1_the_plans_folders_are_exactly_those_its_moves_go_back_to(box, plan_store):
+    box.messages = [message(i, folder=RECEIPTS) for i in range(2)]
+    receipt = await tidied(box, plan_store, folder="Inbox/Receipts")
+    env = await plan_undo(box, plan_store, receipt)
+    plan = stored(plan_store, env)
+    undo.check(plan)
+    entry = plan["folders"][0]
+    changes = [
+        lambda p: p["folders"].clear(),  # a move with no folder
+        lambda p: p["folders"].append(dict(entry)),  # the same folder twice
+        lambda p: p["folders"].append({**entry, "to_folder": INBOX, "folder_id": INBOX}),
+        lambda p: p["folders"][0].update(within="deleteditems"),
+        lambda p: p["folders"][0].update(well_known="outbox"),
+        lambda p: p["folders"][0].update(folder_id=INBOX),
+        lambda p: p["folders"][0].pop("within"),
+        lambda p: p["items"][0].update(from_folder=ARCHIVE),  # the duplicate is gone
+        lambda p: p["items"][0].update(folder=dict(entry)),
+    ]
+    for n, change in enumerate(changes):
+        bad = json.loads(json.dumps(plan))
+        change(bad)
+        with pytest.raises(ValueError):
+            undo.check(bad)
+            pytest.fail(f"change {n} was not refused")
+
+
+async def test_n1_an_undo_too_large_to_hold_says_to_reverse_it_by_hand(
+    box, plan_store, monkeypatch
+):
+    """Undo takes a receipt, so "ask for fewer items" can't be done: the refusal says
+    what can."""
+    box.messages = [message(i, folder=RECEIPTS) for i in range(20)]
+    receipt = await tidied(box, plan_store, folder="Inbox/Receipts")
+    held = len(plan_store)
+    monkeypatch.setattr(plans, "PLAN_MAX_BYTES", 3_000)
+    with pytest.raises(ValueError) as refused:
+        await plan_undo(box, plan_store, receipt)
+    text = str(refused.value)
+    assert "by hand" in text and "fewer" not in text
+    assert len(plan_store) == held and writes(box) == []
+
+
+# N2: emoji in a title or place.
+EMOJI_TITLES = [
+    "✈\ufe0f Flight to SFO",  # a variation selector
+    "Anniversary ❤\ufe0f",
+    "1\ufe0f\u20e3 on 1",  # a keycap
+    "\U0001f468\u200d\U0001f469\u200d\U0001f467 Family dinner",  # joiners
+    "\U0001f3f3\ufe0f\u200d\U0001f308 Pride brunch",  # a selector, then a joiner
+    "\U0001f469\U0001f3fd\u200d\U0001f4bb Code review",  # a skin tone, then a joiner
+    "\U0001f1fa\U0001f1f8 Independence Day",  # a flag
+    "#\ufe0f\u20e3 Hash night",
+]
+
+
+@pytest.mark.parametrize("title", EMOJI_TITLES)
+async def test_n2_a_title_or_place_with_emoji_is_written_as_shown(box, plan_store, title):
+    env = await plan_schedule(box, plan_store, title=title, place=title)
+    lines = env["plan"]["says"]
+    assert lines[0] == f"Add «{title}» to your calendar"
+    assert f"Where: «{title}»" in lines
+    assert all(display_width(line) <= PROMPT_WIDTH for line in lines)
+    await carry(box, plan_store, env)
+    (event,) = box.events.values()
+    assert event["subject"] == title and event["location"] == {"displayName": title}
+
+
+@pytest.mark.parametrize(
+    ("text", "named"),
+    [
+        ("Den\u200dtist", ["U+200D"]),  # a joiner between letters
+        ("\u200d✈ Flight", ["U+200D"]),  # a joiner with nothing before it
+        ("✈\u200d Flight", ["U+200D"]),  # a joiner with no emoji after it
+        ("✈\u200d\u200d✈ Flight", ["U+200D"]),  # two joiners
+        ("Dentist\ufe0f", ["U+FE0F"]),  # a selector after a letter
+        ("✈\ufe0f\ufe0f Flight", ["U+FE0F"]),  # two selectors
+        ("1\ufe0f on 1", ["U+FE0F"]),  # a keycap without its mark
+        ("✈\U000e0100 Flight", ["U+E0100"]),  # a selector that isn't an emoji's
+        ("Pay \u202egnitirw\u202c rent", ["U+202E", "U+202C"]),
+        ("Pay\u200b rent", ["U+200B"]),
+    ],
+)
+async def test_n2_a_stray_joiner_or_selector_is_refused_and_named(box, plan_store, text, named):
+    for what in ("title", "place"):
+        with pytest.raises(ValueError, match=what) as refused:
+            await plan_schedule(box, plan_store, **{what: text})
+        for code in named:
+            assert code in str(refused.value)
+    assert box.graph.seen == [] and len(plan_store) == 0
+
+
+async def test_n2_moving_an_event_whose_title_has_an_emoji_keeps_its_title(box, plan_store):
+    """The reviewer's scenario: the agent moves "✈\ufe0f Flight to SFO" and passes its title
+    back. It plans, says no rename, and the PATCH leaves the subject alone."""
+    title = EMOJI_TITLES[0]
+    old = box.event(1, subject=title, start=24 * 60, key="flight-1")
+    env = await plan_schedule(
+        box, plan_store, key="flight-1", title=title, start="2026-12-04T17:00"
+    )
+    assert env["plan"]["says"][0] == f"Change the event «{title}»"
+    assert not any(line.startswith("Rename") for line in env["plan"]["says"])
+    await carry(box, plan_store, env)
+    (patch,) = [w for w in box.writes if w.method == "PATCH"]
+    assert "subject" not in patch.body
+    assert box.events[old["id"]]["subject"] == title
+
+
+@pytest.mark.parametrize("given", ["Dentist", "Dentist\u200b"])
+async def test_n2_a_title_equal_to_the_subject_once_cleaned_is_no_rename(box, plan_store, given):
+    old = box.event(1, subject="Dentist\u200b", start=24 * 60, key="bk:1")
+    env = await plan_schedule(box, plan_store, key="bk:1", title=given, show_as="free")
+    assert env["outcome"] == "planned"
+    assert not any(line.startswith("Rename") for line in env["plan"]["says"])
+    result = await carry(box, plan_store, env)
+    (patch,) = [w for w in box.writes if w.method == "PATCH"]
+    assert "subject" not in patch.body
+    assert box.events[old["id"]]["subject"] == "Dentist\u200b"
+    # Nothing to put back: the receipt records only what the PATCH changed.
+    (op,) = receipts.expand(receipts.validate_receipt(result["receipt"], account=ACCOUNT))
+    assert "subject" not in (op["was"].get("others_wrote") or {})
+
+
+async def test_n2_a_new_title_the_summary_cant_show_is_refused_on_a_change_too(box, plan_store):
+    box.event(1, subject="Dentist", start=24 * 60, key="bk:1")
+    with pytest.raises(ValueError, match=r"U\+200B"):
+        await plan_schedule(box, plan_store, key="bk:1", title="Orthodontist\u200b")
+    with pytest.raises(ValueError, match=r"U\+200B"):
+        await plan_schedule(box, plan_store, key="bk:2", title="Dentist\u200b")
+    assert len(plan_store) == 0 and writes(box) == []
+
+
+def test_n2_the_slot_keeps_an_emoji_sequence_and_nothing_more():
+    for text in EMOJI_TITLES:
+        assert says.cleaned(text) == text
+        line = says.slot_line("Add ", text, " to your calendar", width=PROMPT_WIDTH)
+        assert says.check_says([line]) == [line]
+    assert says.cleaned("Den\u200dtist") == "Dentist"
+    assert says.cleaned("✈\ufe0f\ufe0f") == "✈\ufe0f"
+    assert says.cleaned("✈\u200d\u2800 x") == "✈ x"  # a blank isn't an emoji
+    with pytest.raises(ValueError):
+        says.check_says(["Add «Den\u200dtist»"])
+    with pytest.raises(ValueError):
+        says.check_says(["Add «Dentist\ufe0f»"])
+
+
+@pytest.mark.parametrize(
+    ("text", "least"),
+    [
+        ("✈\ufe0f", 2),
+        ("❤\ufe0f", 2),
+        ("1\ufe0f\u20e3", 2),
+        ("\U0001f468\u200d\U0001f469\u200d\U0001f467", 6),  # three emoji if not joined
+        ("\U0001f469\U0001f3fd\u200d\U0001f4bb", 6),
+        ("\U0001f1fa\U0001f1f8", 4),  # two letters if not a flag
+    ],
+)
+def test_n2_an_emoji_is_never_measured_narrower_than_a_terminal_may_draw_it(text, least):
+    assert display_width(text) >= least
+
+
+def test_n2_a_cut_never_splits_an_emoji_sequence():
+    family = "\U0001f468\u200d\U0001f469\u200d\U0001f467"
+    for text in (family * 20, "x" + "1\ufe0f\u20e3" * 30, "✈\ufe0f" * 40, "a" + family * 9):
+        for width in range(14, says.SAYS_MAX_WIDTH + 1):
+            line = says.slot_line("Add ", text, width=width)
+            says.check_says([line])
+            assert display_width(line) <= width
+
+
+def test_n2_no_random_emoji_sequence_breaks_the_line_rules():
+    rng = random.Random(299)
+    parts = [
+        *"\u200d\ufe0f\ufe0e\u20e3✈❤\u2800\u200b\u202e«1#a ",
+        "\U0001f468",
+        "\U0001f3fd",
+        "\U0001f1fa",
+        "\U000e0100",
+        "\u0301",
+    ]
+    for _ in range(5_000):
+        text = "".join(rng.choice(parts) for _ in range(rng.randint(0, 60)))
+        shown = says.cleaned(text)
+        assert says.cleaned(shown) == shown
+        line = says.slot_line("Add ", text, " to your calendar", width=PROMPT_WIDTH)
+        says.check_says([line])
+        assert display_width(line) <= PROMPT_WIDTH
+
+
+# N3: a note the receipt couldn't keep is refused when planning.
+
+
+async def test_n3_a_note_too_long_for_a_receipt_is_refused_when_planning(box, plan_store):
+    old = box.event(1, subject="Dentist", start=24 * 60, key="bk:1")
+    old["body"] = {"contentType": "html", "content": "<p>" + "x" * 20_001 + "</p>"}
+    with pytest.raises(ValueError, match="note") as refused:
+        await plan_schedule(box, plan_store, key="bk:1", body="Bring the forms")
+    assert "20,000" in str(refused.value)
+    assert len(plan_store) == 0 and writes(box) == []
+    # The keyed event is read with its note when one is given, so the check sees it.
+    (read,) = [s for s in box.graph.operations if "EventKey" in s.params.get("$filter", "")]
+    assert "body" in read.params["$select"].split(",")
+    old["body"]["content"] = "<p>" + "x" * 19_000 + "</p>"
+    env = await plan_schedule(box, plan_store, key="bk:1", body="Bring the forms")
+    assert (await carry(box, plan_store, env))["outcome"] == "carried_out"
+
+
+async def test_n3_without_a_note_the_keyed_event_is_read_without_its_note(box, plan_store):
+    box.event(1, subject="Dentist", start=24 * 60, key="bk:1")
+    await plan_schedule(box, plan_store, key="bk:1", show_as="free")
+    (read,) = [s for s in box.graph.operations if "EventKey" in s.params.get("$filter", "")]
+    assert "body" not in read.params["$select"].split(",")
+
+
+async def test_n3_a_note_within_the_cap_but_too_big_for_a_receipt_is_refused_too(box, plan_store):
+    """17,000 four-byte characters pass the 20,000-character cap, but no receipt of
+    64 KiB can hold them: refused when planning, never after the PATCH."""
+    old = box.event(1, subject="Dentist", start=24 * 60, key="bk:1")
+    old["body"] = {"contentType": "text", "content": "\U0001f600" * 17_000}
+    with pytest.raises(ValueError, match="undo receipt"):
+        await plan_schedule(box, plan_store, key="bk:1", body="Bring the forms")
+    assert len(plan_store) == 0 and writes(box) == []
+
+
+def test_n3_an_op_no_receipt_could_hold_is_refused_before_its_write():
+    etag = 'W/"CQAAABYAAA0001"'
+    fits = {"others_wrote": {"body": "x" * 20_000}, "bodyType": "text"}
+    assert receipts.build_receipts(
+        from_tool=CARRY_OUT,
+        run=plans.new_plan_id(),
+        made=NOW,
+        account=ACCOUNT,
+        id_family="immutable",
+        ops=[receipts.updated("event", "AAMkEvent001", was=fits, etag_after=etag)],
+    )
+    too_big = {"others_wrote": {"body": "\U0001f600" * 17_000}, "bodyType": "text"}
+    with pytest.raises(ValueError, match="whole receipt"):
+        receipts.updated("event", "AAMkEvent001", was=too_big, etag_after=etag)
+
+
+# N4: the note's length whenever what is shown isn't what is written.
+
+
+@pytest.mark.parametrize(
+    ("note", "line"),
+    [
+        ("ok" + "\u200b" * 500, "Note (502 characters): «ok»"),
+        ("Bring\nthe forms", "Note (15 characters): «Bring the forms»"),
+        ("Bring  the forms", "Note (16 characters): «Bring the forms»"),
+        ("Bring the forms", "Note: «Bring the forms»"),
+        ("✈\ufe0f Bring the forms", "Note: «✈\ufe0f Bring the forms»"),
+    ],
+)
+async def test_n4_a_note_the_slot_changes_gives_its_length(box, plan_store, note, line):
+    env = await plan_schedule(box, plan_store, body=note)
+    assert line in env["plan"]["says"]
+
+
+# N5: what the schedule summary didn't say.
+
+
+@pytest.mark.parametrize("was", ["unknown", "notListed"])
+async def test_n5_busy_from_a_free_busy_graph_gave_as_unknown_says_so(box, plan_store, was):
+    row = box.event(1, subject="Dentist", start=24 * 60 + 6 * 60, key="bk:1")
+    row["showAs"] = was
+    env = await plan_schedule(box, plan_store, key="bk:1")
+    assert env["plan"]["says"] == [
+        "Change the event «Dentist»",
+        "On Fri 4 Dec 2026, 15:00 to 16:00 (America/Los_Angeles)",
+        "Show as busy (was unknown)",
+    ]
+
+
+async def test_n5_a_cut_title_or_place_gives_its_length(box, plan_store):
+    title, place = "Dentist " + "x" * 200, "Room " + "y" * 150
+    env = await plan_schedule(box, plan_store, title=title, place=place)
+    lines = env["plan"]["says"]
+    assert lines[0].startswith(f"Add ({len(title)} characters) «Dentist x")
+    assert lines[0].endswith("…» to your calendar")
+    assert any(s.startswith(f"Where ({len(place)} characters): «Room y") for s in lines)
+    assert all(display_width(s) <= PROMPT_WIDTH for s in lines)
+    short = await plan_schedule(box, plan_store, title="Dentist", place="Room 4")
+    assert short["plan"]["says"][0] == "Add «Dentist» to your calendar"
+    assert "Where: «Room 4»" in short["plan"]["says"]
+    box.event(1, subject="Dentist", start=24 * 60, key="bk:1")
+    renamed = await plan_schedule(box, plan_store, key="bk:1", title=title)
+    assert any(
+        s.startswith(f"Rename it ({len(title)} characters) «Dentist x")
+        for s in renamed["plan"]["says"]
+    )
+    for calendar in ("Kids", "Team"):
+        other = await plan_schedule(box, plan_store, title=title, calendar=calendar)
+        first = other["plan"]["says"][0 if calendar == "Kids" else 1]
+        assert first.startswith(f"Add ({len(title)} characters) «Dentist")
+        assert display_width(first) <= PROMPT_WIDTH
+
+
+# N8: a folder read that fails at carry-out fails only its moves.
+
+
+@pytest.mark.parametrize("status", [403, 500])
+async def test_n8_a_folder_read_that_fails_at_carry_out_fails_only_its_moves(
+    box, plan_store, status
+):
+    other = "other-id"
+    box.folders[other] = {"id": other, "displayName": "Other", "parentFolderId": ROOT}
+    one, two, read = message(1, folder=ARCHIVE), message(2, folder=ARCHIVE), message(3, read=True)
+    box.messages = [one, two, read]
+    receipt = sealed(
+        [
+            receipts.moved(one["id"], RECEIPTS, ARCHIVE),
+            receipts.moved(two["id"], other, ARCHIVE),
+            receipts.read_state(read["id"], was=False, now=True),
+        ]
+    )
+    env = await plan_undo(box, plan_store, receipt)
+    assert env["outcome"] == "planned"
+    real = box._folder
+
+    def failing(seen, match):
+        if match.group(1) == INBOX:  # the folder above Receipts
+            return status, {"error": {"code": "Boom", "message": "x"}}
+        return real(seen, match)
+
+    box.graph.on(r"/me/mailFolders/([^/]+)", failing)
+    result = await carry(box, plan_store, env)
+    assert result["outcome"] == "partly_carried_out"
+    by_ref = {i["ref"]: (i["status"], i["code"]) for i in result["items"]}
+    assert by_ref == {
+        one["id"]: ("failed", "folder_unusable"),
+        two["id"]: ("done", None),
+        read["id"]: ("done", None),
+    }
+    assert (one["parentFolderId"], two["parentFolderId"]) == (ARCHIVE, other)
+    assert read["isRead"] is False

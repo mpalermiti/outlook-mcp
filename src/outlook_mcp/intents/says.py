@@ -23,6 +23,15 @@ character (a stack of them is drawn over the lines around it) and none to start,
 whitespace collapsed, NFC to a fixed point, and cut to fit. Nothing parses the slot:
 it only lets the person see *which* dinner.
 
+**Emoji** (review of #299, round 2, N2). Three invisible characters are part of what a
+person sees when they sit inside an emoji, so the slot keeps them there and nowhere
+else (``joins_emoji``): a variation selector right after an emoji (an airplane and
+U+FE0F), U+FE0F in a keycap (1, U+FE0F, U+20E3), and a zero-width joiner between two
+emoji (man, U+200D, woman, U+200D, girl: a family). A cut never splits
+such a sequence, and each part is measured as if drawn alone (a selector as one more
+column, a joiner as one, a regional indicator as two), so a terminal that doesn't join
+them still fits the line.
+
 **Right-to-left subjects.** A Hebrew or Arabic subject needs no format character to
 reorder a line: under the bidi algorithm, digits and punctuation right after it join
 its run and are drawn on the other side. So every line starts with a Latin letter
@@ -81,6 +90,17 @@ _ANGLE_RUNS = re.compile(r"([<>])[<>]+")
 MAX_MARKS = 3
 _NO_SUBJECT = "(no subject)"
 
+# The parts of an emoji sequence that are invisible on their own (N2).
+ZWJ = "\u200d"
+_SELECTORS = ("\ufe0e", "\ufe0f")  # text style, emoji style
+_EMOJI_STYLE = "\ufe0f"
+_KEYCAP = "\u20e3"
+_KEYCAP_BASES = frozenset("0123456789#*")
+# Emoji that aren't "other symbols" (So): ‼ ⁉ 〰 〽.
+_EMOJI_PUNCTUATION = frozenset("‼⁉〰〽")
+_SKIN_TONES = frozenset(chr(c) for c in range(0x1F3FB, 0x1F400))
+_REGIONAL_INDICATORS = range(0x1F1E6, 0x1F200)
+
 
 def _is_mark(char: str) -> bool:
     return unicodedata.category(char) in ("Mn", "Me")
@@ -90,41 +110,104 @@ def _is_latin_letter(char: str) -> bool:
     return char.isascii() and char.isalpha()
 
 
+def _is_emoji(char: str) -> bool:
+    """An emoji a selector or joiner may attach to: a visible "other symbol" or one of
+    the four punctuation emoji. Deliberately broad in what it calls an emoji; what it
+    lets through is one selector after it, or a joiner between two."""
+    if len(char) != 1 or char in _INVISIBLE:
+        return False
+    return unicodedata.category(char) == "So" or char in _EMOJI_PUNCTUATION
+
+
+def joins_emoji(before: str, char: str, after: str) -> bool:
+    """Whether ``char`` is part of an emoji sequence, given the text ``before`` it (its
+    last two characters are enough) and ``after`` it (the next one):
+
+    - a variation selector, U+FE0E or U+FE0F, right after an emoji: one only;
+    - U+FE0F between a keycap base (0-9, # or *) and the keycap mark U+20E3;
+    - a zero-width joiner, U+200D, between two emoji: after an emoji, a
+      skin tone or an emoji's U+FE0F, and before an emoji.
+
+    Anything else, a lone joiner between letters included, is not."""
+    last = before[-1:]
+    if char in _SELECTORS:
+        if _is_emoji(last):
+            return True
+        return char == _EMOJI_STYLE and last in _KEYCAP_BASES and after[:1] == _KEYCAP
+    if char == ZWJ:
+        if not _is_emoji(after[:1]):
+            return False
+        if _is_emoji(last) or last in _SKIN_TONES:
+            return True
+        return last == _EMOJI_STYLE and _is_emoji(before[-2:-1])
+    return False
+
+
 def display_width(text: str) -> int:
-    """Columns ``text`` takes in a terminal: 2 for wide and fullwidth, 0 for combining."""
+    """Columns ``text`` takes in a terminal, measured so it is never less than drawn: 2
+    for wide and fullwidth, 0 for combining. An emoji sequence counts each part as if
+    drawn alone (N2): a variation selector 1 (it can widen a one-column symbol to two),
+    a zero-width joiner 1, and a regional indicator 2 (half a flag, or a letter alone)."""
     width = 0
     for char in text:
+        if char in _SELECTORS:
+            width += 1
+            continue
         if unicodedata.combining(char) or _is_mark(char):
+            continue
+        if ord(char) in _REGIONAL_INDICATORS:
+            width += 2
             continue
         width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
     return width
 
 
+def _clusters(text: str) -> list[str]:
+    """``text`` in pieces a cut never splits: a character with the marks and selectors
+    on it, a skin tone with its emoji, and emoji a zero-width joiner joins."""
+    pieces: list[str] = []
+    for char in text:
+        attached = _is_mark(char) or char == ZWJ or char in _SKIN_TONES
+        if pieces and (attached or pieces[-1].endswith(ZWJ)):
+            pieces[-1] += char
+        else:
+            pieces.append(char)
+    return pieces
+
+
 def _cut(text: str, width: int) -> str:
-    """``text`` cut to ``width`` columns, ending in ``…`` when anything was cut."""
+    """``text`` cut to ``width`` columns, ending in ``…`` when anything was cut. It cuts
+    between whole pieces (``_clusters``), so an emoji sequence is kept or left out whole."""
     if display_width(text) <= width:
         return text
     kept, used = [], 0
-    for char in text:
-        step = display_width(char)
+    for piece in _clusters(text):
+        step = display_width(piece)
         if used + step > width - 1:
             break
-        kept.append(char)
+        kept.append(piece)
         used += step
     return "".join(kept) + "…"
 
 
-def _clean(text: str) -> str:
-    """One pass of the slot's rules (see the module docstring)."""
+def _clean(text: str, dropped: list[str] | None = None) -> str:
+    """One pass of the slot's rules (see the module docstring). Each character taken
+    out is added to ``dropped`` when given, so a refusal can name it."""
     kept: list[str] = []
     marks = 0
-    for char in unicodedata.normalize("NFC", text):
+    chars = unicodedata.normalize("NFC", text)
+    for n, char in enumerate(chars):
         category = unicodedata.category(char)
         if category in _DROPPED_CATEGORIES or char in _SLOT_LOOKALIKES or char in _INVISIBLE:
-            continue
+            if not joins_emoji("".join(kept[-2:]), char, chars[n + 1 : n + 2]):
+                if dropped is not None:
+                    dropped.append(char)
+                continue
         if _is_mark(char):
             # None to start, none on a space, and at most MAX_MARKS on a character.
             if not kept or kept[-1] == " " or marks >= MAX_MARKS:
+                if dropped is not None:
+                    dropped.append(char)
                 continue
             marks += 1
         else:
@@ -148,6 +231,26 @@ def cleaned(text: str | None) -> str:
             return shown
         shown = again
     return ""
+
+
+def unshowable(text: str) -> list[str]:
+    """What ``cleaned`` would take out of or change in ``text``, for a refusal to name
+    (N2): each character, once, as ``U+202E RIGHT-TO-LEFT OVERRIDE``, and a run of
+    angle brackets. Empty when nothing is."""
+    dropped: list[str] = [c for c in text if c not in sanitize_output(c)]
+    shown = sanitize_output(text)
+    for _ in range(8):
+        again = _clean(shown, dropped)
+        if again == shown:
+            break
+        shown = again
+    named = []
+    for char in dict.fromkeys(dropped):
+        name = unicodedata.name(char, "")
+        named.append(f"U+{ord(char):04X} {name}".strip())
+    if _ANGLE_RUNS.search(text):
+        named.append("a run of < or >")
+    return named
 
 
 def slot(text: str | None, width: int = SLOT_MAX_WIDTH) -> str:
@@ -239,8 +342,10 @@ def _check_line(line: object, number: int) -> str:
         raise ValueError(f"says line {number} has surrounding spaces")
     if unicodedata.normalize("NFC", line) != line:
         raise ValueError(f"says line {number} is not NFC")
-    if any(unicodedata.category(c) in _DROPPED_CATEGORIES or c in _INVISIBLE for c in line):
-        raise ValueError(f"says line {number} carries a control, format or invisible character")
+    for n, char in enumerate(line):
+        hidden = unicodedata.category(char) in _DROPPED_CATEGORIES or char in _INVISIBLE
+        if hidden and not joins_emoji(line[max(0, n - 2) : n], char, line[n + 1 : n + 2]):
+            raise ValueError(f"says line {number} carries a control, format or invisible character")
     if display_width(line) > SAYS_MAX_WIDTH:
         raise ValueError(f"says line {number} is wider than {SAYS_MAX_WIDTH} columns")
     if not _is_latin_letter(line[0]):

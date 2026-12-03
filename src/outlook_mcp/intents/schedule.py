@@ -76,6 +76,7 @@ from outlook_mcp.intents.says import (
     cleaned,
     display_width,
     slot_line,
+    unshowable,
 )
 from outlook_mcp.intents.shapes import Field
 from outlook_mcp.intents.transport import IntentGraph, counted
@@ -182,15 +183,24 @@ def as_shown(text: str, what: str) -> str:
     """A title or place exactly as the summary's «…» slot shows it, or refused (review of
     #299, nit 8): the slot takes out what a person can't read, so text holding any of it
     would be written other than it was approved. NFC and runs of spaces are taken as the
-    slot shows them, since that changes no letter."""
+    slot shows them, since that changes no letter. An emoji's variation selector or
+    joiner is shown, so kept (round 2, N2); the refusal names what it found."""
     shown = " ".join(unicodedata.normalize("NFC", text).split())
     if cleaned(shown) != shown:
-        raise ValueError(
-            f"{what} holds characters the summary can't show as written: invisible, format "
-            "(such as right-to-left overrides) or private-use characters, «» or a look-alike, "
-            "or a run of < or >. Write it without them."
-        )
+        raise ValueError(_unshowable(shown, what))
     return shown
+
+
+def _unshowable(text: str, what: str) -> str:
+    named = unshowable(text) or ["characters the summary would change"]
+    listing = ", ".join(named[:5]) + (f" and {len(named) - 5} more" if len(named) > 5 else "")
+    hint = ""
+    if any(code.startswith(("U+FE0E", "U+FE0F", "U+200D")) for code in named):
+        hint = " A variation selector or zero-width joiner is kept only inside an emoji."
+    return (
+        f"{what} holds {listing}, which the summary can't show as written. Write it "
+        f"without {'it' if len(named) == 1 else 'them'}.{hint}"
+    )
 
 
 def _note(body: object) -> str | None:
@@ -399,12 +409,12 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
             where = "another of your calendars"
         else:
             where = "someone else's calendar"
-        lines.append(slot_line("Add ", title, f" to {where}", width=width))
+        lines.append(_shown_line("Add", title, f" to {where}"))
     else:
         old = item["existing"]["others_wrote"].get("subject")
         lines.append(slot_line("Change the event ", old, width=width))
-        if title != old:
-            lines.append(slot_line("Rename it ", title, width=width))
+        if renames(item):
+            lines.append(_shown_line("Rename it", title))
     if item["calendar_id"] is not None:
         before = "Calendar: " if item["own_calendar"] else "Someone else's calendar: "
         lines.append(slot_line(before, item["calendar_name"], width=width))
@@ -420,13 +430,15 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
         if was != span:
             lines.append(f"Was {was[0].lower()}{was[1:]}")
     if fields["agent_wrote"]["location"] is not None:
-        lines.append(slot_line("Where: ", fields["agent_wrote"]["location"], width=width))
+        lines.append(_shown_line("Where", fields["agent_wrote"]["location"], colon=True))
     if fields["agent_wrote"]["body"] is not None:
-        lines.append(_note_line(item, fields["agent_wrote"]["body"]))
+        opening = "New note" if item["op"] == "update_by_key" else "Note"
+        lines.append(_shown_line(opening, fields["agent_wrote"]["body"], colon=True))
     status = []
     show, was = fields["show_as"], item.get("existing_show_as")
-    if item["op"] == "update_by_key" and was in SHOW_AS and was != show:
-        status.append(f"show as {_SHOW_AS_WORDS[show]} (was {_SHOW_AS_WORDS[was]})")
+    if item["op"] == "update_by_key" and was != show:
+        # A free/busy Graph gave as unknown, or one not in the list, says so (N5).
+        status.append(f"show as {_SHOW_AS_WORDS[show]} (was {_SHOW_AS_WORDS.get(was, 'unknown')})")
     elif show != "busy":
         status.append(f"show as {_SHOW_AS_WORDS[show]}")
     if item["conflicts"]:
@@ -450,18 +462,32 @@ TOO_LONG = (
 )
 
 
-def _note_line(item: Mapping[str, Any], note: str) -> str:
-    """ "Note: «…»", or "New note: «…»" for a change, which replaces the event's note. When
-    the slot can't show all of it, the line gives its length: "Note (1,240 characters):
-    «…»" (review of #299, nit 9), so the approver knows how much more is written."""
-    opening = "New note" if item["op"] == "update_by_key" else "Note"
-    line = slot_line(f"{opening}: ", note, width=PROMPT_WIDTH)
-    if line == f"{opening}: «{unicodedata.normalize('NFC', cleaned(note))}»":
+def _shown_line(label: str, text: str, after: str = "", *, colon: bool = False) -> str:
+    """``label«text»after`` ("Add «…» to your calendar", "Where: «…»" with ``colon``).
+
+    When the slot doesn't show ``text`` exactly as it is written, the line gives its
+    length, so the approver knows more is written than shown: "Note (1,240 characters):
+    «…»" (review of #299, nit 9), and for a title or place cut to fit, "Add (212
+    characters) «…» to your calendar", "Where (160 characters): «…»" (round 2, N5). A
+    note's length is also given when the slot takes anything out of it, line breaks
+    included (N4): a note is the agent's text and, unlike a title, may hold them."""
+    opening = f"{label}{': ' if colon else ' '}"
+    line = slot_line(opening, text, after, width=PROMPT_WIDTH)
+    if line == f"{opening}«{text}»{after}":
         return line
-    n = len(note)
-    return slot_line(
-        f"{opening} ({n:,} character{'' if n == 1 else 's'}): ", note, width=PROMPT_WIDTH
-    )
+    n = len(text)
+    counted = f"{label} ({n:,} character{'' if n == 1 else 's'}){': ' if colon else ' '}"
+    return slot_line(counted, text, after, width=PROMPT_WIDTH)
+
+
+def renames(item: Mapping[str, Any]) -> bool:
+    """Whether the plan writes the event's title: always for a create; for a change, only
+    when the title differs from the keyed event's subject once both are cleaned (round
+    2, N2). Otherwise the PATCH leaves ``subject`` out and the event keeps its own."""
+    if item["op"] != "update_by_key":
+        return True
+    old = item["existing"]["others_wrote"].get("subject")
+    return item["fields"]["agent_wrote"]["subject"] != cleaned(old)
 
 
 def notify_of(attendees: list[Mapping[str, Any]], existing: Mapping[str, Any] | None) -> list[str]:
@@ -497,6 +523,10 @@ def check(plan: Mapping[str, Any]) -> None:
         raise ValueError("the agent's words are the subject, location and body")
     if not isinstance(words["subject"], str) or not words["subject"].strip():
         raise ValueError("an event has a subject")
+    # What is written is what the summary shows (nit 8, N2).
+    for text in (words["subject"], words["location"]):
+        if text is not None and cleaned(text) != text:
+            raise ValueError("a title or place is written as the summary shows it")
     if fields["online"] is not False or fields["recurrence"] is not None:
         raise ValueError("online meetings and repeating events are not built yet")
     start, end = fields["start"], fields["end"]
@@ -556,15 +586,18 @@ plans.register(
 # ── The plan tool ─────────────────────────────────────────────────────────
 
 
-async def _find_by_key(graph: IntentGraph, calendar_id: str | None, key: str) -> dict | None:
+async def _find_by_key(
+    graph: IntentGraph, calendar_id: str | None, key: str, *, note: bool = False
+) -> dict | None:
     """The one event on the calendar carrying ``key``, or None. Two refuse: which one the
     person means is theirs to say. A repeating one, or one they don't organize, is
-    refused too: a change to a series, or to someone else's meeting, is a later version's."""
+    refused too: a change to a series, or to someone else's meeting, is a later version's.
+    ``note``: read its note too, in its own format, to check its receipt can keep it (N3)."""
     body = await graph.get(
         _events_path(calendar_id),
         {
             "$filter": property_filter(EVENT_KEY_PROPERTY_ID, key),
-            "$select": EVENT_SELECT,
+            "$select": EVENT_SELECT + (",body" if note else ""),
             "$top": 2,
         },
     )
@@ -625,8 +658,9 @@ async def _conflicts(
     return found[:CONFLICTS_MAX]
 
 
-def _already_so(existing_row: Mapping[str, Any], fields: Mapping[str, Any]) -> bool:
+def _already_so(existing_row: Mapping[str, Any], item: Mapping[str, Any]) -> bool:
     """Whether the keyed event already is what the plan would make it (nothing to do)."""
+    fields = item["fields"]
     words = fields["agent_wrote"]
     if words["body"] is not None:
         return False
@@ -638,10 +672,38 @@ def _already_so(existing_row: Mapping[str, Any], fields: Mapping[str, Any]) -> b
         and end is not None
         and start["utc"] == fields["start"]["utc"]
         and end["utc"] == fields["end"]["utc"]
-        and existing_row.get("subject") == words["subject"]
+        and (not renames(item) or existing_row.get("subject") == words["subject"])
         and (words["location"] is None or place == words["location"])
         and existing_row.get("showAs") == fields["show_as"]
     )
+
+
+NOTE_TOO_LONG = (
+    "The event's note is {n:,} characters, more than an undo receipt keeps ({cap:,}), so "
+    "replacing it couldn't be undone. Leave out body, or change the note in Outlook."
+)
+
+
+def _check_undoable(row: Mapping[str, Any], item: Mapping[str, Any]) -> None:
+    """What a change replaces must fit its receipt (round 2, N3): checked when planning,
+    so a change the person approves is never failed afterwards as ``unrecordable``."""
+    note = row.get("body") if isinstance(row.get("body"), Mapping) else {}
+    content = note.get("content") if isinstance(note.get("content"), str) else ""
+    cap = shapes.RESTORE_TEXT_CAPS["body"]
+    if item["fields"]["agent_wrote"]["body"] is not None and len(content) > cap:
+        raise ValueError(NOTE_TOO_LONG.format(n=len(content), cap=cap))
+    try:
+        receipts.updated(
+            "event",
+            item["existing"]["id"],
+            was=was_of(row, item),
+            etag_after=item["existing"]["etag"],
+        )
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f"This change couldn't be undone: what it replaces can't be kept in an undo "
+            f"receipt ({error}). Leave out body or place, or change the event in Outlook."
+        ) from None
 
 
 async def plan_schedule(
@@ -665,14 +727,24 @@ async def plan_schedule(
 ) -> dict:
     """Plan one event (§5.4) and answer with the plan and its ``plan_id``.
 
-    Every argument is checked before any request. Nothing is written: the plan is
-    stored, unless it is blocked (§5.8) or the keyed event already is as planned.
+    Every argument is checked before any request, but for a title the summary can't
+    show on a change by ``key``: it may be the keyed event's own subject, which isn't
+    renamed (round 2, N2), so it is checked once the event is read. Nothing is written:
+    the plan is stored, unless it is blocked (§5.8) or the keyed event already is as
+    planned.
     """
     from outlook_mcp.intents.store import STORE
 
     plan_store = plan_store if plan_store is not None else STORE
     moment = (now or datetime.now(timezone.utc)).replace(microsecond=0)
-    subject = as_shown(private.one_line(title, "title", TITLE_MAX), "title")
+    given_title = private.one_line(title, "title", TITLE_MAX)
+    held: ValueError | None = None
+    try:
+        subject = as_shown(given_title, "title")
+    except ValueError as error:
+        if key is None:
+            raise
+        subject, held = cleaned(given_title), error
     zone = private.write_zone(config.timezone)
     first = _instant(start, "start", zone, moment)
     if (end is None) == (length is None):
@@ -708,7 +780,9 @@ async def plan_schedule(
                 )
                 if getattr(found, "is_default_calendar", None) is True:
                     calendar_id = calendar_name = None
-            existing_row = await _find_by_key(graph, calendar_id, key) if key else None
+            existing_row = (
+                await _find_by_key(graph, calendar_id, key, note=note is not None) if key else None
+            )
             conflicts = await _conflicts(
                 graph, calendar_id, first, last, (existing_row or {}).get("id")
             )
@@ -751,6 +825,9 @@ async def plan_schedule(
         item["existing"] = existing
         live_show = existing_row.get("showAs")
         item["existing_show_as"] = live_show if live_show in SHOW_AS else "unknown"
+    # A title the summary can't show passes only as the keyed event's own, not renamed.
+    if held is not None and (not existing or not subject or renames(item)):
+        raise held
     understood = {
         "op": item["op"],
         "start": item["fields"]["start"],
@@ -771,7 +848,7 @@ async def plan_schedule(
         for c in conflicts
     ]
     sections = [section("conflicts", conflict_items, cap=CONFLICTS_MAX)]
-    if existing_row is not None and not addresses and _already_so(existing_row, item["fields"]):
+    if existing_row is not None and not addresses and _already_so(existing_row, item):
         env = build_envelope(
             tool=TOOL,
             outcome="nothing_to_do",
@@ -784,6 +861,8 @@ async def plan_schedule(
         )
         return {**env, "plan": None, "plan_id": None}
 
+    if existing_row is not None:
+        _check_undoable(existing_row, item)
     plan = plans.make_plan(
         "schedule", plan_id=plan_id, account=account, zone=zone, made=moment, items=[item]
     )
@@ -839,11 +918,12 @@ def _create_body(plan: Mapping[str, Any], item: Mapping[str, Any]) -> dict:
 def _patch_body(item: Mapping[str, Any]) -> dict:
     fields, words = item["fields"], item["fields"]["agent_wrote"]
     body: dict[str, Any] = {
-        "subject": words["subject"],
         "start": graph_time(fields["start"]),
         "end": graph_time(fields["end"]),
         "showAs": fields["show_as"],
     }
+    if renames(item):  # the same title once cleaned leaves the event's own (N2)
+        body["subject"] = words["subject"]
     if words["location"] is not None:
         body["location"] = {"displayName": words["location"]}
     if words["body"] is not None:
@@ -876,7 +956,9 @@ def was_of(live: Mapping[str, Any], item: Mapping[str, Any]) -> dict:
     times in the event's own zone and the note in its own format (``bodyType``), so undo
     puts them back as they were."""
     words = item["fields"]["agent_wrote"]
-    text: dict[str, Any] = {"subject": live.get("subject") or ""}
+    text: dict[str, Any] = {}
+    if renames(item):
+        text["subject"] = live.get("subject") or ""
     if words["location"] is not None:
         text["location"] = ((live.get("location") or {}).get("displayName")) or ""
     show = live.get("showAs")
@@ -887,7 +969,8 @@ def was_of(live: Mapping[str, Any], item: Mapping[str, Any]) -> dict:
     }
     if words["body"] is not None:
         text["body"], was["bodyType"] = note_of(live)
-    was["others_wrote"] = text
+    if text:
+        was["others_wrote"] = text
     return was
 
 
@@ -943,6 +1026,12 @@ async def _create(
     return done
 
 
+UNRECORDABLE = (
+    "What this change replaces can't be kept in an undo receipt, so the event was not "
+    "changed. Change it in Outlook."
+)
+
+
 async def _update(
     graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline, item: Mapping[str, Any]
 ) -> dict:
@@ -961,7 +1050,7 @@ async def _update(
     attendees = attendee_addresses(live)
     if preconditions.attendee_set(attendees) == preconditions.attendee_set(
         existing["attendees"]
-    ) and _already_so(live, item["fields"]):
+    ) and _already_so(live, item):
         return act.item_result_for(claim, 0, "already_so")
     own = await calendar_is_own(graph, f"{path}/calendar")
     claim.check_live_route(
@@ -980,7 +1069,8 @@ async def _update(
             "event", existing["id"], was=was_of(live, item), etag_after=existing["etag"]
         )
     except (TypeError, ValueError):
-        return act.item_result_for(claim, 0, "failed", "unrecordable")
+        # Checked when planning (N3), so only an event Graph now gives differently.
+        return act.item_result_for(claim, 0, "failed", "unrecordable", UNRECORDABLE)
     if not deadline.may_start():
         return act.item_result_for(claim, 0, "not_attempted", "deadline")
 

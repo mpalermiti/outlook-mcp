@@ -172,8 +172,10 @@ async def test_lines_hold_to_the_prompt_width_with_a_long_or_right_to_left_title
     env = await plan(box, plan_store, title="פגישה עם דנה 2" * 6, place="ת" * 90, body="x" * 900)
     lines = env["plan"]["says"]
     assert all(display_width(line) <= PROMPT_WIDTH for line in lines)
-    assert lines[0].startswith("Add «") and lines[0].endswith("» to your calendar")
-    # Cut to fit, so its length is given (review of #299, nit 9).
+    # Cut to fit, so each gives its length (review of #299, nit 9; round 2, N5).
+    assert lines[0].startswith("Add (84 characters) «")
+    assert lines[0].endswith("» to your calendar")
+    assert lines[2].startswith("Where (90 characters): «")
     assert lines[3].startswith("Note (900 characters): «")
     assert len(lines) <= 9
 

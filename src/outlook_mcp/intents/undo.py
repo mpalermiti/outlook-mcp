@@ -66,7 +66,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-from outlook_mcp.errors import GraphAPIError
+from outlook_mcp.errors import GraphAPIError, PlanRefusedError
 from outlook_mcp.intents import act, budget, plans, private, receipts, shapes, tidy
 from outlook_mcp.intents.budget import BudgetExhausted, RequestBudget
 from outlook_mcp.intents.envelope import (
@@ -380,21 +380,27 @@ Where = Mapping[str, Any] | str
 
 
 async def read_destinations(
-    graph: IntentGraph, folders: list[str], known: Mapping[str, str]
+    graph: IntentGraph, folders: list[str], known: Mapping[str, str], *, carrying: bool = False
 ) -> dict[str, Where]:
     """Each folder messages go back to, read now as tidy reads a target
     (``tidy.read_folder``: its path, and from the folder ids walked to the top whether it
     is a well-known folder or sits inside a bin). A 404 is ``folder_gone``; a walk that
     can't reach the top is ``folder_unusable``, never "not in a bin" (tidy review R2-1).
-    Any other failure is raised, so nothing is planned or written on a guess."""
+
+    Any other failed read: when planning it is raised, so nothing is planned on a guess;
+    at carry-out (``carrying``) it is ``folder_unusable`` for the moves into that folder
+    alone, and the other items go ahead, as a 404 does (round 2, N8)."""
     found: dict[str, Where] = {}
     for folder in dict.fromkeys(folders):
         try:
             found[folder] = await tidy.read_folder(graph, _real(folder, known), known)
         except GraphAPIError as error:
-            if error.status_code != 404:
+            if error.status_code == 404:
+                found[folder] = "folder_gone"
+            elif carrying:
+                found[folder] = "folder_unusable"
+            else:
                 raise
-            found[folder] = "folder_gone"
         except ValueError:
             found[folder] = "folder_unusable"
     return found
@@ -478,16 +484,29 @@ def _path(path: str, before: str, after: str = "") -> str:
     return tidy.fit_path(path, before, after, width=PROMPT_WIDTH)
 
 
-def _move_lines(items: list[Mapping[str, Any]]) -> list[str]:
+def _folders_by_ref(plan: Mapping[str, Any]) -> dict[str, dict]:
+    """The plan's ``folders``, each as tidy's target shape, by the ``to_folder`` its
+    moves name (round 2, N1: each folder is stored once per plan, not once per move)."""
+    return {
+        entry.get("to_folder"): {key: entry.get(key) for key in _FOLDER_KEYS}
+        for entry in plan.get("folders") or []
+        if isinstance(entry, Mapping)
+    }
+
+
+def _move_lines(items: list[Mapping[str, Any]], folders: Mapping[str, Mapping]) -> list[str]:
     """One line per folder messages go back to, at most two; then a count. Deleted Items
     and Junk Email always get a line of their own: a count never hides a bin."""
     by_folder: dict[tuple[str, bool], list] = {}
     bins: set[tuple[str, bool]] = set()
     for item in items:
-        out_of_bin = item["from_folder"] == DELETED_ITEMS
-        key = (item["folder"]["folder_path"], out_of_bin)
+        folder = folders.get(item["to_folder"])
+        if folder is None:
+            raise ValueError("a move back goes to a folder the plan read")
+        out_of_bin = item["expect"]["folder"] == DELETED_ITEMS
+        key = (folder["folder_path"], out_of_bin)
         by_folder.setdefault(key, []).append(item)
-        if item["folder"]["well_known"] in tidy.BINS:
+        if folder["well_known"] in tidy.BINS:
             bins.add(key)
     named = [key for key in by_folder if key in bins]
     rest = [key for key in by_folder if key not in bins]
@@ -519,7 +538,7 @@ def _one_or_many(
     return many.format(n=len(group))
 
 
-def _effect_lines(items: list[Mapping[str, Any]]) -> list[str]:
+def _effect_lines(items: list[Mapping[str, Any]], folders: Mapping[str, Mapping]) -> list[str]:
     by_op: dict[str, list] = {}
     for item in items:
         by_op.setdefault(item["op"], []).append(item)
@@ -550,7 +569,7 @@ def _effect_lines(items: list[Mapping[str, Any]]) -> list[str]:
         else:
             lines.append(f"Move {len(group)} drafts to Deleted Items")
     if group := by_op.get("move_back"):
-        lines += _move_lines(group)
+        lines += _move_lines(group, folders)
     if group := by_op.get("restore_read_state"):
         for read, word in ((False, "unread"), (True, "read")):
             n = sum(1 for item in group if item["set"]["isRead"] is read)
@@ -597,6 +616,13 @@ TOO_MANY_KINDS = (
     "This receipt holds more kinds of change than one approval can show, so undo can't plan "
     "it: a summary never hides what it does. Reverse its changes by hand."
 )
+# A 100-message tidy with Outlook's ids is about 52 KB (round 2, N1); only a receipt
+# whose mail goes back to many folders with long names can pass 64 KiB.
+TOO_LARGE = (
+    "Undoing this receipt would make a plan larger than the 64 KiB one plan may hold, so "
+    "nothing was planned. Undo takes a whole receipt and can't split it: reverse its "
+    "changes by hand in Outlook."
+)
 
 
 def summarize(plan: Mapping[str, Any]) -> list[str]:
@@ -607,22 +633,34 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
     (P-UI1, 7a step 4: a line like "And 4 more kinds of change" left the approver unable
     to say what they were approving). No 7a tool's receipt comes near it.
     """
-    lines = [*_effect_lines(plan["items"]), *_left_lines(plan["not_undone"])]
+    lines = [
+        *_effect_lines(plan["items"], _folders_by_ref(plan)),
+        *_left_lines(plan["not_undone"]),
+    ]
     if len(lines) > plans.SAYS_MAX_LINES:
         raise ValueError(TOO_MANY_KINDS)
     return lines
 
 
 _ITEM_KEYS = frozenset({"op", "kind", "id", "parent", "set", "expect", "live", "others_wrote"})
-_MOVE_KEYS = frozenset({"from_folder", "to_folder", "folder"})
-# Where a message goes back to, as the plan read it: tidy's target shape.
+# A move back names where it goes; where it starts is its `expect.folder` (round 2, N1:
+# the receipt's `from_folder` repeated it on every item).
+_MOVE_KEYS = frozenset({"to_folder"})
+# Where a message goes back to, as the plan read it: tidy's target shape. The plan holds
+# each folder once (`folders`), with the `to_folder` its moves name.
 _FOLDER_KEYS = frozenset({"folder_id", "folder_path", "well_known", "within"})
+_FOLDER_ENTRY_KEYS = _FOLDER_KEYS | {"to_folder"}
 _WELL_KNOWN = frozenset(tidy.WELL_KNOWN_READ) - {"msgfolderroot"}
 
 
-def _folder(value: object, where: str) -> None:
-    if not isinstance(value, Mapping) or set(value) != _FOLDER_KEYS:
-        raise ValueError(f"{where}: must be {{folder_id, folder_path, well_known, within}}")
+def _folders(value: object, where: str) -> None:
+    if not isinstance(value, list) or not 1 <= len(value) <= UNDO_MAX:
+        raise ValueError(f"{where}: must be a list of 1 to {UNDO_MAX} folders")
+    for n, entry in enumerate(value):
+        if not isinstance(entry, Mapping) or set(entry) != _FOLDER_ENTRY_KEYS:
+            raise ValueError(
+                f"{where}[{n}]: must be {{to_folder, folder_id, folder_path, well_known, within}}"
+            )
 
 
 def _well_known(value: object, where: str) -> None:
@@ -645,9 +683,37 @@ def _check_counts(value: object, where: str) -> None:
             raise ValueError(f"{where}.{reason}: must be a count")
 
 
+def _check_folders(plan: Mapping[str, Any]) -> None:
+    """The plan's ``folders``: one entry per folder its moves go back to, no more, each
+    the folder read for that ``to_folder``, and never inside a bin or Outbox (R1, N1)."""
+    entries = plan.get("folders")
+    if entries is None:
+        entries = []
+    else:
+        _folders(entries, "folders")
+    named = [entry["to_folder"] for entry in entries]
+    if len(set(named)) != len(named):
+        raise ValueError("folders: each folder is held once")
+    moves = {item["to_folder"] for item in plan["items"] if item.get("op") == "move_back"}
+    if set(named) != moves:
+        raise ValueError("folders: exactly the folders the moves go back to")
+    for n, entry in enumerate(entries):
+        where = f"folders[{n}]"
+        _well_known(entry["well_known"], f"{where}.well_known")
+        _within(entry["within"], f"{where}.within")
+        if entry["folder_id"] != entry["to_folder"] and (
+            entry["to_folder"].casefold() not in _WELL_KNOWN
+        ):
+            raise ValueError(f"{where}: the folder read is the one mail goes back to")
+        # Never into a folder inside a bin, or Outbox (review of #299, R1).
+        if entry["within"] is not None or entry["well_known"] == "outbox":
+            raise ValueError(f"{where}: undo moves no mail into a bin's folder or Outbox")
+
+
 def check(plan: Mapping[str, Any]) -> None:
     """The undo type's own strict check: what each reversal holds agrees with its op,
-    hard deletes come last, and what was left out adds up."""
+    hard deletes come last, the folders mail goes back to are each held once, and what
+    was left out adds up."""
     items = plan["items"]
     if len(items) > UNDO_MAX:
         raise ValueError(f"an undo plan reverses at most {UNDO_MAX} changes")
@@ -661,19 +727,8 @@ def check(plan: Mapping[str, Any]) -> None:
             raise ValueError(f"item {n}: holds fields its op doesn't")
         expect, wanted = item["expect"], item["set"]
         if op == "move_back":
-            if not _MOVE_KEYS <= set(item) or expect != {"folder": item["from_folder"]}:
+            if not _MOVE_KEYS <= set(item) or set(expect) != {"folder"} or wanted:
                 raise ValueError(f"item {n}: a move back starts where the receipt left it")
-            folder = item["folder"]
-            _folder(folder, f"item {n}.folder")
-            _well_known(folder["well_known"], f"item {n}.folder.well_known")
-            _within(folder["within"], f"item {n}.folder.within")
-            if folder["folder_id"] != item["to_folder"] and (
-                item["to_folder"].casefold() not in _WELL_KNOWN
-            ):
-                raise ValueError(f"item {n}: the folder read is the one it goes back to")
-            # Never into a folder inside a bin, or Outbox (review of #299, R1).
-            if folder["within"] is not None or folder["well_known"] == "outbox":
-                raise ValueError(f"item {n}: undo moves no mail into a bin's folder or Outbox")
         if op in _VERSIONED and not expect.get("etag"):
             raise ValueError(f"item {n}: a {op} needs the version it expects")
         if op == "draft_to_deleted_items" and expect.get("is_draft") is not True:
@@ -690,6 +745,7 @@ def check(plan: Mapping[str, Any]) -> None:
         if hard_seen and not hard:
             raise ValueError("hard deletes come after every reversible change")
         hard_seen = hard_seen or hard
+    _check_folders(plan)
     counts = plan["not_undone"]
     _check_counts(counts, "not_undone")
     for reason in {s["reason"] for s in plan["skipped"]}:
@@ -701,21 +757,20 @@ def check(plan: Mapping[str, Any]) -> None:
     summarize(plan)
 
 
-FIELDS = {"not_undone": Field(_check_counts)}
-ITEM_FIELDS = {
-    "folder": Field(
-        _folder,
+FIELDS = {
+    "not_undone": Field(_check_counts),
+    "folders": Field(
+        _folders,
         {
+            "to_folder": Field(shapes.check_id),
             "folder_id": Field(shapes.check_id),
             "folder_path": Field(shapes.plain_text()),
             "well_known": Field(_well_known),
             "within": Field(_within),
         },
-    )
+    ),
 }
-plans.register(
-    "undo", plans.PlanKind(summarize=summarize, check=check, fields=FIELDS, item_fields=ITEM_FIELDS)
-)
+plans.register("undo", plans.PlanKind(summarize=summarize, check=check, fields=FIELDS))
 
 
 # ── The plan tool ─────────────────────────────────────────────────────────
@@ -732,8 +787,11 @@ def _left_item(rev: Mapping[str, Any], reason: str, body: Mapping[str, Any] | No
     return item
 
 
-def _planned(rev: dict, live: Live, wheres: Mapping[str, Where]) -> dict:
-    item = dict(rev)
+def _planned(rev: dict, live: Live) -> dict:
+    """A reversal as the plan stores it. A move back keeps ``to_folder`` and its
+    ``expect.folder``; the receipt's ``from_folder`` repeats the latter and is dropped,
+    and the folder as read is the plan's, once (round 2, N1)."""
+    item = {k: v for k, v in rev.items() if k != "from_folder"}
     body = live.body or {}
     name = _name(rev, body)
     if name:
@@ -745,9 +803,13 @@ def _planned(rev: dict, live: Live, wheres: Mapping[str, Where]) -> dict:
             "calendar_owner_is_user": True,
             "attendees": [],
         }
-    if rev["op"] == "move_back":
-        item["folder"] = dict(wheres[rev["to_folder"]])
     return item
+
+
+def _folders_read(planned: list[Mapping[str, Any]], wheres: Mapping[str, Where]) -> list[dict]:
+    """The plan's ``folders``: each folder its moves go back to, once, as read (N1)."""
+    named = dict.fromkeys(item["to_folder"] for item in planned if item["op"] == "move_back")
+    return [{"to_folder": ref, **dict(wheres[ref])} for ref in named]
 
 
 async def judge(
@@ -756,26 +818,27 @@ async def judge(
     reads: list[Live],
     known: Mapping[str, str],
     *,
-    planned: bool = False,
+    planned: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[list[str], dict[str, Where]]:
     """Every reversal's verdict, the same at plan time and at carry-out: ``classify`` on
     the item as read, then, for those that may go ahead, the folders messages go back to
-    (read once each) and ``guard``. ``planned``: at carry-out, a folder must also be as
-    the plan read it. Returns the verdicts and the folders as read."""
+    (read once each) and ``guard``. ``planned``: at carry-out, the plan's folders by
+    ``to_folder``; each must still be as the plan read it, and one the plan doesn't hold
+    is never as it read it. Returns the verdicts and the folders as read."""
     verdicts = [classify(rev, live, known) for rev, live in zip(revs, reads, strict=True)]
     folders = [
         rev["to_folder"]
         for rev, verdict in zip(revs, verdicts, strict=True)
         if verdict == "proceed" and rev["op"] == "move_back"
     ]
-    wheres = await read_destinations(graph, folders, known)
+    wheres = await read_destinations(graph, folders, known, carrying=planned is not None)
     for n, (rev, live) in enumerate(zip(revs, reads, strict=True)):
         if verdicts[n] == "proceed":
             verdicts[n] = guard(
                 rev,
                 live.body or {},
                 wheres.get(rev.get("to_folder")),
-                rev.get("folder") if planned else None,
+                None if planned is None else planned.get(rev.get("to_folder"), {}),
             )
     return verdicts, wheres
 
@@ -783,8 +846,9 @@ async def judge(
 def _preview(plan: Mapping[str, Any]) -> dict:
     """The plan as the answer shows it: everything but its items and ``skipped``, which
     the ``reversals`` and ``left_out`` sections list once each (§5.9 ``ids_preview``, as
-    tidy leaves out its ids; review of #299, R3)."""
-    return {k: v for k, v in plan.items() if k not in ("items", "skipped")}
+    tidy leaves out its ids; review of #299, R3), and the ``folders`` its ``says``
+    already names (round 2, N1)."""
+    return {k: v for k, v in plan.items() if k not in ("items", "skipped", "folders")}
 
 
 async def plan_undo(
@@ -843,7 +907,7 @@ async def plan_undo(
             proceed.append((rev, live))
         else:
             left.append(_left_item(rev, verdict, live.body))
-    planned = [_planned(rev, live, wheres) for rev, live in proceed]
+    planned = [_planned(rev, live) for rev, live in proceed]
     # Reversible changes first, hard deletes last (§5.10 step 5); newest first within each.
     planned.sort(key=lambda item: item["op"] in _HARD)
     counts: dict[str, int] = {}
@@ -876,17 +940,25 @@ async def plan_undo(
         return {**env, "plan": None, "plan_id": None}
 
     plan_id = plans.new_plan_id()
-    plan = plans.make_plan(
-        "undo",
-        plan_id=plan_id,
-        account=account,
-        zone=private.write_zone(config.timezone),
-        made=moment,
-        items=planned,
-        skipped=[{"ref": e["ref"], "reason": e["reason"]} for e in left][:50],
-        receipt=understood["receipt"],
-        not_undone=counts,
-    )
+    folders = _folders_read(planned, wheres)
+    try:
+        plan = plans.make_plan(
+            "undo",
+            plan_id=plan_id,
+            account=account,
+            zone=private.write_zone(config.timezone),
+            made=moment,
+            items=planned,
+            skipped=[{"ref": e["ref"], "reason": e["reason"]} for e in left][:50],
+            receipt=understood["receipt"],
+            not_undone=counts,
+            **({"folders": folders} if folders else {}),
+        )
+    except PlanRefusedError as error:
+        # "Ask for fewer items" can't be done: undo takes a whole receipt (round 2, N1).
+        if error.code != "plan_too_large":
+            raise
+        raise ValueError(TOO_LARGE) from None
     blocked = plans.blocked_for(config, plan)
     if blocked is not None:
         preview = _preview(plans.review_only(plan, blocked))
@@ -1120,7 +1192,7 @@ async def run_undo(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
                 )
         # An event that would now email anyone refuses the whole plan, before any write.
         claim.check_live_route(facts)
-        verdicts, _ = await judge(graph, revs, reads, known, planned=True)
+        verdicts, _ = await judge(graph, revs, reads, known, planned=_folders_by_ref(claim.plan))
         batch: list[act.Write] = []
         single: list[tuple[dict, dict]] = []
         for rev, live, verdict in zip(revs, reads, verdicts, strict=True):
