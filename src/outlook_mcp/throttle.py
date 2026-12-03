@@ -72,8 +72,15 @@ async def send_with_retry(
     max_retries: int = 3,
     default_backoff: float = _DEFAULT_BACKOFF,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    retry_on: tuple[int, ...] = _RETRYABLE,
 ) -> Any:
     """Send an httpx request, retrying on 429/503 with Retry-After / backoff.
+
+    ``retry_on`` narrows the statuses re-sent. A write that leaves a copy each time
+    it runs (the intent tools' drafts, tasks and contacts) passes ``(429,)``: a 429
+    says the request was not taken, while a 503 says only that its answer did not
+    arrive, so re-sending it could write twice (#131's rule, as in
+    ``call_without_replay``).
 
     Returns the final ``httpx.Response`` — the last one received, whether it
     succeeded or exhausted ``max_retries`` still throttled. Non-throttle
@@ -91,7 +98,7 @@ async def send_with_retry(
     attempt = 0
     while True:
         resp = await send(url, **call_kwargs)
-        if resp.status_code in _RETRYABLE and attempt < max_retries:
+        if resp.status_code in retry_on and attempt < max_retries:
             wait = parse_retry_after(dict(resp.headers), default_backoff * (2**attempt))
             await sleep(wait)
             attempt += 1

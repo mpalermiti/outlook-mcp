@@ -39,7 +39,8 @@ _PLAN_MACHINERY = (
 )
 ALLOWED: dict[str, str] = {
     f"{PACKAGE}.intents.{name}": _PLAN_MACHINERY
-    for name in ("plans", "store", "says", "shapes", "receipts", "preconditions", "keys")
+    # `shapes`, `receipts` and `keys` are reached through the private tools' receipts.
+    for name in ("plans", "store", "says", "preconditions")
 }
 
 

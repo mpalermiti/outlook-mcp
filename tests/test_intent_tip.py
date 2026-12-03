@@ -78,6 +78,10 @@ LIVE = {
     classic: newer
     for classic, newer in toolsets.TIP_MAP.items()
     if toolsets.TOOL_GROUPS.get(newer) == toolsets.INTENTS
+    and all(
+        toolsets.TOOL_GROUPS.get(t) == toolsets.INTENTS
+        for t in toolsets.TIP_WAITS_FOR.get(classic, ())
+    )
 }
 
 
@@ -91,7 +95,15 @@ def classic_process(monkeypatch):
 def test_tips_are_on_for_a_classic_install():
     """The go decision: a default install's mapped tools name a real intent tool."""
     assert toolsets.TIPS_LIVE is True
-    assert set(LIVE.values()) == {"outlook_find", "outlook_agenda", "outlook_catch_up"}
+    assert set(LIVE.values()) == {
+        "outlook_find",
+        "outlook_agenda",
+        "outlook_catch_up",
+        "outlook_compose",
+        "outlook_follow_up",
+        "outlook_capture_task",
+        "outlook_save_contact",
+    }
     for tool, newer in LIVE.items():
         assert tool in _classic_loaded(), tool
         assert toolsets.tip_for(tool, _classic_loaded()) == toolsets.TIP_TEXT.format(
@@ -99,6 +111,19 @@ def test_tips_are_on_for_a_classic_install():
         )
     for tool in set(toolsets.TIP_MAP) - set(LIVE):
         assert toolsets.tip_for(tool, _classic_loaded()) is None, tool
+
+
+def test_a_send_names_compose_only_once_there_is_a_send_to_go_with_it():
+    """compose drafts and never sends (7a). A tip on a classic send, reply or forward
+    naming it would claim it does that job; those wait until `outlook_send` exists."""
+    for tool in ("outlook_send_message", "outlook_reply", "outlook_forward"):
+        assert toolsets.TIP_MAP[tool] == "outlook_compose"
+        assert toolsets.TIP_WAITS_FOR[tool] == ("outlook_send",)
+        assert toolsets.tip_for(tool, _classic_loaded()) is None, tool
+    # A draft is compose's job already.
+    assert toolsets.tip_for("outlook_create_draft", _classic_loaded()) == toolsets.TIP_TEXT.format(
+        intent_tool="outlook_compose"
+    )
 
 
 def test_on_by_default_and_once_per_process(classic_process):

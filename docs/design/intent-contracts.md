@@ -2,7 +2,7 @@
 
 Changelog: 2026-11-26. Every change to a rule or override routes `far_reaching`, `undo` included; `undo` reads events live; the act tools check attendees and route against live state every run; the plan store claims `running` atomically and releases it in a `finally`, keeps a finished plan's receipt until expiry, and prunes on every access; "reversible" is defined; `CLAUDE.md` text is proposed (§17). Open items before later steps are tracked in §18.
 
-Status: design contracts for the opt-in intent tool set. Each tool lands only when its build step's gate passes. Step 3 is built in `src/outlook_mcp/intents/`: `outlook_find` is registered in the opt-in `intents` group, off by default, as an early preview. Step 4's four read tools, `outlook_agenda`, `outlook_open_loops`, `outlook_catch_up` and `outlook_brief`, are registered the same way; its probes (P-DL1, P-D3a, P-C2, P-LAT1's read timings) have not run. The follow-up core (§10.5), the INSTRUCTIONS bullets (§10.9) and the prompt variants and gating (§10.10) are built for the tools that exist.
+Status: design contracts for the opt-in intent tool set. Each tool lands only when its build step's gate passes. Step 3 is built in `src/outlook_mcp/intents/`: `outlook_find` is registered in the opt-in `intents` group, off by default, as an early preview. Step 4's four read tools, `outlook_agenda`, `outlook_open_loops`, `outlook_catch_up` and `outlook_brief`, are registered the same way; its probes (P-DL1, P-D3a, P-C2, P-LAT1's read timings) have not run. The follow-up core (§10.5), the INSTRUCTIONS bullets (§10.9) and the prompt variants and gating (§10.10) are built for the tools that exist. Step 7a's second step registers the four private tools, `outlook_compose`, `outlook_capture_task`, `outlook_follow_up` and `outlook_save_contact`, the same way; §12.6 says where they differ from their stubs.
 
 These contracts define the interfaces every intent tool builds on: the answer envelope, the resolver, typed times, mail selections, plans and acting, undo receipts, the `catch_up` cursor, the follow-up marker, the approval and permission mapping, and how the tool set ships. They are meant to be precise enough to implement and to test against. Where they depart from the intent-tool design, §15 says so.
 
@@ -260,7 +260,7 @@ Ceilings, in counted requests. The read tools' arithmetic is on their pages in �
 | agenda | 30 | 25 (§12.4) |
 | brief | 40 | 38 (§12.5) |
 | find | 30 | 22 (§12.1) |
-| compose | 25 | resolution 22 is shared with recipients; plus draft, read-back and up to 5 copied files |
+| compose | 25; as built 40 (§12.6) | resolution 22 is shared with recipients; plus draft, read-back and up to 5 copied files |
 | capture_task | 10 + 2 per item, at most 30 | |
 | follow_up | 6 | |
 | save_contact | 10 | |
@@ -2172,6 +2172,21 @@ Sections:
 | `outlook_send` | `summary`, `draft_id`, `to`, `cc`, `bcc`, `subject`, `attachments`, `change_key`, `body_sha256`, `send_at` | sent or scheduled; receipt | §9.3 (this is its full page) | — |
 | `outlook_carry_out` | `summary`, `plan_id`, `skip` | ItemResults; receipt | §5.10; route `mailbox` | — |
 | `outlook_carry_out_far_reaching` | `summary`, `plan_id`, `skip` | ItemResults; receipt | §5.10; route `far_reaching` | — |
+
+**As built: the four private tools (step 7a, second step).** Each is one call, gated on its category before any request (§9.1), and answers `done` with a sealed receipt (`run` null) or `candidates` with nothing written. Where they depart from the stubs above:
+
+- `outlook_compose`
+  - **No `is_markdown`.** The body is always read as Markdown, the safe subset `_mail_body` converts; plain text reads the same. An argument would cost schema tokens and bring the Markdown bullet into an intents-only process's INSTRUCTIONS, which sit at the 4,000-character cap with every group loaded.
+  - **Not yet:** `finish` and `draft_id` (§6.1 has no op that undoes an edit to a draft), `files`, `importance`, and `ready_to_send`, which waits for `outlook_send` (7b).
+  - **Every name is resolved before deciding,** so a `choose` suggestion carries the whole recipient list, each name as its address. With two unclear names nothing whole can be offered, and the agent asks the person.
+  - **Ceiling 40, not 25:** two or three names (6 to 18 requests each after the sent table), the draft's own six requests and five Q7 reads. The writes' share is held back while names resolve, so running out stops before anything is written.
+  - **Who** is reported for every recipient of the draft as stored, a reply's included, from the sent table and Q7 for up to five it doesn't hold.
+  - **The receipt** also records the original's read state when making a reply or forward marked it read (Exchange does that as part of the create).
+- `outlook_capture_task`: `titles` (1 to 10) replaces `title` or `items`. A list someone else owns is refused outright; so is a list name two lists share (pass its id). Each task's link back rides on the same POST, so a task is one `created task` op.
+- `outlook_follow_up`: as §8.1. A `clear` on a message with no open flag writes nothing; `thread` takes a conversation id.
+- `outlook_save_contact`: `person` is an address or a contact id, never a name: a name is `outlook_find`'s, and its reads exceed the ceiling of 10. `fields` is a closed set (`given_name`, `surname`, `company`, `job_title`, `mobile_phone`, `business_phone`, `home_phone`, `birthday`, `notes`). An updated contact's `was` holds the old values in Graph's names under `others_wrote`, the phones together under `phones`.
+- **After a write,** a read that fails leaves a field empty rather than failing the call, and a task that fails after the first leaves the earlier ones reported, `partial`.
+- **The tip (§10.4):** a classic send, reply or forward names `outlook_compose` only once `outlook_send` exists too; compose drafts and does not send.
 
 ---
 

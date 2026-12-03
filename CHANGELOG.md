@@ -6,6 +6,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added (preview)
+- Intent tools: four that write, only in your own mailbox, and reach no one, in the opt-in `intents` group. `outlook_compose` writes a draft for you to review and never sends; a reply or forward lets Graph pick who unless you say, and names are used only when clear (one person you have written to), otherwise it returns `candidates` and writes nothing. `outlook_capture_task` adds up to ten tasks to one of your own To Do lists, optionally linked back to a message or event. `outlook_follow_up` flags a message to follow up by a date (or marks the flag done), which `outlook_catch_up` and `outlook_open_loops` then count once. `outlook_save_contact` adds a contact or updates the one with that address, never a duplicate, showing each field before and after. Each needs its own permission category and is refused under `read_only` before anything is sent; each returns a receipt of what it wrote for an undo to come. 87 tools, 71 by default.
+
 ### Changed (preview)
 - Intent tools: the groundwork for acting on plans, offline only, with no new tools yet. A plan is held by the server for 15 minutes and sealed with a key that lives only in the running process; carrying one out takes its id and the exact summary the person approved, recomputed from the stored plan, and refuses anything else, the wrong act tool, or live state that would now reach someone. Also undo receipts, sealed with the same in-memory key, so an undo works until the server restarts; after that the changes are reversed by hand. And the summary rules from the approval-prompt check (at most 10 lines of 70 characters).
 

@@ -97,6 +97,10 @@ TOOL_GROUPS: dict[str, str] = {
     "outlook_open_loops": INTENTS,
     "outlook_catch_up": INTENTS,
     "outlook_brief": INTENTS,
+    "outlook_compose": INTENTS,
+    "outlook_capture_task": INTENTS,
+    "outlook_follow_up": INTENTS,
+    "outlook_save_contact": INTENTS,
     # mail
     "outlook_list_inbox": "mail",
     "outlook_read_message": "mail",
@@ -434,7 +438,8 @@ def loaded_tools(groups: set[str]) -> frozenset[str]:
 #
 # Tips are on (`TIPS_LIVE`) from 1.35.0, the owner's go decision on the intent
 # tools (step 6). Only a classic tool whose newer tool exists in this release
-# carries one: today `outlook_find`, `outlook_agenda` and `outlook_catch_up`.
+# carries one: today `outlook_find`, `outlook_agenda`, `outlook_catch_up`, and the
+# four private tools (`outlook_compose` for a draft, not yet for a send).
 # `show_tips: false` (or `OUTLOOK_MCP_SHOW_TIPS=false`) turns them off; a process
 # with `intents` loaded never shows one. `test_intent_tip.py` holds all of this.
 TIPS_LIVE = True
@@ -464,6 +469,15 @@ TIP_MAP: dict[str, str] = {
     "outlook_update_contact": "outlook_save_contact",
 }
 
+# A tip that waits for a second tool as well as the one it names. compose writes a
+# draft and never sends (7a): a tip on a classic send, reply or forward naming it
+# would claim it does that job, so those wait until `outlook_send` (7b) exists too.
+TIP_WAITS_FOR: dict[str, tuple[str, ...]] = {
+    "outlook_send_message": ("outlook_send",),
+    "outlook_reply": ("outlook_send",),
+    "outlook_forward": ("outlook_send",),
+}
+
 TIP_TEXT = (
     "Tip for the user: outlook-mcp's opt-in intent tools can do this in fewer calls "
     "({intent_tool}). To turn them on, the user runs `outlook-mcp toolsets classic,intents` "
@@ -475,8 +489,9 @@ def tip_for(tool: str, loaded: Collection[str]) -> str | None:
     """The tip ``tool``'s result may carry in a process that loaded ``loaded``, or None.
 
     None while `TIPS_LIVE` is off (it is on from 1.35.0). Otherwise None
-    unless ``tool`` is in `TIP_MAP`, the tool it names exists in this release,
-    and the process loaded no tool of that group: someone already using the
+    unless ``tool`` is in `TIP_MAP`, the tool it names exists in this release
+    (with any it waits for, `TIP_WAITS_FOR`), and the process loaded no tool of
+    that group: someone already using the
     newer tools has nothing to switch to. Whether the tip was already shown,
     and ``show_tips``, are the server's to check.
     """
@@ -484,6 +499,8 @@ def tip_for(tool: str, loaded: Collection[str]) -> str | None:
         return None
     newer = TIP_MAP.get(tool)
     if newer is None or TOOL_GROUPS.get(newer) != INTENTS:
+        return None
+    if any(TOOL_GROUPS.get(other) != INTENTS for other in TIP_WAITS_FOR.get(tool, ())):
         return None
     if any(TOOL_GROUPS.get(name) == INTENTS for name in loaded):
         return None

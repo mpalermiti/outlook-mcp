@@ -35,6 +35,15 @@ CEILINGS = {
     "outlook_open_loops": 40,
     "outlook_catch_up": 40,
     "outlook_brief": 40,
+    # The private tools. compose resolves every name before it writes, so that a
+    # `choose` suggestion can carry the whole list: 40, against the contracts' 25,
+    # leaves room for two or three names (a name is 6 to 18 requests after the sent
+    # table) on top of the draft's own six and five reads of older sent mail.
+    "outlook_compose": 40,
+    # 10 + 2 per task, at most 30 (§1.8): the ten-task worst case.
+    "outlook_capture_task": 30,
+    "outlook_follow_up": 6,
+    "outlook_save_contact": 10,
 }
 
 # Units on the limiter: one request, an unordered `$batch` (all four slots), or a

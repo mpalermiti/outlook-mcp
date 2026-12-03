@@ -101,6 +101,22 @@ async def test_send_retries_503():
     assert len(client.calls) == 2
 
 
+async def test_a_write_can_be_retried_after_a_429_only():
+    """A 503 does not say the write failed, only that its answer did not arrive:
+    re-sending it could make a second draft, task or contact (#131's rule)."""
+    client = _FakeClient([_Resp(503, {"Retry-After": "1"}), _Resp(200)])
+    sleep, slept = _recording_sleep()
+    resp = await send_with_retry(client, "POST", "u", headers={}, sleep=sleep, retry_on=(429,))
+    assert resp.status_code == 503
+    assert len(client.calls) == 1
+    assert slept == []
+
+    client = _FakeClient([_Resp(429, {"Retry-After": "2"}), _Resp(201)])
+    resp = await send_with_retry(client, "POST", "u", headers={}, sleep=sleep, retry_on=(429,))
+    assert resp.status_code == 201
+    assert slept == [2.0]
+
+
 async def test_send_gives_up_after_max_retries():
     client = _FakeClient([_Resp(429, {"Retry-After": "1"})] * 5)
     sleep, slept = _recording_sleep()
