@@ -136,7 +136,7 @@ def test_bad_lines_are_refused(lines):
 
 
 def test_ten_lines_of_70_pass():
-    lines = [f"{n:02d}" + "x" * 68 for n in range(10)]
+    lines = [f"Line {n:02d}" + "x" * 63 for n in range(10)]
     assert check_says(lines) == lines
 
 

@@ -10,17 +10,21 @@ the server built, it can't be guessed) and the ``summary``, which must equal the
 summary recomputed from the stored plan. The plan itself never comes back from
 the agent.
 
-**The seal.** Each stored plan is kept as the exact bytes the server made, with an
-HMAC-SHA256 over them and its ``plan_id``, under a key drawn from ``secrets`` when
-the store is made. The key never leaves this object: no attribute prints it, it
-can't be pickled or copied, nothing logs it, and a forked child draws a new one and
-starts empty. Every claim verifies the seal with a constant-time comparison before
-it trusts a byte, and decodes a fresh copy, so
+**The seal, and what it protects.** Each stored plan is kept as the exact bytes
+the server made, with an HMAC-SHA256 over them and its ``plan_id`` under the store's
+``keys.ProcessKey``. Every claim verifies the seal (``hmac.compare_digest``) before it
+trusts a byte, and decodes a fresh copy. It is a **tripwire against the server's own
+bugs**, not a security boundary:
 
-- an entry put in the store by anything but ``issue`` (a forged plan), or sealed by
-  another store or process, or changed after it was sealed, is refused
-  (``plan_integrity``) and discarded;
-- nothing the act tool or a preview does to a decoded plan reaches the stored one.
+- it catches an entry put in the store by anything but ``issue``, one sealed by
+  another store or process, one changed after it was sealed (an aliasing bug, a
+  stray write), and it means nothing done to a decoded plan reaches the stored one;
+  all of these are refused (``plan_integrity``) and the entry discarded;
+- it does not stop code running in this process: anything that can write the store
+  can also use the key, and the run state (state, items done, ops, results) sits
+  outside the seal. What keeps a plan from running twice is that state's own
+  transitions, made only here under the lock (``finished`` is never left), not the
+  seal. A debugger attached to the process is outside what an MCP server can defend.
 
 **Bounds and lifetime.** At most 64 plans of 64 KiB. When full, the oldest
 ``issued`` plan is evicted, leaving a tombstone; ``running``, ``partly`` and
@@ -28,7 +32,9 @@ it trusts a byte, and decodes a fresh copy, so
 (``plan_store_full``). A plan is usable for 15 minutes; then a content-free
 tombstone remembers it for 45 more, so a late call is told "expired", "evicted" or
 "already carried out" rather than "unknown". At most 256 tombstones. Every access
-prunes first, in the same locked block, so no call ever sees an expired plan.
+prunes first, in the same locked block, so no call ever sees an expired plan. Expiry
+reads the wall clock: setting it back lengthens a plan's life. The monotonic clock
+would be worse, since it stops while a Mac sleeps.
 
 **Run state.** A claim moves a plan to ``running`` atomically under a lock (MCP
 serves requests concurrently, over stdio too, and sync handlers run on threads),
@@ -41,13 +47,10 @@ before a call that can email someone) and ``done``. A rerun reports an
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import itertools
 import json
 import logging
 import os
-import secrets
 import threading
 import weakref
 from collections import OrderedDict
@@ -57,7 +60,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from outlook_mcp.errors import PlanRefusedError
-from outlook_mcp.intents import plans, receipts, shapes
+from outlook_mcp.intents import keys, plans, receipts, shapes
 from outlook_mcp.intents.says import check_summary
 from outlook_mcp.validation import sanitize_output
 
@@ -71,7 +74,10 @@ TOMBSTONE_TTL = timedelta(minutes=45)
 ABANDONED_AFTER = timedelta(minutes=15)
 
 ISSUED, RUNNING, PARTLY, FINISHED = "issued", "running", "partly", "finished"
-PENDING, IN_FLIGHT, DONE = "pending", "in_flight", "done"
+# Per item. SKIPPED is final: a run that wrote anything keeps its skips, so a rerun
+# never does what the person excluded.
+PENDING, IN_FLIGHT, DONE, SKIPPED = "pending", "in_flight", "done", "skipped"
+_EARLIER = {DONE: "already_done", IN_FLIGHT: "unknown_outcome", SKIPPED: "skipped_by_request"}
 
 # ItemResult.status (§5.10). The first five end an item; the others leave it to a rerun.
 ITEM_STATUSES = (
@@ -88,8 +94,6 @@ _RESULT_KEYS = frozenset({"index", "ref", "status", "code", "message"})
 _UNFINISHED = frozenset({"failed", "not_attempted"})
 _NOT_CARRIED_OUT = _UNFINISHED | {"unknown_outcome"}
 
-_SEAL_CONTEXT = b"outlook-mcp plan seal v1\x00"
-
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -97,29 +101,6 @@ def _now() -> datetime:
 
 def _at(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-
-
-class _Sealer:
-    """Holds the per-store key. It never leaves: not printed, pickled or copied."""
-
-    __slots__ = ("_key",)
-
-    def __init__(self) -> None:
-        self._key = secrets.token_bytes(32)
-
-    def seal(self, plan_id: str, blob: bytes) -> bytes:
-        message = _SEAL_CONTEXT + plan_id.encode("ascii") + b"\x00" + blob
-        return hmac.new(self._key, message, hashlib.sha256).digest()
-
-    def verify(self, plan_id: str, blob: bytes, mac: bytes) -> bool:
-        return hmac.compare_digest(self.seal(plan_id, blob), mac)
-
-    def __repr__(self) -> str:
-        return "<plan seal key: in this process's memory only>"
-
-    def __getstate__(self) -> Any:
-        # pickle, copy and deepcopy all ask for the state: there is none to give.
-        raise TypeError("the plan seal key never leaves this process")
 
 
 @dataclass
@@ -204,18 +185,27 @@ class PlanStore:
         self,
         *,
         clock: Callable[[], datetime] | None = None,
+        key: keys.ProcessKey | None = None,
         max_entries: int = MAX_ENTRIES,
         max_tombstones: int = MAX_TOMBSTONES,
     ) -> None:
         self._clock = clock or _now
+        self._sealer = key or keys.ProcessKey()
         self._max_entries = max_entries
         self._max_tombstones = max_tombstones
-        self._reset()
+        self._clear()
         _STORES.add(self)
 
     def _reset(self) -> None:
+        """After a fork: a new key and an empty store."""
+        self._sealer.rekey()
+        self._clear()
+
+    def _seal(self, plan_id: str, blob: bytes) -> bytes:
+        return self._sealer.mac(keys.PLAN_SEAL, plan_id.encode("ascii"), blob)
+
+    def _clear(self) -> None:
         self._lock = threading.RLock()
-        self._sealer = _Sealer()
         self._entries: dict[str, _Entry] = {}
         self._tombstones: OrderedDict[str, Tombstone] = OrderedDict()
         self._order = itertools.count()
@@ -317,7 +307,7 @@ class PlanStore:
                 plan_id=plan_id,
                 kind=plan["type"],
                 blob=blob,
-                mac=self._sealer.seal(plan_id, blob),
+                mac=self._seal(plan_id, blob),
                 made=made,
                 expires=expires,
                 order=next(self._order),
@@ -337,6 +327,7 @@ class PlanStore:
             return PlanRefusedError("plan_finished", at=_at(tomb.finished_at or tomb.made))
         return PlanRefusedError(
             "plan_expired",
+            partly=tomb.state == PARTLY,
             at=_at(tomb.made + plans.PLAN_TTL),
             plan_tool=plans.PLAN_TOOLS[tomb.kind],
         )
@@ -374,7 +365,7 @@ class PlanStore:
             if entry is None:
                 raise self._missing(plan_id)
             if entry.plan_id != plan_id or not self._sealer.verify(
-                entry.plan_id, entry.blob, entry.mac
+                keys.PLAN_SEAL, entry.mac, plan_id.encode("ascii"), entry.blob
             ):
                 raise self._discard(entry)
             plan = json.loads(entry.blob)
@@ -386,8 +377,9 @@ class PlanStore:
             if now >= min(entry.expires, shapes.check_utc(plan["expires"], "expires")):
                 self._bury(entry, evicted=False)
                 raise self._missing(plan_id)
+            partly = entry.state == PARTLY
             if not isinstance(account, str) or account.strip().casefold() != plan["account"]:
-                raise PlanRefusedError("plan_account")
+                raise PlanRefusedError("plan_account", partly=partly)
             says = plans.summarize(plan)
             if says != plan["says"]:
                 # The server can no longer reproduce what the person was shown.
@@ -405,8 +397,12 @@ class PlanStore:
                     items=json.loads(json.dumps(entry.results or [])),
                     receipts=json.loads(json.dumps(entry.receipts)) if entry.receipts else None,
                 )
-            check_summary(summary, says)
-            plans.check_route(plan, tool)
+            try:
+                check_summary(summary, says)
+                plans.check_route(plan, tool)
+            except PlanRefusedError as refusal:
+                # Say that part of a partly-run plan was already carried out.
+                raise refusal.again(partly=partly) from None
             skipped = plans.parse_skip(skip, len(entry.units))
             needs = plans.needs(plan)
             prior, entry.state = entry.state, RUNNING
@@ -437,6 +433,7 @@ class Claim:
         self.plan = plan
         self.says = says
         self.needs = needs
+        self.needs_settings = plans.needs_settings(plan)
         self.skip = skip
         self.tool = tool
         self._store = store
@@ -468,14 +465,11 @@ class Claim:
             ]
 
     def earlier(self) -> dict[int, str]:
-        """What earlier runs left: ``already_done``, or ``unknown_outcome`` for an item
-        that was in flight when a run was cut short (never sent again)."""
+        """What earlier runs left: ``already_done``; ``unknown_outcome`` for an item that
+        was in flight when a run was cut short (never sent again); ``skipped_by_request``
+        for one an earlier run skipped (never run later)."""
         with self._store._lock:
-            return {
-                i: "already_done" if s == DONE else "unknown_outcome"
-                for i, s in enumerate(self._entry.units)
-                if s != PENDING
-            }
+            return {i: _EARLIER[s] for i, s in enumerate(self._entry.units) if s != PENDING}
 
     def check_live_route(self, live: plans.LiveFacts) -> None:
         """§5.10 step 4: refuse when live state makes the route stricter than this tool's."""
@@ -490,7 +484,8 @@ class Claim:
             units[index] = state
 
     def start(self, index: int) -> None:
-        """Mark an item in flight, just before a call that can email someone."""
+        """Mark an item in flight, just before any write to it. If the run is cut short
+        here, a rerun reports it ``unknown_outcome`` and never writes it again."""
         self._set(index, IN_FLIGHT, (PENDING,))
         self._wrote = True
 
@@ -531,6 +526,7 @@ class Claim:
                     raise ValueError(f"result {number} is out of order or has no known status")
             outcome = outcome_of(results)
             unfinished = any(r["status"] in _UNFINISHED for r in results)
+            self._keep_skips()
             entry = self._entry
             entry.state = PARTLY if unfinished else FINISHED
             entry.outcome = outcome
@@ -548,7 +544,15 @@ class Claim:
                 return
             self._open = False
             if not self._finished:
+                if self._wrote:
+                    self._keep_skips()
                 self._entry.state = PARTLY if self._wrote else self._prior
+
+    def _keep_skips(self) -> None:
+        """This run did something: its skips become final for every later run."""
+        for index in self.skip:
+            if self._entry.units[index] == PENDING:
+                self._entry.units[index] = SKIPPED
 
 
 # Every store in the process, so a forked child can reset them all.
@@ -564,7 +568,7 @@ def _after_fork_in_child() -> None:
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_after_fork_in_child)
 
-# The process's store. Module level, not the lifespan context, so it doesn't depend
-# on how the SDK enters the lifespan per request: a plan made in one stateless HTTP
-# request is carried out in another (§5.5).
-STORE = PlanStore()
+# The process's store, sealed with the process key. Module level, not the lifespan
+# context, so it doesn't depend on how the SDK enters the lifespan per request: a plan
+# made in one stateless HTTP request is carried out in another (§5.5).
+STORE = PlanStore(key=keys.PROCESS_KEY)

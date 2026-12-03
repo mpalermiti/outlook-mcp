@@ -1,15 +1,20 @@
 """Undo receipts (contracts §6.1), and what ``undo`` builds from one (§6.2).
 
 A receipt lists what a call did, in the order done, so ``outlook_undo`` can plan its
-reversal. It is **not signed**, and needs no server state to be used later:
+reversal. It goes out to the agent and comes back, so it is **sealed**: an HMAC-SHA256
+under the process key (``keys.py``) over its canonical form, in its ``seal`` field.
 
-- a receipt only ever becomes an ``undo`` *plan*, which the server stores, words in
-  ``says`` from the reversal it will really do, and checks op by op against live
-  state when it is carried out (§6.2);
-- so a forged receipt can propose nothing the person doesn't read in ``summary``,
-  and nothing whose live precondition fails;
-- ``validate_receipt`` still holds its shape, its sign-in and its size, and refuses
-  anything else (``ReceiptError``).
+- ``validate_receipt`` checks the seal first, in constant time, and plans nothing from
+  a receipt whose seal doesn't verify (``receipt_unverified``). A forged receipt could
+  otherwise ask undo to patch or delete anything, in more detail than a summary of 10
+  lines can show.
+- Only a ``VerifiedReceipt`` can be expanded into reversals (``reverse_ops``), so
+  undo can only reverse what this run of the server did.
+- **Lifetime: until the server restarts.** The key is drawn when the process starts,
+  so a receipt from an earlier run is refused, saying so, and its changes have to be
+  reversed by hand.
+- It still holds its shape, its sign-in and its size, and an undo plan is still
+  worded from the reversal it will really do and checked against live state (§6.2).
 
 Ops are recorded **expanded** while a call runs (full ids, ``moved`` and friends
 below), and ``build_receipts`` writes them compactly: ids as a shared ``prefix`` plus
@@ -20,6 +25,9 @@ whichever id family the process got (§6.3).
 
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -27,7 +35,7 @@ from datetime import datetime
 from typing import Any
 
 from outlook_mcp.errors import ReceiptError
-from outlook_mcp.intents import shapes
+from outlook_mcp.intents import keys, shapes
 from outlook_mcp.intents.envelope import utc
 from outlook_mcp.permissions import (
     CATEGORY_CALENDAR_WRITE,
@@ -53,7 +61,7 @@ RECEIPT_TOOLS = RUN_TOOLS | {
 }
 CREATED_KINDS = tuple(k for k in shapes.RECEIPT_KINDS if k != "message")
 UPDATED_KINDS = ("contact", "event", "task")
-FLAG_STATUSES = ("notFlagged", "flagged", "complete")
+FLAG_STATUSES = shapes.FLAG_STATUSES
 # `cannot_undo` entries: fixed server text (§6.1).
 CANNOT_UNDO = {
     "sent": "a sent message",
@@ -62,6 +70,7 @@ CANNOT_UNDO = {
 }
 _RECEIPT_KEYS = frozenset(
     {
+        "seal",
         "v",
         "type",
         "from_tool",
@@ -104,9 +113,6 @@ _TEXT_FIELDS = {
     "event": frozenset({"subject", "location", "body"}),
     "task": frozenset({"title", "body"}),
 }
-_SHOW_AS = frozenset({"free", "tentative", "busy", "oof", "workingElsewhere", "unknown"})
-_IMPORTANCE = frozenset({"low", "normal", "high"})
-_TASK_STATUS = frozenset({"notStarted", "inProgress", "completed", "waitingOnOthers", "deferred"})
 
 
 @dataclass(frozen=True)
@@ -287,9 +293,17 @@ def _compact(ops: list[dict]) -> tuple[dict, dict, list[dict]]:
     )
 
 
+def _seal(receipt: Mapping[str, Any]) -> str:
+    """The receipt's seal: HMAC-SHA256 under the process key over its canonical form."""
+    body = {k: v for k, v in receipt.items() if k != "seal"}
+    tag = keys.PROCESS_KEY.mac(keys.RECEIPT_SEAL, shapes.canonical(body))
+    return base64.urlsafe_b64encode(tag).decode("ascii").rstrip("=")
+
+
 def _receipt(header: dict, ops: list[dict], undoable: list[dict]) -> dict:
     ids, folders, written = _compact(ops)
-    return {**header, "ids": ids, "folders": folders, "ops": written, "cannot_undo": undoable}
+    receipt = {**header, "ids": ids, "folders": folders, "ops": written, "cannot_undo": undoable}
+    return {**receipt, "seal": _seal(receipt)}
 
 
 def build_receipts(
@@ -305,8 +319,8 @@ def build_receipts(
     """The receipt for ``ops`` (expanded, in the order done), split at 64 KiB.
 
     The first is the envelope's ``receipt``, any more are ``receipt_more``; each is
-    a whole receipt on its own. ``cannot`` holds ``cannot_undo`` entries, kept in
-    the first.
+    a whole receipt on its own, sealed on its own. ``cannot`` holds ``cannot_undo``
+    entries, kept in the first.
     """
     if from_tool not in RECEIPT_TOOLS:
         raise ValueError(f"{from_tool!r} does not return receipts")
@@ -374,13 +388,7 @@ def _check_categories(value: object, where: str) -> None:
 
 
 def _check_flag(value: object, where: str) -> None:
-    if not isinstance(value, Mapping) or set(value) != {"status", "start", "due"}:
-        raise ValueError(f"{where}: a flag is {{status, start, due}}")
-    if value["status"] not in FLAG_STATUSES:
-        raise ValueError(f"{where}.status: unknown flag status")
-    for key in ("start", "due"):
-        if value[key] is not None:
-            shapes.check_when(value[key], f"{where}.{key}")
+    shapes.check_flag(value, where)
 
 
 def _check_was(kind: str, was: object, where: str) -> None:
@@ -392,21 +400,10 @@ def _check_was(kind: str, was: object, where: str) -> None:
         if key in ("others_wrote", "agent_wrote"):
             if not isinstance(value, Mapping) or set(value) - _TEXT_FIELDS[kind]:
                 raise ValueError(f"{where}.{key}: holds a field undo may not restore")
-            continue
-        if key not in top:
-            raise ValueError(f"{where}.{key}: is not a field undo may restore")
-        if key == "categories":
-            _check_categories(value, f"{where}.{key}")
-        elif key in ("start", "end", "dueDateTime"):
-            if value is not None:
-                shapes.check_when(value, f"{where}.{key}")
-        elif key == "showAs" and value not in _SHOW_AS:
-            raise ValueError(f"{where}.showAs: unknown value")
-        elif key == "importance" and value not in _IMPORTANCE:
-            raise ValueError(f"{where}.importance: unknown value")
-        elif key == "status" and value not in _TASK_STATUS:
-            raise ValueError(f"{where}.status: unknown value")
-    shapes.check_tree(dict(was), path=where, restore=True)
+        elif key not in top:
+            raise ValueError(f"{where}: holds a field undo may not restore")
+    fields = {key: shapes.RESTORED_FIELDS[key] for key in top}
+    shapes.check_fields(dict(was), fields, path=where, restore=True)
 
 
 _EXPANDED_KEYS = {
@@ -424,7 +421,7 @@ def _check_op_body(op: Mapping[str, Any], where: str) -> None:
     """The parts of an op that are the same expanded and written."""
     name, kind = op.get("op"), op.get("kind")
     if (name, kind) not in REVERSALS and (name, kind) not in _NO_REVERSAL:
-        raise ValueError(f"{where}: {name!r} on {kind!r} is not an op a receipt holds")
+        raise ValueError(f"{where} is not an op a receipt holds")
     if name == "read_state":
         shapes.check_bool(op["was"], f"{where}.was")
         shapes.check_bool(op["set"], f"{where}.set")
@@ -443,26 +440,28 @@ def _check_op_body(op: Mapping[str, Any], where: str) -> None:
         if "snapshot" in op:
             if not isinstance(op["snapshot"], Mapping):
                 raise ValueError(f"{where}.snapshot: must be an object")
-            shapes.check_tree(dict(op["snapshot"]), path=f"{where}.snapshot", restore=True)
+            shapes.check_fields(
+                dict(op["snapshot"]), shapes.SNAPSHOT_FIELDS, path=f"{where}.snapshot", restore=True
+            )
     elif name == "updated":
         _check_was(kind, op["was"], f"{where}.was")
         shapes.check_etag(op["etag_after"], f"{where}.etag_after")
 
 
-def _check_keys(op: Mapping[str, Any], keys: set[str], where: str) -> None:
+def _check_keys(op: Mapping[str, Any], fields: set[str], where: str) -> None:
     have = set(op)
     if op.get("op") == "created":
         have.discard("snapshot")
-    if have != keys:
-        raise ValueError(f"{where}: has the wrong fields for {op.get('op')!r}")
+    if have != fields:
+        raise ValueError(f"{where} has the wrong fields for its op")
 
 
 def check_op(op: Mapping[str, Any]) -> None:
     """An expanded op (full ids), as a run records it; ``ValueError`` if it is off shape."""
-    keys = _EXPANDED_KEYS.get(op.get("op"))  # type: ignore[arg-type]
-    if keys is None:
-        raise ValueError(f"unknown op {op.get('op')!r}")
-    _check_keys(op, keys, "op")
+    fields = _EXPANDED_KEYS.get(op.get("op"))  # type: ignore[arg-type]
+    if fields is None:
+        raise ValueError("unknown op")
+    _check_keys(op, fields, "op")
     shapes.check_id(op["id"], "op.id")
     for key in _FOLDER_KEYS:
         if key in op:
@@ -474,13 +473,35 @@ def _written_keys(name: str) -> set[str]:
     return (_EXPANDED_KEYS[name] - {"id"}) | {"i"}
 
 
-def validate_receipt(receipt: object, *, account: str) -> dict:
+@dataclass(frozen=True)
+class VerifiedReceipt:
+    """A receipt whose seal verified under this process's key: the only kind undo plans
+    from. Made only by ``validate_receipt``."""
+
+    data: dict
+
+
+def _seal_verifies(receipt: Mapping[str, Any]) -> bool:
+    seal = receipt.get("seal")
+    if not isinstance(seal, str) or len(seal) != 43:
+        return False
+    try:
+        tag = base64.urlsafe_b64decode(seal + "=")
+    except (binascii.Error, ValueError):
+        return False
+    body = {k: v for k, v in receipt.items() if k != "seal"}
+    return keys.PROCESS_KEY.verify(keys.RECEIPT_SEAL, tag, shapes.canonical(body))
+
+
+def validate_receipt(receipt: object, *, account: str) -> VerifiedReceipt:
     """``receipt`` if ``outlook_undo`` may plan from it; otherwise ``ReceiptError``.
 
     Refused: a ``$ref`` object (``ref_literal``: the agent must pass the receipt
-    itself); one made for another sign-in (``receipt_account``); and anything off
-    the shape of §6.1, over 64 KiB, or holding an op or a field §6.2.1 doesn't
-    restore (``receipt_invalid``).
+    itself); one whose seal doesn't verify, because it was changed or made before
+    the server restarted (``receipt_unverified``); one made for another sign-in
+    (``receipt_account``); and anything off the shape of §6.1, over 64 KiB, or
+    holding an op or a field §6.2.1 doesn't restore (``receipt_invalid``). The
+    refusal names the problem in server words and never quotes the receipt.
     """
     if isinstance(receipt, Mapping) and "$ref" in receipt:
         raise ReceiptError("ref_literal")
@@ -492,6 +513,8 @@ def validate_receipt(receipt: object, *, account: str) -> dict:
         raise _invalid("it is not plain JSON") from None
     if size > RECEIPT_MAX_BYTES:
         raise _invalid("it is larger than 64 KiB")
+    if "seal" not in receipt or not _seal_verifies(receipt):
+        raise ReceiptError("receipt_unverified")
     if set(receipt) != _RECEIPT_KEYS:
         raise _invalid("its fields are not a receipt's")
     if receipt["v"] != RECEIPT_VERSION or receipt["v"] is True or receipt["type"] != "receipt":
@@ -503,7 +526,7 @@ def validate_receipt(receipt: object, *, account: str) -> dict:
         _validate_body(receipt)
     except (ValueError, KeyError, TypeError) as error:
         raise _invalid(str(error)) from None
-    return dict(receipt)
+    return VerifiedReceipt(json.loads(shapes.canonical(receipt)))
 
 
 def _validate_body(receipt: Mapping[str, Any]) -> None:
@@ -561,8 +584,15 @@ def _validate_body(receipt: Mapping[str, Any]) -> None:
             shapes.check_id(entry["ref"], f"cannot_undo[{n}].ref")
 
 
-def expand(receipt: Mapping[str, Any]) -> list[dict]:
-    """A validated receipt's ops with full ids and folder ids, in the order done."""
+def _verified(receipt: object) -> dict:
+    if not isinstance(receipt, VerifiedReceipt):
+        raise TypeError("undo plans only from a receipt validate_receipt verified")
+    return receipt.data
+
+
+def expand(verified: VerifiedReceipt) -> list[dict]:
+    """A verified receipt's ops with full ids and folder ids, in the order done."""
+    receipt = _verified(verified)
     prefix, rest = receipt["ids"]["prefix"], receipt["ids"]["rest"]
     folders = receipt["folders"]
     ops = []
@@ -631,11 +661,11 @@ def reverse_op(op: Mapping[str, Any]) -> dict:
     return out
 
 
-def reverse_ops(receipt: Mapping[str, Any]) -> list[dict]:
-    """Every reversal a validated receipt asks for, newest first (§6.2)."""
+def reverse_ops(verified: VerifiedReceipt) -> list[dict]:
+    """Every reversal a verified receipt asks for, newest first (§6.2)."""
     return [
         reverse_op(op)
-        for op in reversed(expand(receipt))
+        for op in reversed(expand(verified))
         if (op["op"], op["kind"]) not in _NO_REVERSAL
     ]
 

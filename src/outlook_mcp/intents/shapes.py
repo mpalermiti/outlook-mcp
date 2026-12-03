@@ -7,16 +7,21 @@ unwired I/O layers). This module holds what both need:
 - **Closed vocabularies:** plan types, event types, roles, actions, ops, kinds.
 - **Scalar checks:** UTC and local times, dates, zones, ids, addresses, etags.
 - **The sub-shapes of §5.3:** ``When``, ``Who``, ``EventRef`` and ``State``.
-- **``check_tree``,** the walk that holds §1.3 for a whole plan or receipt:
+- **``check_fields``,** the walk that holds §1.3 for a whole plan or receipt. It is
+  an **allow-list**: every field a plan, an item or a receipt may hold is named in
+  a schema (``PLAN_FIELDS``, ``ITEM_FIELDS`` and the tables under them, plus what a
+  plan type adds), with the check its value must pass, and a field no schema names
+  is refused. So:
 
-  * free text sits only under ``others_wrote`` (other people's words) or
-    ``agent_wrote`` (the agent's), each key capped; a free-text key anywhere else
-    is refused, so a subject can never sit where an action reads its target;
+  * other people's words, and the agent's, can sit only under ``others_wrote`` or
+    ``agent_wrote``, each key capped: a subject can never sit where an action
+    reads its target, whatever key it hides under;
   * every field that steers an action (ids, addresses, who is notified, whether a
-    response is sent, roles, actions, ops) is checked by type wherever it appears:
-    an id is a Graph id, an address an address, a flag a real bool;
-  * every other string is one line, with no control, format or separator
-    characters; values are JSON only (no floats, tuples or sets).
+    response is sent, roles, actions, ops) has a typed check: an id is a Graph id,
+    an address an address, a flag a real bool;
+  * the few fields that hold the user's own words (a category, a folder path) are
+    one line, with no control, format, separator or unassigned characters; values
+    are JSON only (no floats, tuples or sets).
 """
 
 from __future__ import annotations
@@ -25,12 +30,25 @@ import json
 import re
 import unicodedata
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from outlook_mcp.intents.envelope import OTHERS_WROTE_CAPS, WARNING_CODES, others_wrote, utc
-from outlook_mcp.validation import _known_zone_keys, validate_email, validate_graph_id
+from outlook_mcp.intents.envelope import (
+    OTHERS_WROTE_CAPS,
+    WARNING_CODES,
+    is_domain,
+    others_wrote,
+    utc,
+)
+from outlook_mcp.permissions import VALID_CATEGORIES
+from outlook_mcp.validation import (
+    _known_zone_keys,
+    validate_email,
+    validate_event_key,
+    validate_graph_id,
+)
 
 # ── Vocabularies ──────────────────────────────────────────────────────────
 
@@ -80,6 +98,9 @@ RECEIPT_KINDS = (
     "linked_resource",
     "attachment",
 )
+# Why an item was left out of a plan (§5.1).
+SKIPPED_REASONS = WARNING_CODES | {"over_cap", "clash", "already_so"}
+FLAG_STATUSES = ("notFlagged", "flagged", "complete")
 _ENUMS: dict[str, frozenset[str]] = {
     "role": frozenset(ROLES),
     "action": ACTIONS,
@@ -92,6 +113,12 @@ _ENUMS: dict[str, frozenset[str]] = {
     "availability": frozenset({"no_attendees", "others_unknown"}),
     "show_as": frozenset({"free", "tentative", "busy", "oof", "workingElsewhere"}),
     "classify_as": frozenset({"focused", "other"}),
+    "showAs": frozenset({"free", "tentative", "busy", "oof", "workingElsewhere", "unknown"}),
+    "importance": frozenset({"low", "normal", "high"}),
+    "status": frozenset({"notStarted", "inProgress", "completed", "waitingOnOthers", "deferred"}),
+    "category": frozenset(VALID_CATEGORIES),
+    "reason": frozenset(SKIPPED_REASONS),
+    "type": frozenset(PLAN_TYPES),
 }
 
 # ── Free text (§1.3) ──────────────────────────────────────────────────────
@@ -118,22 +145,18 @@ RESTORE_TEXT_CAPS = {
     "businessAddress": 1_000,
     "otherAddress": 1_000,
 }
-# Keys that only ever hold free text, so they may appear only under `others_wrote`
-# or `agent_wrote`. `name` is the one exception, for a rule's server-made name.
-FREE_TEXT_KEYS = frozenset(
-    set(OTHERS_WROTE_CAPS) | set(AGENT_WROTE_CAPS) | set(RESTORE_TEXT_CAPS) | {"displayName"}
-)
 # Where a rule's name comes from (§5.4): never anyone's words.
 RULE_NAME_RE = re.compile(r"outlook-mcp tidy [0-9]{4}-[0-9]{2}-[0-9]{2} [A-Za-z0-9_-]{6}")
 # Containers whose free text is restore data (undo's `set`/`expect`, a receipt's
 # `was` and `snapshot`), capped by RESTORE_TEXT_CAPS.
 _RESTORE_CONTAINERS = frozenset({"set", "expect", "was", "snapshot"})
 # Characters no plain string may hold: control, format (bidi overrides, zero-width),
-# surrogate, private use, line and paragraph separators.
-_NOT_PLAIN = frozenset({"Cc", "Cf", "Cs", "Co", "Zl", "Zp"})
+# surrogate, private use, unassigned, line and paragraph separators.
+_NOT_PLAIN = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 PLAIN_TEXT_MAX = 1_024
 LIST_MAX = 1_000
 ATTENDEES_AS_READ_MAX = 500
+CALENDAR_ITEMS_MAX = 50
 _KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 
 # ── Scalars ───────────────────────────────────────────────────────────────
@@ -302,7 +325,7 @@ def check_who(value: object, where: str = "who") -> None:
 
 def _check_warning(value: object, where: str) -> None:
     if value not in WARNING_CODES:
-        raise KeyError(f"{where}: {value!r} is not in the closed vocabulary")
+        raise KeyError(f"{where}: is not in the closed vocabulary")
 
 
 def _address_or_who(value: object, where: str) -> None:
@@ -383,7 +406,7 @@ def check_event_ref(value: object, where: str = "event") -> None:
     _check_list(value["attendees"], f"{where}.attendees", ATTENDEES_AS_READ_MAX, check_address)
     if not isinstance(value["others_wrote"], dict) or set(value["others_wrote"]) - {"subject"}:
         raise _fail(f"{where}.others_wrote", "holds only the subject")
-    check_tree(value, path=where)
+    _check_text_tree("others_wrote", value["others_wrote"], f"{where}.others_wrote", False)
 
 
 _STATE_KEYS = frozenset(
@@ -404,10 +427,55 @@ def check_state(value: object, where: str = "state") -> None:
         check_date(value["recurrence_end"], f"{where}.recurrence_end")
     if "online" in value:
         check_bool(value["online"], f"{where}.online")
-    check_tree(value, path=where)
+    for key in ("start", "end"):
+        if key in value:
+            check_when(value[key], f"{where}.{key}")
+    if "attendees" in value:
+        _check_list(value["attendees"], f"{where}.attendees", ATTENDEES_AS_READ_MAX, check_address)
+    for origin in ("others_wrote", "agent_wrote"):
+        if origin in value:
+            _check_text_tree(origin, value[origin], f"{where}.{origin}", False)
 
 
-# ── The walk (§1.3) ───────────────────────────────────────────────────────
+# ── The walk (§1.3): a schema allow-list ─────────────────────────────────
+
+Check = Callable[[Any, str], Any]
+
+
+@dataclass(frozen=True)
+class Field:
+    """One field a plan, item or receipt may hold: the check its value passes, and for
+    an object (or a list of objects) the fields that object may hold in turn."""
+
+    check: Check
+    children: Mapping[str, Field] | None = None
+
+
+def _object(value: object, where: str) -> None:
+    if not isinstance(value, Mapping):
+        raise _fail(where, "must be an object")
+
+
+def _object_or_none(value: object, where: str) -> None:
+    if value is not None:
+        _object(value, where)
+
+
+def _objects(limit: int) -> Check:
+    def check(value: object, where: str) -> None:
+        _check_list(value, where, limit, _object)
+
+    return check
+
+
+def _none(value: object, where: str) -> None:
+    if value is not None:
+        raise _fail(where, "is not used by any plan type yet")
+
+
+def _int(value: object, where: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or abs(value) > 2**53:
+        raise _fail(where, "must be a whole number")
 
 
 def _id_or_none(value: object, where: str) -> None:
@@ -429,74 +497,266 @@ def _start_or_end(value: object, where: str) -> None:
         check_utc(value, where)
 
 
-def _enum(key: str) -> Callable[[Any, str], None]:
+def _when_or_none(value: object, where: str) -> None:
+    if value is not None:
+        check_when(value, where)
+
+
+def _enum(key: str, *, optional: bool = False) -> Check:
     def check(value: object, where: str) -> None:
+        if optional and value is None:
+            return
         if value not in _ENUMS[key]:
-            raise _fail(where, f"{value!r} is not a known {key}")
+            raise _fail(where, f"is not a known {key}")
 
     return check
 
 
-def _list_of(limit: int, item: Callable[[Any, str], Any]) -> Callable[[Any, str], None]:
+def _list_of(limit: int, item: Check) -> Check:
     def check(value: object, where: str) -> None:
         _check_list(value, where, limit, item)
 
     return check
 
 
-# The fields that steer an action, checked by type wherever they appear.
-STEERING: dict[str, Callable[[Any, str], Any]] = {
-    **dict.fromkeys(
-        (
-            "id",
-            "series_master_id",
-            "calendar_id",
-            "folder_id",
-            "source_folder_id",
-            "from_message_id",
-            "parent",
-            "ref",
-            "from_folder",
-            "to_folder",
-            "move_to_folder",
-        ),
-        _id_or_none,
+def plain_text(limit: int = PLAIN_TEXT_MAX, *, optional: bool = False) -> Check:
+    """A check for a field holding one line of server or user-own text."""
+
+    def check(value: object, where: str) -> None:
+        if optional and value is None:
+            return
+        check_plain(value, where, limit)
+
+    return check
+
+
+def _domain(value: object, where: str) -> None:
+    if not isinstance(value, str) or not is_domain(value):
+        raise _fail(where, "must be a domain")
+
+
+def _rule_name(value: object, where: str) -> None:
+    if not isinstance(value, str) or not RULE_NAME_RE.fullmatch(value):
+        raise _fail(where, "must be the server's rule name")
+
+
+def _header_name(value: object, where: str) -> None:
+    if value != "List-Unsubscribe":
+        raise _fail(where, "must be List-Unsubscribe")
+
+
+def _event_key(value: object, where: str) -> None:
+    if value is None:
+        return
+    if not isinstance(value, str):
+        raise _fail(where, "must be an event key")
+    try:
+        validate_event_key(value)
+    except ValueError:
+        raise _fail(where, "must be an event key") from None
+
+
+def check_flag(value: object, where: str = "flag") -> None:
+    """A follow-up flag as a receipt records it: ``{status, start, due}``."""
+    if not isinstance(value, Mapping) or set(value) != {"status", "start", "due"}:
+        raise _fail(where, "a flag is {status, start, due}")
+    if value["status"] not in FLAG_STATUSES:
+        raise _fail(f"{where}.status", "is not a flag status")
+    for key in ("start", "due"):
+        if value[key] is not None:
+            check_when(value[key], f"{where}.{key}")
+
+
+def _flag_or_none(value: object, where: str) -> None:
+    if value is not None:
+        check_flag(value, where)
+
+
+def _exactly_one_of(*names: str) -> Check:
+    def check(value: object, where: str) -> None:
+        _object(value, where)
+        if len(value) != 1 or next(iter(value)) not in names:  # type: ignore[arg-type]
+            raise _fail(where, f"must hold exactly one of {', '.join(names)}")
+
+    return check
+
+
+def _one_of_or_none(*names: str) -> Check:
+    def check(value: object, where: str) -> None:
+        if value is not None:
+            _exactly_one_of(*names)(value, where)
+
+    return check
+
+
+_IDS = Field(_list_of(LIST_MAX, check_id))
+_ADDRESSES = Field(_list_of(ATTENDEES_AS_READ_MAX, check_address))
+_CATEGORY_NAMES = Field(_list_of(25, plain_text(255)))
+_SPAN = {"start": Field(_start_or_end), "end": Field(_start_or_end)}
+_SPAN_WITH_ID = {**_SPAN, "id": Field(check_id)}
+
+# A rule or override, as tidy plans it and a receipt's `snapshot` records it (§5.4).
+CONDITION_FIELDS = {
+    "from_addresses": Field(_list_of(10, check_address)),
+    "sender_contains": Field(_list_of(5, _domain)),
+    "header_contains": Field(_list_of(1, _header_name)),
+}
+ACTION_FIELDS = {
+    "move_to_folder": Field(check_id),
+    "delete": Field(check_bool),
+    "mark_as_read": Field(check_bool),
+    "assign_categories": _CATEGORY_NAMES,
+}
+RULE_FIELDS = {
+    "name": Field(_rule_name),
+    "conditions": Field(_object, CONDITION_FIELDS),
+    "actions": Field(_object, ACTION_FIELDS),
+    "deletes": Field(check_bool),
+}
+OVERRIDE_FIELDS = {
+    "address": Field(check_address),
+    "classify_as": Field(_enum("classify_as")),
+    "was": Field(_enum("classify_as", optional=True)),
+}
+SNAPSHOT_FIELDS = {
+    "name": Field(_rule_name),
+    "conditions": Field(_object, CONDITION_FIELDS),
+    "actions": Field(_object, ACTION_FIELDS),
+    "address": Field(check_address),
+    "classify_as": Field(_enum("classify_as")),
+    "was": Field(_enum("classify_as", optional=True)),
+}
+# §6.2.1: what an undo writes back (`set`), what it expects to find (`expect`), and
+# what it read live (`live`). Free text sits under others_wrote, at restore caps.
+RESTORED_FIELDS = {
+    "isRead": Field(check_bool),
+    "categories": _CATEGORY_NAMES,
+    "flag": Field(_flag_or_none),
+    "classify_as": Field(_enum("classify_as")),
+    "start": Field(_when_or_none),
+    "end": Field(_when_or_none),
+    "showAs": Field(_enum("showAs")),
+    "importance": Field(_enum("importance")),
+    "status": Field(_enum("status")),
+    "dueDateTime": Field(_when_or_none),
+}
+EXPECT_FIELDS = {
+    "folder": Field(check_id),
+    "isRead": Field(check_bool),
+    "categories": _CATEGORY_NAMES,
+    "flag": Field(_flag_or_none),
+    "is_draft": Field(check_bool),
+    "etag": Field(_etag_or_none),
+    "attendees": _ADDRESSES,
+    "snapshot": Field(_object, SNAPSHOT_FIELDS),
+    "classify_as": Field(_enum("classify_as", optional=True)),
+}
+LIVE_FIELDS = {
+    "etag": Field(_etag_or_none),
+    "last_modified": Field(check_utc),
+    "is_organizer": Field(check_bool),
+    "calendar_owner_is_user": Field(check_bool),
+    "attendees": _ADDRESSES,
+}
+SCHEDULE_FIELDS = {
+    "start": Field(check_when),
+    "end": Field(check_when),
+    "online": Field(check_bool),
+    "recurrence": Field(_none),
+    "show_as": Field(_enum("show_as")),
+    "key": Field(_event_key),
+}
+
+# Every field an item of any plan type may hold (§5.4, §6.2.1). A plan type adds its
+# own (`PlanKind.item_fields`); nothing else is allowed.
+ITEM_FIELDS: dict[str, Field] = {
+    "op": Field(_enum("op")),
+    "kind": Field(_enum("kind")),
+    "id": Field(check_id),
+    "parent": Field(_id_or_none),
+    "calendar_id": Field(_id_or_none),
+    "own_calendar": Field(check_bool),
+    "event": Field(check_event_ref),
+    "existing": Field(check_event_ref),
+    "fields": Field(_object, SCHEDULE_FIELDS),
+    "attendees": Field(_list_of(ATTENDEES_AS_READ_MAX, _address_or_who)),
+    "attendees_added": Field(_list_of(ATTENDEES_AS_READ_MAX, check_who)),
+    "attendees_removed": _ADDRESSES,
+    "notify": _ADDRESSES,
+    "send_response": Field(check_bool),
+    "role": Field(_enum("role")),
+    "action": Field(_enum("action")),
+    "answer": Field(_enum("answer")),
+    "organizer": Field(check_who),
+    "scope": Field(_enum("scope")),
+    "before": Field(check_state),
+    "after": Field(check_state),
+    "proposed": Field(_object_or_none, _SPAN),
+    "move_to": Field(_object, _SPAN),
+    "marker": Field(check_marker),
+    "from_message_id": Field(_id_or_none),
+    "availability": Field(_enum("availability")),
+    "conflicts": Field(_objects(CALENDAR_ITEMS_MAX), _SPAN_WITH_ID),
+    "clashes_with": Field(_objects(CALENDAR_ITEMS_MAX), _SPAN_WITH_ID),
+    "from_folder": Field(check_id),
+    "to_folder": Field(check_id),
+    "set": Field(_object, RESTORED_FIELDS),
+    "expect": Field(_object, EXPECT_FIELDS),
+    "live": Field(_object, LIVE_FIELDS),
+}
+NEED_FIELDS = {
+    "category": Field(_enum("category")),
+    "doing": Field(plain_text(120, optional=True)),
+    "emails": Field(check_bool),
+}
+SKIPPED_FIELDS = {"ref": Field(check_id), "reason": Field(_enum("reason"))}
+
+
+def _plan_id(value: object, where: str) -> None:
+    if not is_plan_id(value):
+        raise _fail(where, "must be a plan id")
+
+
+def _plan_id_or_none(value: object, where: str) -> None:
+    if value is not None:
+        _plan_id(value, where)
+
+
+UNDO_RECEIPT_FIELDS = {
+    "run": Field(_plan_id_or_none),
+    "from_tool": Field(plain_text(64)),
+    "made": Field(check_utc),
+}
+
+
+# Every field a plan may hold at the top (§5.1, §5.4). A plan type adds its own
+# (`PlanKind.fields`). `says` is checked by says.check_says, apart from the walk.
+PLAN_FIELDS: dict[str, Field] = {
+    "plan_id": Field(_plan_id),
+    "route": Field(_enum("route")),
+    "type": Field(_enum("type")),
+    "made": Field(check_utc),
+    "expires": Field(check_utc),
+    "account": Field(plain_text(320)),
+    "needs": Field(_objects(20), NEED_FIELDS),
+    "zone": Field(check_zone),
+    "items": Field(_objects(LIST_MAX), ITEM_FIELDS),
+    "skipped": Field(_objects(50), SKIPPED_FIELDS),
+    "ids": _IDS,
+    "action": Field(_enum("action")),
+    "source_folder_id": Field(check_id),
+    "as_of": Field(check_utc),
+    "from_now_on": Field(
+        _one_of_or_none("rule", "override"),
+        {"rule": Field(_object, RULE_FIELDS), "override": Field(_object, OVERRIDE_FIELDS)},
     ),
-    "ids": _list_of(LIST_MAX, check_id),
-    "address": check_address,
-    **dict.fromkeys(
-        ("notify", "attendees_removed", "from_addresses"),
-        _list_of(ATTENDEES_AS_READ_MAX, check_address),
-    ),
-    "attendees": _list_of(ATTENDEES_AS_READ_MAX, _address_or_who),
-    "attendees_added": _list_of(ATTENDEES_AS_READ_MAX, check_who),
-    "organizer": check_who,
-    "warnings": _list_of(20, _check_warning),
-    **dict.fromkeys(
-        (
-            "send_response",
-            "own_calendar",
-            "is_organizer",
-            "calendar_owner_is_user",
-            "known",
-            "is_cancelled",
-        ),
-        check_bool,
-    ),
-    **{key: _enum(key) for key in _ENUMS},
-    "etag": _etag_or_none,
-    "etag_after": _etag_or_none,
-    "marker": check_marker,
-    "event": check_event_ref,
-    "existing": check_event_ref,
-    "before": check_state,
-    "after": check_state,
-    "start": _start_or_end,
-    "end": _start_or_end,
-    **dict.fromkeys(("utc", "made", "expires", "as_of", "received"), check_utc),
-    "local": check_local,
-    "date": check_date,
-    "zone": check_zone,
+    "window": Field(_object, _SPAN),
+    "how": Field(_enum("how")),
+    "move_to": Field(_object, _SPAN),
+    "answer": Field(_enum("answer")),
+    "unless_clash": Field(check_bool),
+    "send_response": Field(check_bool),
+    "receipt": Field(_object, UNDO_RECEIPT_FIELDS),
 }
 
 
@@ -536,38 +796,39 @@ def _check_text_tree(origin: str, value: object, where: str, restore: bool) -> N
         _check_text_value(text, f"{where}.{key}", [caps[key]])
 
 
-def check_tree(node: object, *, path: str = "plan", restore: bool = False) -> None:
-    """Hold §1.3 over ``node`` and everything under it (see the module docstring)."""
-    if isinstance(node, dict):
-        for key, value in node.items():
-            where = f"{path}.{key}"
-            if not isinstance(key, str) or not _KEY_RE.fullmatch(key):
-                raise _fail(path, "has a key that is not a plain name")
-            if key in ("others_wrote", "agent_wrote"):
-                _check_text_tree(key, value, where, restore)
-                continue
-            if key in FREE_TEXT_KEYS and not (
-                key == "name" and isinstance(value, str) and RULE_NAME_RE.fullmatch(value)
-            ):
-                raise _fail(where, "free text belongs under others_wrote or agent_wrote")
-            check = STEERING.get(key)
-            if check is not None:
-                check(value, where)
-            check_tree(value, path=where, restore=restore or key in _RESTORE_CONTAINERS)
-    elif isinstance(node, list):
-        if len(node) > LIST_MAX:
-            raise _fail(path, f"holds more than {LIST_MAX} entries")
-        for n, value in enumerate(node):
-            check_tree(value, path=f"{path}[{n}]", restore=restore)
-    elif isinstance(node, str):
-        check_plain(node, path)
-    elif isinstance(node, bool) or node is None:
-        return
-    elif isinstance(node, int):
-        if abs(node) > 2**53:
-            raise _fail(path, "is out of range")
-    else:
-        raise TypeError(f"{path}: {type(node).__name__} is not plain JSON")
+def check_fields(
+    node: object,
+    fields: Mapping[str, Field],
+    *,
+    path: str = "plan",
+    restore: bool = False,
+) -> None:
+    """Hold §1.3 over ``node`` against its schema (see the module docstring).
+
+    Each key must be one ``fields`` names, or ``others_wrote``/``agent_wrote``; its
+    value must pass the field's check; an object (or each object in a list) is walked
+    against the field's children. ``restore`` marks undo's restore data, whose free
+    text keeps its full length.
+    """
+    _object(node, path)
+    for key, value in node.items():  # type: ignore[union-attr]
+        where = f"{path}.{key}"
+        if not isinstance(key, str) or not _KEY_RE.fullmatch(key):
+            raise _fail(path, "has a key that is not a plain name")
+        if key in ("others_wrote", "agent_wrote"):
+            _check_text_tree(key, value, where, restore)
+            continue
+        field = fields.get(key)
+        if field is None:
+            raise _fail(where, "is not a field this may hold")
+        field.check(value, where)
+        if field.children is None:
+            continue
+        nested = restore or key in _RESTORE_CONTAINERS
+        for n, child in enumerate(value if isinstance(value, list) else [value]):
+            if isinstance(child, Mapping):
+                spot = f"{where}[{n}]" if isinstance(value, list) else where
+                check_fields(child, field.children, path=spot, restore=nested)
 
 
 def canonical(value: Mapping[str, Any]) -> bytes:

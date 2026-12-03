@@ -39,7 +39,7 @@ _PLAN_MACHINERY = (
 )
 ALLOWED: dict[str, str] = {
     f"{PACKAGE}.intents.{name}": _PLAN_MACHINERY
-    for name in ("plans", "store", "says", "shapes", "receipts", "preconditions")
+    for name in ("plans", "store", "says", "shapes", "receipts", "preconditions", "keys")
 }
 
 

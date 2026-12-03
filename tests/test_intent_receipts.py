@@ -175,9 +175,12 @@ def test_a_receipt_for_another_account_is_refused():
 
 
 def _corrupt(path_and_change):
+    """A receipt changed and then sealed again, as only this server could: what is left
+    to refuse it is its shape."""
     [receipt] = _receipt()
     receipt = copy.deepcopy(receipt)
     path_and_change(receipt)
+    receipt["seal"] = receipts._seal(receipt)
     return receipt
 
 
@@ -252,6 +255,14 @@ def test_a_receipt_off_its_shape_is_refused(change):
     with pytest.raises(ReceiptError) as refused:
         validate_receipt(_corrupt(change), account=ACCOUNT)
     assert refused.value.code == "receipt_invalid"
+
+
+def test_a_changed_receipt_that_is_not_sealed_again_is_unverified():
+    [receipt] = _receipt()
+    receipt["ops"][0]["to"] = "f0"
+    with pytest.raises(ReceiptError) as refused:
+        validate_receipt(receipt, account=ACCOUNT)
+    assert refused.value.code == "receipt_unverified"
 
 
 def test_the_refusal_never_quotes_the_receipt():

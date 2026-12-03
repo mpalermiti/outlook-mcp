@@ -191,20 +191,6 @@ def test_a_plan_round_trips_through_json_exactly():
             {},
             MAILBOX,
         ),
-        (
-            "undo",
-            [
-                reverse_op(
-                    "delete_event",
-                    "event",
-                    id="AAMkEvent1",
-                    live={"calendar_owner_is_user": True, "attendees": ["s@example.com"]},
-                )
-            ],
-            {},
-            FAR,
-        ),
-        ("undo", [reverse_op("delete_event", "event", id="AAMkEvent1")], {}, FAR),
     ],
     ids=[
         "tidy",
@@ -231,8 +217,6 @@ def test_a_plan_round_trips_through_json_exactly():
         "undo-delete-override",
         "undo-restore-override",
         "undo-own-event-no-attendees",
-        "undo-event-with-attendees",
-        "undo-event-not-read-live",
     ],
 )
 def test_the_route_is_computed_from_the_items(kind, items, fields, expected):

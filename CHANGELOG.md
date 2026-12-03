@@ -7,7 +7,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Changed (preview)
-- Intent tools: the groundwork for acting on plans, offline only, with no new tools yet. A plan is held by the server for 15 minutes and sealed with a key that lives only in the running process; carrying one out takes its id and the exact summary the person approved, recomputed from the stored plan, and refuses anything else, the wrong act tool, or live state that would now reach someone. Also undo receipts, and the summary rules from the approval-prompt check (at most 10 lines of 70 characters).
+- Intent tools: the groundwork for acting on plans, offline only, with no new tools yet. A plan is held by the server for 15 minutes and sealed with a key that lives only in the running process; carrying one out takes its id and the exact summary the person approved, recomputed from the stored plan, and refuses anything else, the wrong act tool, or live state that would now reach someone. Also undo receipts, sealed with the same in-memory key, so an undo works until the server restarts; after that the changes are reversed by hand. And the summary rules from the approval-prompt check (at most 10 lines of 70 characters).
 
 ## [1.35.1] — 2026-11-29
 

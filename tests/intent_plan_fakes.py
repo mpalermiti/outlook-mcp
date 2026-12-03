@@ -168,9 +168,13 @@ def summarize(plan: dict) -> list[str]:
     return lines[: plans.SAYS_MAX_LINES]
 
 
+def check(plan: dict) -> None:
+    """The stand-in for a plan type's own strict check: the shared checks only."""
+
+
 def register_kinds(monkeypatch) -> None:
     for kind in plans.PLAN_TYPES:
-        monkeypatch.setitem(plans.KINDS, kind, plans.PlanKind(summarize=summarize))
+        monkeypatch.setitem(plans.KINDS, kind, plans.PlanKind(summarize=summarize, check=check))
 
 
 def make(

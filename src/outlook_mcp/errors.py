@@ -445,6 +445,10 @@ _PLAN_REFUSALS: dict[str, tuple[str, str | None]] = {
     ),
 }
 PLAN_REFUSAL_CODES = frozenset(_PLAN_REFUSALS)
+# A refusal of a plan an earlier call carried out in part must not say nothing was done.
+_NOTHING_DONE = "Nothing was done."
+_PARTLY_DONE = "This call did nothing more; an earlier call carried out part of this plan."
+_PARTLY_ACTION = "Check what was already done before making a new plan."
 
 
 class PlanRefusedError(OutlookMCPError):
@@ -453,21 +457,29 @@ class PlanRefusedError(OutlookMCPError):
     ``code`` is one of ``PLAN_REFUSAL_CODES``; ``fields`` fill its template. A code
     outside the table, or a missing field, is a bug and raises at once rather than
     sending the model a blank. Field values are sanitized and cut: they are server-made,
-    but a ``says`` line carries one subject in its «…» slot.
+    but a ``says`` line carries one subject in its «…» slot. ``partly`` is for a plan an
+    earlier call carried out in part: its refusal never says nothing was done.
     """
 
-    def __init__(self, code: str, **fields: object):
+    def __init__(self, code: str, *, partly: bool = False, **fields: object):
         from outlook_mcp.validation import sanitize_output
 
         if code not in _PLAN_REFUSALS:
             raise ValueError(f"unknown plan refusal {code!r}")
         message, action = _PLAN_REFUSALS[code]
         shown = {name: sanitize_output(str(value))[:600] for name, value in fields.items()}
-        super().__init__(
-            code,
-            message.format_map(shown),
-            action.format_map(shown) if action else None,
-        )
+        message = message.format_map(shown)
+        action = action.format_map(shown) if action else None
+        if partly:
+            message = message.replace(_NOTHING_DONE, _PARTLY_DONE)
+            action = f"{_PARTLY_ACTION} {action}" if action else _PARTLY_ACTION
+        self.fields = fields
+        self.partly = partly
+        super().__init__(code, message, action)
+
+    def again(self, *, partly: bool) -> PlanRefusedError:
+        """The same refusal, for a plan an earlier call may have carried out in part."""
+        return PlanRefusedError(self.code, partly=partly or self.partly, **self.fields)
 
 
 _RECEIPT_REFUSALS: dict[str, tuple[str, str | None]] = {
@@ -482,6 +494,13 @@ _RECEIPT_REFUSALS: dict[str, tuple[str, str | None]] = {
     "receipt_account": (
         "This receipt was made for a different sign-in. Nothing was planned.",
         None,
+    ),
+    # Receipts are sealed with a key drawn when the server starts (intent contracts §6.1).
+    "receipt_unverified": (
+        "This receipt can't be verified. Nothing was planned. Either the server has "
+        "restarted since it made the receipt (undo works only until the server restarts), "
+        "or the receipt was changed.",
+        "Tell the person; the changes it lists can still be reversed by hand.",
     ),
 }
 

@@ -40,7 +40,7 @@ from mcp.server.mcpserver import MCPServer
 from outlook_mcp import http_transport
 from outlook_mcp.errors import PlanRefusedError
 from outlook_mcp.http_transport import HttpSettings
-from outlook_mcp.intents import plans, receipts, store
+from outlook_mcp.intents import keys, plans, receipts, store
 from outlook_mcp.intents.store import PlanStore, Replay, item_result
 from tests.intent_plan_fakes import (
     ACCOUNT,
@@ -174,9 +174,9 @@ def test_a_plan_from_another_process_is_unknown_here(act):
         import json
         from datetime import datetime, timezone
         from outlook_mcp.intents import plans, store
-        from tests.intent_plan_fakes import clear_item, make, summarize
+        from tests.intent_plan_fakes import check, clear_item, make, summarize
         for kind in plans.PLAN_TYPES:
-            plans.KINDS[kind] = plans.PlanKind(summarize=summarize)
+            plans.KINDS[kind] = plans.PlanKind(summarize=summarize, check=check)
         made = datetime.now(timezone.utc).replace(microsecond=0)
         preview = store.STORE.issue(make("clear_time", [clear_item()], made=made))
         print(json.dumps({"plan_id": preview["plan_id"], "says": preview["says"]}))
@@ -196,10 +196,13 @@ def test_a_plan_from_another_process_is_unknown_here(act):
 
 def test_a_forked_child_draws_a_new_key_and_starts_empty(plan_store, clock):
     preview = _issue(plan_store, clock)
-    old_seal = plan_store._sealer.seal("x" * 22, b"plan")
+    old_seal = plan_store._sealer.mac(keys.PLAN_SEAL, b"plan")
+    old_receipt_seal = keys.PROCESS_KEY.mac(keys.RECEIPT_SEAL, b"receipt")
     store._after_fork_in_child()
+    keys._after_fork_in_child()
     assert len(plan_store) == 0
-    assert plan_store._sealer.seal("x" * 22, b"plan") != old_seal
+    assert plan_store._sealer.mac(keys.PLAN_SEAL, b"plan") != old_seal
+    assert keys.PROCESS_KEY.mac(keys.RECEIPT_SEAL, b"receipt") != old_receipt_seal
     _refused("plan_unknown", Act(plan_store), preview["plan_id"], preview["says"])
 
 
@@ -256,16 +259,21 @@ def test_the_seal_is_checked_in_constant_time(plan_store, clock, act, monkeypatc
         calls.append((len(a), len(b)))
         return real(a, b)
 
-    monkeypatch.setattr(store.hmac, "compare_digest", spy)
+    monkeypatch.setattr(keys.hmac, "compare_digest", spy)
     preview = _issue(plan_store, clock)
     act(preview["plan_id"], preview["says"])
     assert calls == [(32, 32)]
-    tree = ast.parse((SRC / "intents" / "store.py").read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Compare):
-            names = {n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)}
-            names |= {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
-            assert not names & {"mac", "_key"}, ast.unparse(node)
+    for module in ("store.py", "keys.py", "receipts.py"):
+        tree = ast.parse((SRC / "intents" / module).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            # A comparison of a secret's value; a length check reveals nothing.
+            is_length = isinstance(node.left, ast.Call) if isinstance(node, ast.Compare) else 1
+            if isinstance(node, ast.Compare) and not (
+                is_length and ast.unparse(node.left).startswith("len(")
+            ):
+                names = {n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)}
+                names |= {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+                assert not names & {"mac", "_key", "tag", "seal"}, ast.unparse(node)
 
 
 def test_what_a_caller_does_to_a_decoded_plan_never_reaches_the_store(plan_store, clock):
@@ -425,7 +433,9 @@ def test_the_summary_is_recomputed_not_read_from_the_store(plan_store, clock, ac
     def drifted(plan):
         return ["clear_time: something else"]
 
-    monkeypatch.setitem(plans.KINDS, "clear_time", plans.PlanKind(summarize=drifted))
+    monkeypatch.setitem(
+        plans.KINDS, "clear_time", plans.PlanKind(summarize=drifted, check=lambda plan: None)
+    )
     # The stored says no longer matches what the server computes: refused even for
     # the stored lines, and for the new ones.
     _refused("plan_integrity", act, preview["plan_id"], preview["says"])
@@ -630,8 +640,9 @@ def test_no_result_log_or_refusal_carries_the_key_or_a_seal(plan_store, clock, a
     assert not any(preview["plan_id"] in r.getMessage() for r in caplog.records)
 
 
-def test_the_store_never_writes_prints_or_logs_its_secrets():
-    source = (SRC / "intents" / "store.py").read_text(encoding="utf-8")
+@pytest.mark.parametrize("module", ["store.py", "keys.py", "receipts.py"])
+def test_the_store_never_writes_prints_or_logs_its_secrets(module):
+    source = (SRC / "intents" / module).read_text(encoding="utf-8")
     tree = ast.parse(source)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -649,7 +660,8 @@ def test_the_store_never_writes_prints_or_logs_its_secrets():
 def test_two_stores_never_share_a_key(clock):
     a, b = PlanStore(clock=clock), PlanStore(clock=clock)
     assert a._sealer._key != b._sealer._key
-    assert a._sealer.seal("x" * 22, b"same") != b._sealer.seal("x" * 22, b"same")
+    assert a._sealer.mac(keys.PLAN_SEAL, b"same") != b._sealer.mac(keys.PLAN_SEAL, b"same")
+    assert store.STORE._sealer is keys.PROCESS_KEY
 
 
 # ── One store per process, shared across stateless HTTP requests ──────────
