@@ -191,12 +191,35 @@ def as_shown(text: str, what: str) -> str:
     return shown
 
 
+_EMOJI_PART_CODES = ("U+FE0E", "U+FE0F", "U+200D", "U+20E3", *(f"U+1F3F{c}" for c in "BCDEF"))
+
+
+def _unknown(char: str) -> bool:
+    """A code point this Python's Unicode table doesn't know yet: unassigned, and not a
+    noncharacter (which no version will assign)."""
+    code = ord(char)
+    nonchar = 0xFDD0 <= code <= 0xFDEF or code & 0xFFFE == 0xFFFE
+    return unicodedata.category(char) == "Cn" and not nonchar
+
+
 def _unshowable(text: str, what: str) -> str:
     named = unshowable(text) or ["characters the summary would change"]
     listing = ", ".join(named[:5]) + (f" and {len(named) - 5} more" if len(named) > 5 else "")
     hint = ""
-    if any(code.startswith(("U+FE0E", "U+FE0F", "U+200D")) for code in named):
-        hint = " A variation selector or zero-width joiner is kept only inside an emoji."
+    if any(code.startswith(_EMOJI_PART_CODES) for code in named):
+        hint = (
+            " A variation selector, skin tone, keycap mark or zero-width joiner is kept only "
+            "inside an emoji, which holds at most three joiners."
+        )
+    # Round 3, F3: an emoji newer than this Python's Unicode table can't be told from
+    # an unassigned code point, so the summary can't vouch for how it is drawn.
+    unknown = [f"U+{ord(c):04X}" for c in dict.fromkeys(text) if _unknown(c)]
+    if unknown:
+        hint += (
+            f" This server's Unicode table (Unicode {unicodedata.unidata_version}) doesn't "
+            f"know {', '.join(unknown[:5])} yet, so it can't tell how "
+            f"{'it is' if len(unknown) == 1 else 'they are'} drawn."
+        )
     return (
         f"{what} holds {listing}, which the summary can't show as written. Write it "
         f"without {'it' if len(named) == 1 else 'them'}.{hint}"
@@ -459,6 +482,17 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
 TOO_LONG = (
     "This plan needs more lines than one approval shows, and a summary never hides what a "
     "plan does. Plan fewer changes at once: leave out the place, the note or show_as."
+)
+# Review of #299, round 3, F5: a plan of one event can't hold fewer items.
+TOO_LARGE = (
+    "The note makes this plan larger than the 64 KiB one plan may hold, so nothing was "
+    "planned. Shorten body (an emoji takes four bytes, most letters one or two), or leave "
+    "it out and add the note in Outlook."
+)
+# Round 3, F4: why a title given on a change made no "Rename it" line.
+TITLE_KEPT = (
+    "Taken as the event's own title: it differs only in what the summary doesn't show, so "
+    "the event isn't renamed. To change only that, rename it in Outlook."
 )
 
 
@@ -838,6 +872,8 @@ async def plan_schedule(
         "people": addresses,
         "queries": queries,
     }
+    if existing and not renames(item) and existing["others_wrote"].get("subject") != subject:
+        understood["title"] = TITLE_KEPT
     conflict_items = [
         {
             "id": c["id"],
@@ -863,9 +899,15 @@ async def plan_schedule(
 
     if existing_row is not None:
         _check_undoable(existing_row, item)
-    plan = plans.make_plan(
-        "schedule", plan_id=plan_id, account=account, zone=zone, made=moment, items=[item]
-    )
+    try:
+        plan = plans.make_plan(
+            "schedule", plan_id=plan_id, account=account, zone=zone, made=moment, items=[item]
+        )
+    except PlanRefusedError as error:
+        # One event can't be split into fewer items: the note is what fills it (F5).
+        if error.code != "plan_too_large" or note is None:
+            raise
+        raise ValueError(TOO_LARGE) from None
     blocked = plans.blocked_for(config, plan)
     if blocked is not None:
         preview = plans.review_only(plan, blocked)

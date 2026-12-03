@@ -23,14 +23,17 @@ character (a stack of them is drawn over the lines around it) and none to start,
 whitespace collapsed, NFC to a fixed point, and cut to fit. Nothing parses the slot:
 it only lets the person see *which* dinner.
 
-**Emoji** (review of #299, round 2, N2). Three invisible characters are part of what a
-person sees when they sit inside an emoji, so the slot keeps them there and nowhere
-else (``joins_emoji``): a variation selector right after an emoji (an airplane and
-U+FE0F), U+FE0F in a keycap (1, U+FE0F, U+20E3), and a zero-width joiner between two
-emoji (man, U+200D, woman, U+200D, girl: a family). A cut never splits
-such a sequence, and each part is measured as if drawn alone (a selector as one more
-column, a joiner as one, a regional indicator as two), so a terminal that doesn't join
-them still fits the line.
+**Emoji** (review of #299, rounds 2 and 3). Some characters mean nothing alone but are
+part of what a person sees inside an emoji, so the slot keeps them there and nowhere
+else (``joins_emoji``): a variation selector or a skin tone right after an emoji (an
+airplane and U+FE0F), a keycap (1, U+FE0F, U+20E3), and a zero-width joiner between two
+emoji (man, U+200D, woman, U+200D, girl: a family), at most three in one emoji, the most
+any has. An emoji is one of Unicode's (``_EMOJI_RANGES``), not any symbol, so a circled
+letter joins nothing. So bounded, one emoji is at most 19 columns wide. A cut falls
+between whole emoji, or, when even the first piece is wider than the slot, inside it,
+so the slot always shows how the text starts. Each part is measured as if drawn alone
+(a selector as one more column, a joiner as one, a regional indicator as two), so a
+terminal that doesn't join them still fits the line.
 
 **Right-to-left subjects.** A Hebrew or Arabic subject needs no format character to
 reorder a line: under the bidi algorithm, digits and punctuation right after it join
@@ -48,6 +51,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from bisect import bisect_right
 from collections.abc import Iterable
 from itertools import zip_longest
 
@@ -96,10 +100,39 @@ _SELECTORS = ("\ufe0e", "\ufe0f")  # text style, emoji style
 _EMOJI_STYLE = "\ufe0f"
 _KEYCAP = "\u20e3"
 _KEYCAP_BASES = frozenset("0123456789#*")
-# Emoji that aren't "other symbols" (So): ‼ ⁉ 〰 〽.
-_EMOJI_PUNCTUATION = frozenset("‼⁉〰〽")
 _SKIN_TONES = frozenset(chr(c) for c in range(0x1F3FB, 0x1F400))
 _REGIONAL_INDICATORS = range(0x1F1E6, 0x1F200)
+# What the slot keeps only inside an emoji (``joins_emoji``).
+_EMOJI_PARTS = frozenset({ZWJ, *_SELECTORS, _KEYCAP, *_SKIN_TONES})
+# The joiners one emoji may hold: the family of four and the kiss have three (round 3, F1).
+MAX_JOINERS = 3
+# How much of the text before a character ``joins_emoji`` needs: back to the third
+# joiner of an emoji, each part at most an emoji and its selector or skin tone.
+_CONTEXT = 10
+# The emoji a selector, skin tone or joiner may attach to (round 3, F2): Unicode's
+# emoji (emoji-data.txt, Emoji=Yes), by whole block where nearly all are and one by one
+# elsewhere, so a circled or squared letter is never one, Ⓜ apart, which Unicode lists.
+# The keycap bases (0-9 # *), the regional indicators and the skin tones are emoji too,
+# but only in their own sequences. A code point this Python's Unicode table doesn't
+# know is none (F3): what it draws can't be told.
+_EMOJI_RANGES = (
+    (0x00A9, 0x00A9), (0x00AE, 0x00AE), (0x203C, 0x203C), (0x2049, 0x2049),  # © ® ‼ ⁉
+    (0x2122, 0x2122), (0x2139, 0x2139), (0x2194, 0x2199), (0x21A9, 0x21AA),  # ™ ℹ ↔ ↩
+    (0x231A, 0x231B), (0x2328, 0x2328), (0x23CF, 0x23CF), (0x23E9, 0x23F3),  # ⌚ ⌨ ⏏ ⏩
+    (0x23F8, 0x23FA), (0x24C2, 0x24C2), (0x25AA, 0x25AB), (0x25B6, 0x25B6),  # ⏸ Ⓜ ▪ ▶
+    (0x25C0, 0x25C0), (0x25FB, 0x25FE),  # ◀ ◻
+    (0x2600, 0x27BF),  # Miscellaneous Symbols and Dingbats, whole: ☀ ☎ ✈ ❤
+    (0x2934, 0x2935), (0x2B05, 0x2B07), (0x2B1B, 0x2B1C), (0x2B50, 0x2B50),  # ⤴ ⬅ ⬛ ⭐
+    (0x2B55, 0x2B55), (0x3030, 0x3030), (0x303D, 0x303D), (0x3297, 0x3297),  # ⭕ 〰 〽 ㊗
+    (0x3299, 0x3299), (0x1F004, 0x1F004), (0x1F0CF, 0x1F0CF),  # ㊙, a mahjong tile, a joker
+    (0x1F170, 0x1F171), (0x1F17E, 0x1F17F), (0x1F18E, 0x1F18E),  # the A, B, O, P, AB buttons
+    (0x1F191, 0x1F19A), (0x1F201, 0x1F202), (0x1F21A, 0x1F21A), (0x1F22F, 0x1F22F),  # CL to VS,
+    (0x1F232, 0x1F23A), (0x1F250, 0x1F251),  # and the squared ideographs that are emoji
+    (0x1F300, 0x1F3FA), (0x1F400, 0x1F64F),  # pictographs and faces, the skin tones apart
+    (0x1F680, 0x1F6FF), (0x1F7E0, 0x1F7FF),  # transport and map; coloured circles, squares
+    (0x1F900, 0x1F9FF), (0x1FA70, 0x1FAFF),  # supplemental pictographs, and extended-A
+)  # fmt: skip
+_EMOJI_STARTS = tuple(first for first, _ in _EMOJI_RANGES)
 
 
 def _is_mark(char: str) -> bool:
@@ -111,35 +144,62 @@ def _is_latin_letter(char: str) -> bool:
 
 
 def _is_emoji(char: str) -> bool:
-    """An emoji a selector or joiner may attach to: a visible "other symbol" or one of
-    the four punctuation emoji. Deliberately broad in what it calls an emoji; what it
-    lets through is one selector after it, or a joiner between two."""
-    if len(char) != 1 or char in _INVISIBLE:
+    """Whether ``char`` is an emoji a selector, skin tone or joiner may attach to: in
+    ``_EMOJI_RANGES``, known to this Python's Unicode table, and neither invisible nor
+    a bracket the slot takes out."""
+    if len(char) != 1 or char in _INVISIBLE or char in _SLOT_LOOKALIKES:
         return False
-    return unicodedata.category(char) == "So" or char in _EMOJI_PUNCTUATION
+    if unicodedata.category(char) == "Cn":
+        return False
+    found = bisect_right(_EMOJI_STARTS, ord(char)) - 1
+    return found >= 0 and ord(char) <= _EMOJI_RANGES[found][1]
+
+
+def _joiners_before(before: str) -> int:
+    """How many joiners the emoji that ``before`` ends with holds, counted up to
+    ``MAX_JOINERS``: walking back over emoji, each with its selector or skin tone, and
+    the joiners between them."""
+    count, end = 0, len(before)
+    while count < MAX_JOINERS:
+        if end and (before[end - 1] in _SELECTORS or before[end - 1] in _SKIN_TONES):
+            end -= 1
+        if not end or not _is_emoji(before[end - 1]):
+            break
+        end -= 1
+        if not end or before[end - 1] != ZWJ:
+            break
+        count, end = count + 1, end - 1
+    return count
 
 
 def joins_emoji(before: str, char: str, after: str) -> bool:
-    """Whether ``char`` is part of an emoji sequence, given the text ``before`` it (its
-    last two characters are enough) and ``after`` it (the next one):
+    """Whether ``char`` is part of an emoji, given the text ``before`` it (its last
+    ``_CONTEXT`` characters are enough) and ``after`` it (the next one):
 
     - a variation selector, U+FE0E or U+FE0F, right after an emoji: one only;
-    - U+FE0F between a keycap base (0-9, # or *) and the keycap mark U+20E3;
-    - a zero-width joiner, U+200D, between two emoji: after an emoji, a
-      skin tone or an emoji's U+FE0F, and before an emoji.
+    - a skin tone right after an emoji: one only;
+    - a keycap: U+FE0F between a keycap base (0-9, # or *) and the keycap mark U+20E3,
+      and U+20E3 right after the base or that U+FE0F;
+    - a zero-width joiner, U+200D, between two emoji: after an emoji, or an emoji's
+      U+FE0F or skin tone, and before an emoji; at most ``MAX_JOINERS`` in one emoji.
 
-    Anything else, a lone joiner between letters included, is not."""
+    Anything else, a joiner between letters or a skin tone after one included, is not
+    (review of #299, rounds 2 and 3)."""
     last = before[-1:]
     if char in _SELECTORS:
         if _is_emoji(last):
             return True
         return char == _EMOJI_STYLE and last in _KEYCAP_BASES and after[:1] == _KEYCAP
+    if char in _SKIN_TONES:
+        return _is_emoji(last)
+    if char == _KEYCAP:
+        return last in _KEYCAP_BASES or (last == _EMOJI_STYLE and before[-2:-1] in _KEYCAP_BASES)
     if char == ZWJ:
-        if not _is_emoji(after[:1]):
+        if not _is_emoji(after[:1]) or _joiners_before(before) >= MAX_JOINERS:
             return False
-        if _is_emoji(last) or last in _SKIN_TONES:
+        if _is_emoji(last):
             return True
-        return last == _EMOJI_STYLE and _is_emoji(before[-2:-1])
+        return (last == _EMOJI_STYLE or last in _SKIN_TONES) and _is_emoji(before[-2:-1])
     return False
 
 
@@ -164,29 +224,50 @@ def display_width(text: str) -> int:
 
 def _clusters(text: str) -> list[str]:
     """``text`` in pieces a cut never splits: a character with the marks and selectors
-    on it, a skin tone with its emoji, and emoji a zero-width joiner joins."""
+    on it, a skin tone with its emoji, emoji a zero-width joiner joins, and the two
+    regional indicators of a flag. Cleaned text bounds each (round 3, F1)."""
     pieces: list[str] = []
     for char in text:
+        last = pieces[-1] if pieces else ""
         attached = _is_mark(char) or char == ZWJ or char in _SKIN_TONES
-        if pieces and (attached or pieces[-1].endswith(ZWJ)):
+        flag = len(last) == 1 and ord(last) in _REGIONAL_INDICATORS
+        flag = flag and ord(char) in _REGIONAL_INDICATORS
+        if pieces and (attached or flag or last.endswith(ZWJ)):
             pieces[-1] += char
         else:
             pieces.append(char)
     return pieces
 
 
-def _cut(text: str, width: int) -> str:
-    """``text`` cut to ``width`` columns, ending in ``…`` when anything was cut. It cuts
-    between whole pieces (``_clusters``), so an emoji sequence is kept or left out whole."""
-    if display_width(text) <= width:
-        return text
+def _fitting(pieces: Iterable[str], room: int) -> list[str]:
+    """The first of ``pieces`` that fit ``room`` columns together."""
     kept, used = [], 0
-    for piece in _clusters(text):
+    for piece in pieces:
         step = display_width(piece)
-        if used + step > width - 1:
+        if used + step > room:
             break
         kept.append(piece)
         used += step
+    return kept
+
+
+def _cut(text: str, width: int) -> str:
+    """``text`` cut to ``width`` columns, ending in ``…`` when anything was cut.
+
+    It cuts between whole pieces (``_clusters``), so an emoji is kept or left out
+    whole. When even the first piece is wider than that, it cuts inside it, a character
+    at a time, as it did before emoji were kept (round 3, F1): the slot always shows
+    how the text starts, never "«…»" alone. A joiner or keycap selector left at the end,
+    which would join or cap nothing, is dropped."""
+    if display_width(text) <= width:
+        return text
+    kept = _fitting(_clusters(text), width - 1)
+    if not kept:
+        kept = _fitting(text, width - 1)
+        while kept and kept[-1] in _EMOJI_PARTS:
+            if joins_emoji("".join(kept[-_CONTEXT - 1 : -1]), kept[-1], "…"):
+                break
+            kept.pop()
     return "".join(kept) + "…"
 
 
@@ -198,8 +279,9 @@ def _clean(text: str, dropped: list[str] | None = None) -> str:
     chars = unicodedata.normalize("NFC", text)
     for n, char in enumerate(chars):
         category = unicodedata.category(char)
-        if category in _DROPPED_CATEGORIES or char in _SLOT_LOOKALIKES or char in _INVISIBLE:
-            if not joins_emoji("".join(kept[-2:]), char, chars[n + 1 : n + 2]):
+        hidden = category in _DROPPED_CATEGORIES or char in _SLOT_LOOKALIKES or char in _INVISIBLE
+        if hidden or char in _EMOJI_PARTS:
+            if not joins_emoji("".join(kept[-_CONTEXT:]), char, chars[n + 1 : n + 2]):
                 if dropped is not None:
                     dropped.append(char)
                 continue
@@ -344,8 +426,12 @@ def _check_line(line: object, number: int) -> str:
         raise ValueError(f"says line {number} is not NFC")
     for n, char in enumerate(line):
         hidden = unicodedata.category(char) in _DROPPED_CATEGORIES or char in _INVISIBLE
-        if hidden and not joins_emoji(line[max(0, n - 2) : n], char, line[n + 1 : n + 2]):
-            raise ValueError(f"says line {number} carries a control, format or invisible character")
+        before = line[max(0, n - _CONTEXT) : n]
+        if (hidden or char in _EMOJI_PARTS) and not joins_emoji(before, char, line[n + 1 : n + 2]):
+            raise ValueError(
+                f"says line {number} carries a control, format or invisible character, or "
+                "part of an emoji outside one"
+            )
     if display_width(line) > SAYS_MAX_WIDTH:
         raise ValueError(f"says line {number} is wider than {SAYS_MAX_WIDTH} columns")
     if not _is_latin_letter(line[0]):

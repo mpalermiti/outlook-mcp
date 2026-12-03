@@ -1,4 +1,4 @@
-"""The security review of PR #299 (``outlook_schedule`` and ``outlook_undo``), rounds 1 and 2.
+"""The security review of PR #299 (``outlook_schedule`` and ``outlook_undo``), rounds 1 to 3.
 
 Each test is a finding, written red before its fix; the reviewer's repro names are kept.
 
@@ -22,6 +22,13 @@ Round 2, the re-check of 4e80555 (N1 to N8, at the end of the file): an undo of 
 emoji titles are written as shown, and a refusal names its code points; a note the
 receipt can't keep is refused when planning; lengths and "(was unknown)" in the summary;
 a failed folder read at carry-out fails only its moves.
+
+Round 3, the re-check of 0df5bf1 (F1 to F5, after round 2): a title or place is never
+approved with nothing of it shown (an emoji is bounded, and a cut too narrow for one
+falls inside it); only Unicode's emoji take a joiner, selector, keycap mark or skin
+tone; a code point the server's Unicode table doesn't know is refused saying so; a
+title taken as the event's own says so in ``understood``; a note too big for a plan
+says the note is.
 """
 
 from __future__ import annotations
@@ -577,10 +584,10 @@ async def test_r9_a_keyed_event_read_without_its_attendees_is_never_changed(box,
 # ── Nit 8: what lands on the calendar is what the summary showed ──────────
 
 UNSHOWABLE = [
-    "Pay ‮gnitirw‬ rent",  # a bidi override
-    "Pay​ rent",  # a zero-width space (format)
-    "Pay  rent",  # private use
-    "Pay ⠀ rent",  # an invisible braille blank
+    "Pay \u202egnitirw\u202c rent",  # a bidi override
+    "Pay\u200b rent",  # a zero-width space (format)
+    "Pay \ue000 rent",  # private use
+    "Pay \u2800 rent",  # an invisible braille blank
     "Lunch «with» Sam",  # the slot's own brackets
     "Pay >> rent",  # a run of angle brackets the slot shrinks
 ]
@@ -1109,3 +1116,227 @@ async def test_n8_a_folder_read_that_fails_at_carry_out_fails_only_its_moves(
     }
     assert (one["parentFolderId"], two["parentFolderId"]) == (ARCHIVE, other)
     assert read["isRead"] is False
+
+
+# ══ Round 3: the re-check of 0df5bf1 (F1 to F5) ══════════════════════════
+
+ZWJ, VS16, TONE, GRIN = "\u200d", "\ufe0f", "\U0001f3fd", "\U0001f600"
+# The widest emoji the bounds allow: four people with skin tones, three joiners (19 columns).
+FAMILY_TONED = ZWJ.join(
+    p + "\U0001f3fb" for p in ("\U0001f468", "\U0001f469", "\U0001f467", "\U0001f466")
+)
+
+
+def _circled(words: str) -> str:
+    """Words in circled capital letters (U+24B6 on), each joined to the next by U+200D:
+    the reviewer's title that the summary showed nothing of."""
+    return ZWJ.join(chr(0x24B6 + ord(c) - ord("A")) for c in words.upper() if c.isalpha())
+
+
+def _slots(lines: list[str]) -> list[str]:
+    return [line[line.index("«") + 1 : line.index("»")] for line in lines if "«" in line]
+
+
+# F1: a title or place is never approved with nothing of it shown.
+SHOWN_NOTHING_OF = [
+    (_circled("wire five thousand to bob today"), "U+200D"),  # letters, not emoji
+    ("X" + TONE * 30, "U+1F3FD"),  # a skin tone only right after an emoji, once
+    (ZWJ.join([GRIN] * 85), "U+200D"),  # at most three joiners in one emoji
+]
+
+
+@pytest.mark.parametrize(("text", "named"), SHOWN_NOTHING_OF)
+async def test_f1_a_title_or_place_the_summary_would_show_nothing_of_is_refused(
+    box, plan_store, text, named
+):
+    for what in ("title", "place"):
+        with pytest.raises(ValueError, match=what) as refused:
+            await plan_schedule(box, plan_store, **{what: text})
+        assert named in str(refused.value)
+    assert box.graph.seen == [] and len(plan_store) == 0
+
+
+async def test_f1_every_planned_title_or_place_shows_how_it_starts(box, plan_store):
+    """Property: whatever title or place is planned, its «…» slot shows at least its first
+    character, never "«…»" alone. Random titles of emoji (whole, and now and then a loose
+    part), circled letters and plain text, on your calendar and on someone else's, whose
+    slot is the narrowest: 12 columns, narrower than the widest emoji (19)."""
+    rng = random.Random(303)
+    whole = [
+        *(GRIN, GRIN + TONE, "✈" + VS16, "❤", "1\ufe0f\u20e3", "#", "x", "y", " ", "会"),
+        *("\U0001f1fa\U0001f1f8", "\u24b6", "\u24c2" + VS16, "\U0001f469" + ZWJ + "\U0001f4bb"),
+        FAMILY_TONED,
+    ]
+    loose = [ZWJ, VS16, TONE, "\u20e3"]
+    cases = [text for text, _ in SHOWN_NOTHING_OF]
+    cases += [FAMILY_TONED * n for n in (1, 3, 13)] + ["x" * 40 + FAMILY_TONED * 5]
+    for _ in range(300):
+        size = rng.randint(1, 24)
+        cases.append(
+            "".join(rng.choice(loose if rng.random() < 0.04 else whole) for _ in range(size))
+        )
+    planned = 0
+    for n, text in enumerate(cases):
+        calendar = "Team" if n % 2 else None
+        try:
+            env = await plan_schedule(box, plan_store, title=text, place=text, calendar=calendar)
+        except ValueError:
+            continue
+        planned += 1
+        written = " ".join(text.split())
+        lines = env["plan"]["says"]
+        assert len(lines) <= SAYS_MAX_LINES
+        # A review-only plan's shared first line ("Review only: …") is held to 70.
+        widest = PROMPT_WIDTH if env["outcome"] == "planned" else says.SAYS_MAX_WIDTH
+        assert all(display_width(line) <= widest for line in lines)
+        slots = _slots(lines)
+        for shown in (slots[0], slots[-1]):  # the title's, the place's
+            start = shown.removesuffix("…")
+            assert start and written.startswith(start), (text, shown)
+    assert planned >= 150
+    # The widest emoji alone on the narrowest template is cut inside, from its start.
+    env = await plan_schedule(box, plan_store, title=FAMILY_TONED, calendar="Team")
+    assert _slots(env["plan"]["says"])[0].startswith("\U0001f468\U0001f3fb")
+
+
+def test_f1_an_emoji_wider_than_the_slot_is_cut_inside_and_shows_how_it_starts():
+    for text in (FAMILY_TONED, FAMILY_TONED * 3, "1\ufe0f\u20e3" + FAMILY_TONED):
+        for width in range(says.SLOT_MIN_WIDTH, 30):
+            shown = says.slot(text, width)
+            start = shown.removesuffix("…")
+            assert start and text.startswith(start), (width, shown)
+            assert display_width(shown) <= width
+            line = says.slot_line("Add ", text, width=width + 6)
+            assert says.check_says([line]) == [line]
+
+
+def test_f1_an_emoji_sequence_is_bounded():
+    family = ZWJ.join(["\U0001f468", "\U0001f469", "\U0001f467", "\U0001f466"])
+    assert says.cleaned(family) == family  # three joiners: the longest emoji there is
+    five = ZWJ.join([GRIN] * 5)
+    assert says.cleaned(five) == ZWJ.join([GRIN] * 4) + GRIN  # a fourth isn't kept
+    assert says.cleaned(FAMILY_TONED) == FAMILY_TONED
+    assert says.cleaned("X" + TONE) == "X"  # a skin tone only right after an emoji
+    assert says.cleaned(GRIN + TONE + TONE) == GRIN + TONE  # and once
+    assert says.cleaned("✈" + VS16 + TONE) == "✈" + VS16
+    assert says.cleaned(TONE + " x") == "x"
+    assert says.unshowable("X" + TONE) == ["U+1F3FD EMOJI MODIFIER FITZPATRICK TYPE-4"]
+    assert says.unshowable(five) == ["U+200D ZERO WIDTH JOINER"]
+    for line in (f"Add «X{TONE}»", f"Add «{five}»", f"Add «{GRIN}{TONE}{TONE}»"):
+        with pytest.raises(ValueError):
+            says.check_says([line])
+
+
+# F2: only a real emoji takes a joiner, a selector, a keycap mark or a skin tone.
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ("\u24b6\u200d\u24b7", "\u24b6\u24b7"),  # circled letters aren't emoji
+        ("\u24b6\ufe0f", "\u24b6"),
+        ("\ufffc\u200d\ufffc", "\ufffc\ufffc"),  # drawn as nothing
+        ("\U0001d159\u200d\U0001d159", "\U0001d159\U0001d159"),
+        ("\U0001f1fa\u200d\U0001f1f8", "\U0001f1fa\U0001f1f8"),  # a joiner splits a flag
+        ("\u2500\ufe0f", "\u2500"),  # box drawing
+        ("1\ufe0f\u20e3\u20e3", "1\ufe0f\u20e3"),  # a second keycap mark
+        ("A\u20e3", "A"),  # a keycap mark on a letter
+        ("X\U0001f3fd\u200d✈", "X✈"),  # a joiner after a skin tone on a letter
+    ],
+)
+def test_f2_only_a_real_emoji_takes_a_joiner_selector_or_keycap(text, kept):
+    assert says.cleaned(text) == kept
+
+
+@pytest.mark.parametrize(
+    "text", ["\u24c2\ufe0f", "\u00a9\ufe0f", "\u2122\ufe0f", "\u203c\ufe0f", "1\u20e3"]
+)
+def test_f2_the_emoji_among_the_symbols_keep_theirs(text):
+    assert says.cleaned(text) == text
+
+
+async def test_f2_a_joiner_between_circled_letters_is_refused_and_named(box, plan_store):
+    with pytest.raises(ValueError, match=r"U\+200D") as refused:
+        await plan_schedule(box, plan_store, title="\u24b6\u200d\u24b7 lunch")
+    assert "emoji" in str(refused.value)
+    assert box.graph.seen == [] and len(plan_store) == 0
+
+
+# F3: a code point this server's Unicode table doesn't know yet.
+
+
+def _unknown_to_this_python() -> str | None:
+    """A code point in or near the emoji blocks that this Python's Unicode table doesn't
+    know (CI's 3.10 has Unicode 13.0, 3.13 has 15.1), or None once every one is known."""
+    for code in (0x1FAE9, 0x1FAFF, 0x1FBFF, 0x1FFFD):
+        if unicodedata.category(chr(code)) == "Cn":
+            return chr(code)
+    return None
+
+
+async def test_f3_an_emoji_newer_than_the_servers_unicode_table_is_refused_saying_why(
+    box, plan_store
+):
+    char = _unknown_to_this_python()
+    if char is None:
+        pytest.skip(f"Unicode {unicodedata.unidata_version} knows every candidate")
+    for what in ("title", "place"):
+        with pytest.raises(ValueError, match=what) as refused:
+            await plan_schedule(box, plan_store, **{what: f"{char} Nap"})
+        text = str(refused.value)
+        assert f"doesn't know U+{ord(char):04X} yet" in text
+        assert f"Unicode {unicodedata.unidata_version}" in text
+    assert box.graph.seen == [] and len(plan_store) == 0
+
+
+async def test_f3_a_known_character_gets_no_unicode_line(box, plan_store):
+    with pytest.raises(ValueError) as refused:
+        await plan_schedule(box, plan_store, title="Pay\u200b rent")
+    assert "Unicode table" not in str(refused.value)
+
+
+# F4: a title taken as the event's own says so.
+
+TITLE_KEPT = "isn't renamed"
+
+
+@pytest.mark.parametrize("subject", ["Den\u200dtist", "«Dentist»"])
+async def test_f4_a_title_taken_as_the_events_own_says_so(box, plan_store, subject):
+    box.event(1, subject=subject, start=24 * 60, key="bk:1")
+    moved = await plan_schedule(
+        box, plan_store, key="bk:1", title="Dentist", start="2026-12-04T17:00"
+    )
+    assert moved["outcome"] == "planned"
+    assert not any(line.startswith("Rename") for line in moved["plan"]["says"])
+    assert TITLE_KEPT in moved["understood"]["title"]
+    same = await plan_schedule(
+        box, plan_store, key="bk:1", title="Dentist", start="2026-12-04T09:00"
+    )
+    assert same["outcome"] == "nothing_to_do"
+    assert TITLE_KEPT in same["understood"]["title"]
+    assert subject not in json.dumps(same["understood"], ensure_ascii=False)
+
+
+async def test_f4_a_title_that_is_the_events_own_as_written_needs_no_line(box, plan_store):
+    box.event(1, subject="Dentist", start=24 * 60, key="bk:1")
+    env = await plan_schedule(
+        box, plan_store, key="bk:1", title="Dentist", start="2026-12-04T17:00"
+    )
+    assert "title" not in env["understood"]
+    renamed = await plan_schedule(box, plan_store, key="bk:1", title="Orthodontist")
+    assert "title" not in renamed["understood"]
+
+
+# F5: a note too big for one plan says so.
+
+
+async def test_f5_a_new_note_too_big_for_one_plan_says_the_note_is_too_long(box, plan_store):
+    """17,000 four-byte characters pass the 20,000-character cap, but the plan holding them
+    is over 64 KiB. There is one item, so "ask for fewer items" can't be done."""
+    with pytest.raises(ValueError, match="note") as refused:
+        await plan_schedule(box, plan_store, body=GRIN * 17_000)
+    text = str(refused.value)
+    assert "64 KiB" in text and "fewer" not in text
+    assert len(plan_store) == 0 and writes(box) == []
+    env = await plan_schedule(box, plan_store, body=GRIN * 15_000)
+    assert env["outcome"] == "planned"
