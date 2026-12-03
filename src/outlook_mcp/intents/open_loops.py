@@ -9,7 +9,9 @@ The data is a look-back window (14 days unless given) of Sent Items (L1), the
 Inbox (L2) and the Archive (L3). Flagged letters older than the window are added
 when no reply came (§8.2: F1 and the F2 reply checks, L4 and L5). Unknown senders
 of what waits on the owner get a header read (L6): mailing-list and machine mail
-is dropped, and the sender check is shown. ``person`` narrows to conversations a
+is dropped, and the sender check is shown. A conversation with a flagged message
+ranks first and says so, and its flag keeps it even when filed as Other or sent by
+a list (eval-4, H017). ``person`` narrows to conversations a
 person is in (the light path, L7); ``words`` to the conversations a search finds
 (L8), reading the latest message of those outside the window (L9). 38 requests at
 most, under a ceiling of 40.
@@ -42,7 +44,7 @@ from outlook_mcp.intents.envelope import (
 )
 from outlook_mcp.intents.flags import (
     Flags,
-    flag_reasons,
+    flag_due,
     flagged_mail,
     is_flagged,
     reply_checks,
@@ -102,12 +104,13 @@ SENT_SELECT_PLAIN = (
     "parentFolderId,subject,bodyPreview"
 )
 SENT_SELECT = SENT_SELECT_PLAIN + ",microsoft.graph.eventMessage/meetingMessageType"
-# L2 and L3's list, plus `parentFolderId`.
+# L2 and L3's list, plus `parentFolderId`, and `flag`: a conversation with a flagged
+# message ranks first and says so (eval-4, H017).
 RECEIVED_SELECT = (
     "id,conversationId,from,toRecipients,ccRecipients,receivedDateTime,"
-    "inferenceClassification,importance,subject,bodyPreview,parentFolderId"
+    "inferenceClassification,importance,subject,bodyPreview,parentFolderId,flag"
 )
-LATEST_SELECT = RECEIVED_SELECT + ",sentDateTime,flag,isDraft"
+LATEST_SELECT = RECEIVED_SELECT + ",sentDateTime,isDraft"
 SEARCH_SELECT = "id,conversationId"
 NOT_COVERED = ["rule_filed_folders", "junk", "older_than_window_unless_flagged_or_searched"]
 _OFFSET = re.compile(r"^-?(\d{1,5})([mhdw])$", re.IGNORECASE)
@@ -545,7 +548,7 @@ async def _waiting_on_me(
     of the waits shown carry no sender check (``senders_not_checked``)."""
     notes = {} if notes is None else notes
     me = core.table.me
-    found: list[tuple[_Mail, str]] = []
+    found: list[tuple[_Mail, str, dict | None]] = []
     for conversation, mails in core.conversations.items():
         latest = _latest(mails)
         if latest is None or latest.mine or not keep(conversation, mails):
@@ -560,33 +563,46 @@ async def _waiting_on_me(
             or (latest.at is not None and lookup.now - latest.at < waited)
         ):
             continue
-        if row.get("inferenceClassification") == "other":
+        flag_row = _conversation_flag(mails)
+        # Mail filed as Other, and list or machine mail below, is left out because
+        # nobody waits on it; the owner's flag says something does (H017).
+        if row.get("inferenceClassification") == "other" and flag_row is None:
             notes["filed_as_other"] = notes.get("filed_as_other", 0) + 1
             continue
-        found.append((latest, line))
+        found.append((latest, line, flag_row))
 
-    def rank(entry: tuple[_Mail, str]) -> tuple:
-        latest, line = entry
+    def rank(entry: tuple[_Mail, str, dict | None]) -> tuple:
+        latest, line, flag_row = entry
         entry_in_table = core.table.get(sender_of(latest.row)[0] or "")
         count = entry_in_table.count if entry_in_table else 0
-        return (0 if line == "to" else 1, -count, latest.at, _conversation_of(latest.row))
+        # Flagged first, due soonest first, so the cap and the size trim reach them
+        # last (H017: flagged waits with a recent latest message fell past the cap).
+        flagged_first = (0, _due_key(flag_row)) if flag_row else (1, 0.0)
+        return (
+            *flagged_first,
+            0 if line == "to" else 1,
+            -count,
+            latest.at,
+            _conversation_of(latest.row),
+        )
 
     found.sort(key=rank)
     # L6: the sender check and the bulk check for the waits shown first, whoever they
     # claim to be from: a spoof of someone the owner writes to ranks high, so it is the
     # one that most needs reading (review C1).
-    top = [latest.row["id"] for latest, _ in found if isinstance(latest.row.get("id"), str)][
+    top = [latest.row["id"] for latest, _, _ in found if isinstance(latest.row.get("id"), str)][
         :HEADER_READS
     ]
     reads = await header_reads(lookup, top)
 
     items = []
-    for latest, line in found:
+    for latest, line, flag_row in found:
         read = reads.get(str(latest.row.get("id")))
-        if read is not None and (read.bulk or read.auto):
+        if read is not None and (read.bulk or read.auto) and flag_row is None:
             continue  # mailing-list or machine mail does not wait on anyone
         address = sender_of(latest.row)[0]
-        reasons = [why("you_are_on_to" if line == "to" else "you_are_on_cc")]
+        reasons = _flag_reasons(flag_row, latest.row, lookup.now)
+        reasons.append(why("you_are_on_to" if line == "to" else "you_are_on_cc"))
         written = written_reason(address, core.table, "window")
         if written is not None:
             reasons.append(written)
@@ -622,6 +638,8 @@ async def _waiting_on_them(
     flagged letters older than the window that no reply followed (§12.3, §8.2)."""
     me = core.table.me
     found: list[tuple[dict, datetime | None]] = []
+    # The flagged message of each conversation listed (H017), by conversation.
+    flagged_in: dict[str, dict] = {}
     for conversation, mails in core.conversations.items():
         latest = _latest(mails)
         if latest is None or not latest.mine or not keep(conversation, mails):
@@ -635,6 +653,9 @@ async def _waiting_on_them(
         if latest.at is not None and lookup.now - latest.at < waited:
             continue
         found.append((latest.row, latest.at))
+        flag_row = _conversation_flag(mails)
+        if flag_row is not None:
+            flagged_in[conversation] = flag_row
 
     # L4, L5: flagged letters older than the window, when no reply followed.
     flags: Flags = await flagged_mail(lookup, fallback_folders=("sentitems",))
@@ -685,11 +706,22 @@ async def _waiting_on_them(
     if unconfirmed:
         notes["replies_unconfirmed"] = unconfirmed
 
+    def flag_of(row: dict) -> dict | None:
+        """A conversation's flag, or an older flagged letter's own."""
+        return flagged_in.get(_conversation_of(row)) or (row if is_flagged(row) else None)
+
     items = []
+    # Flagged first, then oldest first (H017: the cap and the size trim reach the
+    # flagged ones last).
     for row, at in sorted(
-        found, key=lambda pair: (pair[1] or lookup.now, _conversation_of(pair[0]))
+        found,
+        key=lambda pair: (
+            flag_of(pair[0]) is None,
+            pair[1] or lookup.now,
+            _conversation_of(pair[0]),
+        ),
     ):
-        reasons = flag_reasons(row, lookup.now) if is_flagged(row) else []
+        reasons = _flag_reasons(flag_of(row), row, lookup.now)
         waiting_for = recipients_of(row, ("toRecipients",), me) + [
             a
             for a in recipients_of(row, ("ccRecipients",), me)
@@ -710,10 +742,31 @@ async def _waiting_on_them(
 
 
 def _due_key(row: dict) -> float:
-    from outlook_mcp.intents.flags import flag_due
-
     due = flag_due(row)
     return due.timestamp() if due else float("inf")
+
+
+def _conversation_flag(mails: list[_Mail]) -> dict | None:
+    """The conversation's open follow-up: of its messages read, the flagged one due
+    soonest (one without a due date last), or ``None``. A flag on any message counts,
+    not only the latest: the owner flags the message that asked, and the thread moves
+    on (eval-4, H017: three of four flags sat on an earlier message)."""
+    rows = [m.row for m in mails if is_flagged(m.row)]
+    return min(rows, key=_due_key) if rows else None
+
+
+def _flag_reasons(flag_row: dict | None, latest: dict, now: datetime) -> list[dict]:
+    """``flag_overdue`` or ``flag_due`` with the due time, or ``flagged`` when the flag
+    has none; with the flagged message's id when it is not the latest one shown."""
+    if flag_row is None:
+        return []
+    params: dict = {}
+    if flag_row.get("id") != latest.get("id") and isinstance(flag_row.get("id"), str):
+        params["message_id"] = flag_row["id"]
+    due = flag_due(flag_row)
+    if due is None:
+        return [why("flagged", **params)]
+    return [why("flag_overdue" if due < now else "flag_due", due=utc(due), **params)]
 
 
 def _suggestions(sections: list[dict]) -> list[dict]:

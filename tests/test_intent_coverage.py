@@ -46,7 +46,13 @@ def _line(env: dict, loaded: frozenset[str]) -> str:
     assert isinstance(line, str) and 0 < len(line) <= coverage.COVERAGE_MAX
     named = set(re.findall(r"outlook_[a-z_]+", line))
     assert named <= loaded, f"names tools not loaded: {sorted(named - loaded)}"
+    # The field and the line agree (PR 288 review's nit): `partial` exactly when the
+    # status says Incomplete, Trimmed or Partial; never for a section shown to its cap.
+    assert env["partial"] is bool(_GAP_WORDS.search(line)), (env["partial"], line)
     return line
+
+
+_GAP_WORDS = re.compile(r"(?:^|\. |… )(?:Incomplete|Trimmed to fit|Partial:)")
 
 
 def _marker_paths(node, path=()):
@@ -507,6 +513,35 @@ def test_partial_names_its_cause_not_not_covered():
     assert coverage.status(env, coverage.Facts()) == (
         "Partial: 2 replies could not be confirmed (no loaded tool reaches it)."
     )
+
+
+def test_partial_is_true_exactly_when_the_line_says_a_part_is_missing():
+    """The PR 288 review's nit: the line said "Partial" for shown messages whose sender
+    was not checked while the `partial` field stayed false. The rule now: `partial` is
+    true exactly when the status says Incomplete, Trimmed or Partial."""
+    facts = coverage.Facts(rest={"matches": "x"}, proven=True)
+    unchecked = _env(sections=[OK], understood={"senders_not_checked": 2})
+    line = coverage._compose(unchecked, facts)
+    assert "Partial: the sender was not checked on 2 shown messages" in line
+    assert unchecked["partial"] is True
+    bound = _env(sections=[OK])
+    coverage._compose(bound, coverage.Facts(bounds=["mail older than a year"], proven=True))
+    assert bound["partial"] is True
+    cut = _env(sections=[OK])
+    coverage._compose(cut, coverage.Facts(cut="the read stopped early", proven=True))
+    assert cut["partial"] is True
+    # A section listed only to its cap was read whole: shown in part, not partial.
+    shown = _env(sections=[SHORT])
+    assert coverage._compose(shown, facts) == "Shown in part: matches lists 1 of 4 (x)."
+    assert shown["partial"] is False
+    whole = _env(sections=[OK])
+    assert coverage._compose(whole, facts).startswith("Complete:")
+    assert whole["partial"] is False
+    # The other way round: a partial with no words still says Partial, beside other gaps.
+    unnamed = _env(sections=[SHORT], partial=True)
+    line = coverage._compose(unnamed, facts)
+    assert "Partial: part of it was not read (see understood)." in line
+    assert "Shown in part" in line
 
 
 def test_a_tool_that_does_not_vouch_for_its_reads_is_never_whole():

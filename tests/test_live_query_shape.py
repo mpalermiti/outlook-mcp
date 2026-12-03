@@ -347,10 +347,20 @@ async def test_search_cursor_moves_to_the_next_page(real_graph_client, folder):
     )
 
 
+async def _well_known_id(client, name: str) -> str | None:
+    """The id of a well-known folder (one GET), or None when the mailbox has none."""
+    try:
+        folder = await client.me.mail_folders.by_mail_folder_id(name).get()
+    except Exception:  # a mailbox without it: nothing to skip
+        return None
+    return getattr(folder, "id", None)
+
+
 async def test_a_search_graph_cut_short_says_so(real_graph_client):
     """Walk a populated folder's search and compare it with the folder's own count.
 
-    Defaults to the largest folder in the first top-level listing (one GET).
+    Defaults to the largest folder in the first top-level listing (one GET), never
+    Deleted Items or Junk (one GET each, for their ids).
     OUTLOOK_MCP_LIVE_SEARCH_FOLDER selects a name or ID instead, including a
     folder beyond that page. No mailbox writes or fixtures are needed.
 
@@ -374,7 +384,13 @@ async def test_a_search_graph_cut_short_says_so(real_graph_client):
         folder_label = getattr(folder, "display_name", None) or requested
     else:
         listing = await list_folders(client)
-        folders = listing["folders"]
+        # Deleted Items and Junk are never the pick. Deleted Items' `totalItemCount`
+        # counts deleted events, contacts and tasks too, which no mail search returns
+        # (the test account once held 419 of them and no messages), so the key was
+        # wrong there; and Junk is not mail anyone searches. Told apart by id, read
+        # from their well-known names, since display names are localized.
+        skipped = {await _well_known_id(client, name) for name in ("deleteditems", "junkemail")}
+        folders = [f for f in listing["folders"] if f["id"] not in skipped]
         if not folders:
             pytest.skip(
                 "No top-level mail folders; set OUTLOOK_MCP_LIVE_SEARCH_FOLDER to a name or ID"

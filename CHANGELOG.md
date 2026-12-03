@@ -6,6 +6,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+- `outlook_open_loops` (intents preview) lists flagged mail first. A conversation counts as flagged when any message read in it carries a follow-up flag, not only the latest, and its item says so: `flag_due` or `flag_overdue` with the due time, or the new `flagged` reason for a flag with no due date, with the flagged message's id when it is not the latest. Flagged conversations rank first in both directions, so the cap of 25 reaches them last, and a flag keeps a wait that would otherwise be left out as filed under Other or as list mail. Before, "Which emails are flagged and still open?" got 1 of 4 in the project's eval: the window held 37 waits, ranked waiting-longest-first, and the flagged ones had recent replies.
+- Intent answers trimmed to the size cap now remove items with a follow-up flag last.
+
+### Fixed
+- Intent answers: `partial` now agrees with the `coverage` line. It is true exactly when the line says Incomplete, Trimmed or Partial; before, the line could say "Partial" (shown messages whose sender was not checked) while `partial` stayed false.
+- Live tests: the search-limit guard no longer picks Deleted Items or Junk as its default folder. Deleted Items' item count includes deleted events, contacts and tasks, which no mail search returns, so the guard failed there for the wrong reason. `OUTLOOK_MCP_LIVE_SEARCH_FOLDER` still chooses any folder.
+
 ## [1.35.1] — 2026-11-29
 
 A correctness release for the intent tools (the opt-in preview). Intent answers now say whether

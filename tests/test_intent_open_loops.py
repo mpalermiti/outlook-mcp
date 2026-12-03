@@ -727,3 +727,121 @@ async def test_the_window_queries_are_the_contracts(fake):
     assert inbox.params["$select"] == open_loops.RECEIVED_SELECT
     archive = next(s for s in fake.operations if s.path == "/me/mailFolders/archive/messages")
     assert archive.filter == inbox.filter
+
+
+# ── Flagged mail first (eval-4, H017) ─────────────────────────────────────
+# "Which emails are flagged and still open?" got 1 of 4: the window held 37 waits on
+# the owner, ranked waiting-longest-first and capped at 25, so flagged conversations
+# whose newest message was recent fell past the cap, and the size cap then trimmed
+# more. Three of the four flags were on an earlier message in the conversation, and
+# no item said it was flagged at all.
+
+
+def flagged_mailbox(waits: int = 30) -> Mailbox:
+    """``waits`` old unflagged waits on the owner, and three flagged conversations whose
+    newest message is the most recent of all: one flag on an earlier message (due
+    soon), one on the latest (no due date), one filed as Other and from a list."""
+    received_rows = [
+        received(
+            f"w{n}",
+            f"sender{n}@example.net",
+            f"Wait {n}",
+            conversation=f"conv-w{n}",
+            when=f"2026-11-{13 + n % 10:02d}T{n % 24:02d}:00:00Z",
+        )
+        for n in range(waits)
+    ]
+    received_rows += [
+        {
+            **received(
+                "f1", "billing@roof.example", "Invoice", conversation="conv-roof", when=EARLY
+            ),
+            "flag": flagged("2026-11-25"),
+        },
+        received("f2", "chris@roof.example", "Re: Invoice", conversation="conv-roof", when=LATE),
+        {
+            **received("g1", "kenji@tax.example", "Organizer", conversation="conv-tax", when=LATE),
+            "flag": flagged(None),
+        },
+        {
+            **received("h1", "news@list.example", "Renewal", conversation="conv-list", when=LATE),
+            "flag": flagged("2026-12-10"),
+            "inferenceClassification": "other",
+            "internetMessageHeaders": [
+                {"name": "List-Unsubscribe", "value": "<mailto:stop@list.example>"}
+            ],
+        },
+    ]
+    return Mailbox(sent=[], received=received_rows)
+
+
+EARLY = "2026-11-20T09:00:00Z"
+LATE = "2026-11-26T10:00:00Z"
+FLAGGED_CONVERSATIONS = ["conv-roof", "conv-list", "conv-tax"]
+
+
+async def test_flagged_conversations_rank_first_and_survive_the_cap(fake):
+    env = await run(fake, flagged_mailbox(), direction="on_me")
+    on_me = section(env, "waiting_on_me")
+    assert on_me["total"] == 33 and len(on_me["items"]) == 25
+    # Due soonest first (overdue roof, then the list's renewal), then the flag with no
+    # due date; the unflagged waits after them, as ranked before.
+    assert ids_in(env, "waiting_on_me")[:3] == FLAGGED_CONVERSATIONS
+    assert all("flag" not in r["code"] for i in on_me["items"][3:] for r in i["why"])
+
+
+async def test_a_flagged_item_says_so_and_names_an_earlier_flagged_message(fake):
+    env = await run(fake, flagged_mailbox(), direction="on_me")
+    items = {i["id"]: i for i in section(env, "waiting_on_me")["items"]}
+    # The flag is on an earlier message than the latest: its id comes with the reason.
+    assert items["conv-roof"]["last_message_id"] == "f2"
+    assert {"code": "flag_overdue", "due": "2026-11-25T00:00:00Z", "message_id": "f1"} in items[
+        "conv-roof"
+    ]["why"]
+    # On the latest message itself, with no due date.
+    assert {"code": "flagged"} in items["conv-tax"]["why"]
+    assert {"code": "flag_due", "due": "2026-12-10T00:00:00Z"} in items["conv-list"]["why"]
+
+
+async def test_the_owners_flag_keeps_mail_filed_as_other_or_sent_by_a_list(fake):
+    """Focused Inbox's "other" and list or machine mail are left out because nobody waits
+    on them; a flag is the owner's own word that something does."""
+    env = await run(fake, flagged_mailbox(waits=0), direction="on_me")
+    assert "conv-list" in ids_in(env, "waiting_on_me")
+    assert "filed_as_other" not in env["understood"]
+
+
+async def test_the_window_reads_select_the_flag(fake):
+    await run(fake, flagged_mailbox(waits=0), direction="on_me")
+    for path in ("/me/mailFolders/inbox/messages", "/me/mailFolders/archive/messages"):
+        read = next(s for s in fake.operations if s.path == path)
+        assert "flag" in read.params["$select"].split(","), path
+
+
+async def test_flagged_waiting_on_them_comes_first(fake):
+    """A conversation whose latest letter is the owner's, flagged, before older ones."""
+    box = mailbox()
+    box.sent.append(
+        sent("s9", [BOB], "2026-11-25T10:00:00Z", conversation="conv-ask", flag=flagged(None))
+    )
+    env = await run(fake, box, direction="on_them")
+    assert ids_in(env, "waiting_on_them")[:2] == ["conv-lee", "conv-ask"]
+    ask = next(i for i in section(env, "waiting_on_them")["items"] if i["id"] == "conv-ask")
+    assert {"code": "flagged"} in ask["why"]
+
+
+async def test_size_trimming_drops_unflagged_items_before_flagged_ones(fake):
+    from outlook_mcp.intents.envelope import size_of, trim_to_cap
+
+    box = flagged_mailbox()
+    box.sent.append(
+        sent("s9", [BOB], "2026-11-25T10:00:00Z", conversation="conv-ask", flag=flagged(None))
+    )
+    box.sent.append(sent("s8", [PAT], "2026-11-24T10:00:00Z", conversation="conv-pat2"))
+    env = await run(fake, box)
+    # A cap that holds about a third of the answer: both sections lose items.
+    trimmed = trim_to_cap(env, cap=size_of(env) // 3)
+    assert trimmed["trimmed"] is True and trimmed["partial"] is True
+    shown = {i["id"] for s in trimmed["sections"] for i in s["items"]}
+    assert set(FLAGGED_CONVERSATIONS) | {"conv-ask"} <= shown
+    assert "conv-pat2" not in shown
