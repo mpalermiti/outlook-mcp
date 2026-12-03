@@ -367,6 +367,8 @@ def cmd_leftovers(box: Mailbox, args) -> dict:
         ],
         "task_lists": [],
         "tasks": [],
+        # The mail folders a live_write test made (tidy's), at the top or in Deleted Items.
+        "mail_folders": [f.get("displayName") for f in _marked_folders(box, marked)],
     }
     for cal in box.get_all("/me/calendars", {"$select": "id,name"}):
         if marked(cal.get("name")):
@@ -389,6 +391,18 @@ def cmd_leftovers(box: Mailbox, args) -> dict:
     return {"leftovers": found, "total": sum(len(v) for v in found.values())}
 
 
+def _marked_folders(box: Mailbox, marked) -> list[dict]:
+    """Mail folders whose name carries a marker: at the top of the tree, or deleted."""
+    found = []
+    for path in ("/me/mailFolders", "/me/mailFolders/deleteditems/childFolders"):
+        found += [
+            f
+            for f in box.get_all(path, {"$select": "id,displayName", "$top": "100"})
+            if marked(f.get("displayName"))
+        ]
+    return found
+
+
 def cmd_clean(box: Mailbox, args) -> dict:
     """Delete every marked item on this account whose deletion sends nothing.
 
@@ -407,11 +421,24 @@ def cmd_clean(box: Mailbox, args) -> dict:
         if response.status_code != 404:
             response.raise_for_status()
 
-    done = {"messages": 0, "events": 0, "contacts": 0, "tasks": 0, "task_lists": 0}
+    done = {
+        "messages": 0,
+        "events": 0,
+        "contacts": 0,
+        "tasks": 0,
+        "task_lists": 0,
+        "mail_folders": 0,
+    }
     kept: list[str] = []
     for m in box.get_all("/me/messages", {"$select": "id,subject", "$top": "250"}):
         if marked(m.get("subject")):
             done["messages"] += box.permanently_delete(m["id"])
+    for folder in _marked_folders(box, marked):
+        # Its messages carry the marker too and went above; the folder itself last.
+        response = box.http.post(f"/me/mailFolders/{folder['id']}/permanentDelete")
+        if response.status_code not in (200, 204, 404):
+            delete(f"/me/mailFolders/{folder['id']}")
+        done["mail_folders"] += 1
     for cal in box.get_all("/me/calendars", {"$select": "id"}):
         for e in box.get_all(
             f"/me/calendars/{cal['id']}/events",

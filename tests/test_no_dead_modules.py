@@ -31,17 +31,7 @@ ROOTS = {f"{PACKAGE}.cli"}
 
 # Modules that exist for reasons other than being imported. Keep short, with
 # a reason.
-_PLAN_MACHINERY = (
-    "Step 7a's plan machinery (intent contracts §5, §6), built and tested offline "
-    "ahead of the tools that use it: the tidy, schedule and undo plan tools and "
-    "outlook_carry_out import it in the next PRs, and must remove this entry (the "
-    "allowlist test below fails once it is reachable)."
-)
-ALLOWED: dict[str, str] = {
-    f"{PACKAGE}.intents.{name}": _PLAN_MACHINERY
-    # `shapes`, `receipts` and `keys` are reached through the private tools' receipts.
-    for name in ("plans", "store", "says", "preconditions")
-}
+ALLOWED: dict[str, str] = {}
 
 
 def _module_name(path: pathlib.Path) -> str:

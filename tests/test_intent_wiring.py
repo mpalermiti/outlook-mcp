@@ -23,7 +23,7 @@ from types import SimpleNamespace
 import pytest
 from mcp.types import TextContent
 
-from outlook_mcp import auth, server, toolsets
+from outlook_mcp import auth, guidance, server, toolsets
 from outlook_mcp.config import Config
 from outlook_mcp.intents import agenda as intent_agenda
 from outlook_mcp.intents import brief as intent_brief
@@ -137,7 +137,13 @@ def test_classic_intents_is_the_default_plus_the_intent_tools(processes):
     assert {k: v for k, v in both["tools"].items() if k not in INTENT_TOOLS} == default["tools"]
     assert both["immutable_ids"] is True
     assert OTHERS_WROTE_RULE in both["instructions"]
-    assert both["instructions"].startswith(default["instructions"])
+    # The default's text, less the classic rules an intent tool replaces under intents
+    # (the delta polling rule: outlook_catch_up's cursor), then the intent rules.
+    kept = default["instructions"]
+    for rule in guidance.SUPERSEDED_UNDER_INTENTS:
+        assert rule in kept
+        kept = kept.replace(rule, "")
+    assert both["instructions"].startswith(kept)
 
 
 def test_intents_alone_is_the_intent_tools_their_core_and_the_account_tools(processes):

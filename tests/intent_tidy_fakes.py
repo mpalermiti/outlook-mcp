@@ -1,0 +1,224 @@
+"""A small mailbox for ``outlook_tidy`` and ``outlook_carry_out``, over ``FakeGraph``.
+
+Folders and messages are Graph-shaped JSON. The fake answers what the two tools send:
+folder reads and listings (the SDK's included, for ``resolve_folder_id``), message
+listings with the ``$filter`` clauses tidy builds, ``$count``, paging, the Focused
+Inbox overrides, and ``$batch`` moves and PATCHes. A move keeps the message's id, as
+an immutable id does. It proves logic; what Graph does with the queries is the live
+guards' job (``test_live_intent_tidy.py``).
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+
+from tests.intent_fakes import GRAPH, FakeGraph, Seen, addr, error, filtered, ordered, page
+
+ACCOUNT = "owner@example.com"
+ZONE = "America/Los_Angeles"
+NOW = datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc)
+ROOT = "root-id"
+INBOX = "inbox-id"
+ARCHIVE = "archive-id"
+DELETED = "deleted-id"
+RECEIPTS = "receipts-id"
+JUNK = "junk-id"
+OUTBOX = "outbox-id"
+HEBREW_FOLDER = "rtl-id"
+HEBREW = "תיקייה 3"
+
+
+def stamp(days_ago: float) -> str:
+    return (NOW - timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def message(
+    n: int,
+    *,
+    sender: str = "news@example.com",
+    days_ago: float = 30,
+    folder: str = INBOX,
+    read: bool = False,
+    categories: list[str] | None = None,
+    flag: dict | None = None,
+    subject: str | None = None,
+) -> dict:
+    return {
+        "id": f"AAMkMsg{n:03d}",
+        "from": addr(sender),
+        "receivedDateTime": stamp(days_ago - n / 1000),
+        "subject": subject if subject is not None else f"Newsletter {n}",
+        "isRead": read,
+        # Graph returns it whenever it is selected; a row without it counts as asking.
+        "isReadReceiptRequested": False,
+        "categories": list(categories or []),
+        "flag": flag or {"flagStatus": "notFlagged"},
+        "parentFolderId": folder,
+    }
+
+
+_FROM = re.compile(r"^from/emailAddress/address eq '((?:[^']|'')*)'$")
+
+
+def _keep(row: dict, clause: str) -> bool:
+    clause = clause.strip()
+    if clause.startswith("(") and clause.endswith(")"):
+        return any(_keep(row, part) for part in clause[1:-1].split(" or "))
+    if (found := _FROM.match(clause)) is not None:
+        wanted = found.group(1).replace("''", "'")
+        return (row.get("from") or {}).get("emailAddress", {}).get("address", "").lower() == wanted
+    if clause == "isRead eq false":
+        return row.get("isRead") is False
+    if clause == "isRead eq true":
+        return row.get("isRead") is True
+    if clause == "flag/flagStatus eq 'flagged'":
+        return (row.get("flag") or {}).get("flagStatus") == "flagged"
+    if clause.startswith("receivedDateTime"):
+        return bool(filtered([row], clause))
+    raise AssertionError(f"the fake doesn't know the clause {clause!r}")
+
+
+@dataclass
+class TidyMailbox:
+    """Folders, messages and overrides, and the fake that answers for them."""
+
+    messages: list[dict] = field(default_factory=list)
+    overrides: list[dict] = field(default_factory=list)
+    # Sub-request replies to force, by message id: (status, body).
+    force: dict[str, tuple[int, dict]] = field(default_factory=dict)
+    count_supported: bool = True
+    folders: dict[str, dict] = field(
+        default_factory=lambda: {
+            ROOT: {"id": ROOT, "displayName": "Top of Information Store", "parentFolderId": "x"},
+            INBOX: {"id": INBOX, "displayName": "Inbox", "parentFolderId": ROOT},
+            ARCHIVE: {"id": ARCHIVE, "displayName": "Archive", "parentFolderId": ROOT},
+            DELETED: {"id": DELETED, "displayName": "Deleted Items", "parentFolderId": ROOT},
+            RECEIPTS: {"id": RECEIPTS, "displayName": "Receipts", "parentFolderId": INBOX},
+            HEBREW_FOLDER: {"id": HEBREW_FOLDER, "displayName": HEBREW, "parentFolderId": ROOT},
+            JUNK: {"id": JUNK, "displayName": "Junk Email", "parentFolderId": ROOT},
+            OUTBOX: {"id": OUTBOX, "displayName": "Outbox", "parentFolderId": ROOT},
+        }
+    )
+    writes: list[Seen] = field(default_factory=list)
+
+    WELL_KNOWN = {
+        "msgfolderroot": ROOT,
+        "inbox": INBOX,
+        "archive": ARCHIVE,
+        "deleteditems": DELETED,
+        "junkemail": JUNK,
+        "outbox": OUTBOX,
+    }
+
+    def folder_id(self, ref: str) -> str:
+        return self.WELL_KNOWN.get(ref.lower(), ref)
+
+    def by_id(self, message_id: str) -> dict | None:
+        return next((m for m in self.messages if m["id"] == message_id), None)
+
+    def in_folder(self, folder: str) -> list[dict]:
+        return [m for m in self.messages if m["parentFolderId"] == folder]
+
+    def fake(self) -> FakeGraph:
+        graph = FakeGraph()
+        graph.on(r"/me/mailFolders", self._top_level)
+        graph.on(r"/me/mailFolders/([^/]+)/childFolders", self._children)
+        graph.on(r"/me/mailFolders/([^/]+)", self._folder)
+        graph.on(r"/me/mailFolders/([^/]+)/messages", self._list)
+        graph.on(r"/me/inferenceClassification/overrides", lambda s, m: page(self.overrides))
+        graph.on(r"/me/messages/([^/]+)/move", self._move, method="POST")
+        graph.on(r"/me/messages/([^/]+)", self._patch, method="PATCH")
+        return graph
+
+    # ── Folders ─────────────────────────────────────────────────────────
+
+    def _counted(self, folder: dict) -> dict:
+        """A folder as Graph lists it, with its childFolderCount (the name walk reads it)."""
+        children = sum(1 for f in self.folders.values() if f["parentFolderId"] == folder["id"])
+        return {**folder, "childFolderCount": children}
+
+    def _top_level(self, seen: Seen, match) -> dict:
+        return page(
+            [self._counted(f) for f in self.folders.values() if f["parentFolderId"] == ROOT]
+        )
+
+    def _children(self, seen: Seen, match) -> dict:
+        parent = self.folder_id(match.group(1))
+        return page(
+            [self._counted(f) for f in self.folders.values() if f["parentFolderId"] == parent]
+        )
+
+    def _folder(self, seen: Seen, match):
+        folder = self.folders.get(self.folder_id(match.group(1)))
+        return folder if folder else error(404, "ErrorItemNotFound")
+
+    # ── Messages ────────────────────────────────────────────────────────
+
+    def _list(self, seen: Seen, match) -> dict:
+        rows = self.in_folder(self.folder_id(match.group(1)))
+        text = seen.params.get("$filter") or ""
+        for clause in _split_and(text):
+            rows = [r for r in rows if _keep(r, clause)]
+        rows = ordered(rows, seen)
+        top = int(seen.params.get("$top") or 10)
+        start = int(seen.params.get("$skiptoken") or 0)
+        chunk = rows[start : start + top]
+        selected = (seen.params.get("$select") or "").split(",")
+        shown = [{k: v for k, v in r.items() if k in selected or k == "id"} for r in chunk]
+        body: dict = {"value": shown}
+        if seen.params.get("$count") == "true" and self.count_supported:
+            body["@odata.count"] = len(rows)
+        if start + top < len(rows):
+            kept = {k: v for k, v in seen.params.items() if k not in ("$skiptoken",)}
+            from urllib.parse import quote
+
+            query = "&".join(f"{k}={quote(v, safe='')}" for k, v in kept.items())
+            body["@odata.nextLink"] = f"{GRAPH}{seen.path}?$skiptoken={start + top}&{query}"
+        return body
+
+    def _forced(self, message_id: str):
+        return self.force.get(message_id)
+
+    def _move(self, seen: Seen, match):
+        self.writes.append(seen)
+        message_id = match.group(1)
+        if forced := self._forced(message_id):
+            return forced
+        row = self.by_id(message_id)
+        if row is None:
+            return error(404, "ErrorItemNotFound")
+        row["parentFolderId"] = self.folder_id(seen.body["destinationId"])
+        return 201, dict(row)
+
+    def _patch(self, seen: Seen, match):
+        self.writes.append(seen)
+        message_id = match.group(1)
+        if forced := self._forced(message_id):
+            return forced
+        row = self.by_id(message_id)
+        if row is None:
+            return error(404, "ErrorItemNotFound")
+        for key, value in seen.body.items():
+            if key == "flag":
+                row["flag"] = {**row.get("flag", {}), **value}
+            else:
+                row[key] = value
+        return dict(row)
+
+
+def _split_and(text: str) -> list[str]:
+    """Top-level `and` clauses; a parenthesized OR group stays whole."""
+    parts, depth, current = [], 0, ""
+    tokens = text.split(" ")
+    for token in tokens:
+        if depth == 0 and token == "and":
+            parts.append(current.strip())
+            current = ""
+            continue
+        depth += token.count("(") - token.count(")")
+        current += token + " "
+    if current.strip():
+        parts.append(current.strip())
+    return parts

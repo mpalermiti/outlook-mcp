@@ -881,6 +881,21 @@ needs: mail_triage; plus mail_rules with a rule
 - tidy never forwards.
 - Without `mailbox_settings_write`, a rule plan is `blocked` with `needs_setting: ["mailbox_settings_write"]` (§10.6).
 
+**As built (7a step 3, `intents/tidy.py`).**
+- **Actions:** `archive`, `move`, `delete`, `mark_read`, `mark_unread`, `categorize`, `flag`, `unflag`: the 7a plan's "read state, categories and flags". `flag` sets `flagged` with no dates; `unflag` sets `notFlagged`. `delete`'s `target` is Deleted Items, by its folder id.
+- **Selection** (`selection`): `from` (addresses, at most 10), `from_domain` (at most 5), `older_than`, `newer_than`, `unread`; the tool's `sender` takes addresses and domains in one list, OR'd. Words, category, Focused Inbox, attachments and the List-Unsubscribe header are not built yet. `mark_read` selects unread mail and `mark_unread` read mail unless `unread` is given, and `unflag` selects flagged mail, so the count is what will change.
+- **`resolved`** is `{folder_id, folder_path, mode}`: the query sent is echoed in `understood.queries`, never stored, since a search query would hold the agent's words. Folder paths are read from the top of the tree (`Inbox/Receipts`), `/` in a name written `//`.
+- **The plan-time `$filter`:** the dates first, `receivedDateTime ge <newer_than, or the floor>`, then `lt <older_than>` when that is before `as_of`, otherwise `le <as_of>`; then the senders (OR'd, only without a domain), `isRead`, and `flag/flagStatus eq 'flagged'` for `unflag`. Filter mode asks `$count=true` and takes one page of 100; without `@odata.count` the total reads "100+" (no fallback paging). A scan reads pages of 100, oldest first, at most 10.
+- **From now on:** built in full (`rule_for`, `override_for`; an override reads the sender's current one as `was`), routed `far_reaching`, and returned `blocked` with `later_version: true` and the review line "needs a later version": `outlook_carry_out_far_reaching` is 7b's. A rule takes only `archive`, `move`, `delete`, `mark_read` and `categorize`; its senders must fit two lines of `says`.
+- **`says`:** from now on first (two lines, then the rule's senders), then the action ("Move 40 messages to «Inbox/Receipts»", "Delete 40 messages: they go to Deleted Items", "Add the category «Receipts» to 40 messages"), "Which: the oldest 40 of 1,284 matching in «Inbox»", "Received 14 Mar 2026 to 30 Sep 2026", and the top senders with their counts in at most two lines, then "And N messages from other senders". Folder paths and category names are the user's own words and may be right-to-left, so each sits in its line's «…» slot (§5.1). A path too long for its slot is shown by its **end** ("…/Reviews/Q1"), so two folders that differ only there never read the same; the plan keeps the whole path. A category comes from the agent and is written as given, so it is refused unless the slot shows it whole and unchanged (at most 35 columns, nothing the slot would drop): the person reads exactly the name that will be written.
+- **After the security review of #297:**
+  - A sender's address is shown as a message's `from` only when it passes `validate_email`; anything else is `others_wrote.address_text` (M1).
+  - A folder target records `well_known` (Deleted Items, Junk Email or Archive, recognised by the ids of the well-known folders, read in one `$batch`, never by name) and `within` (the bin it sits below). A path too long for its slot keeps its **top** folder and its end ("Deleted Items/…/Processed"). A move into Junk Email or a folder below a bin adds a fixed line ("That folder is inside Deleted Items"). A bare name that resolves below a bin is refused: the whole path is needed. Deleted Items itself is a delete, Archive an archive, and Outbox is never a source or a target. A rule never moves new mail into a bin (M2, N6, N8).
+  - **Read receipts (S5), fail safe and unproven:** whether marking a message read, or deleting it unread, makes a personal mailbox answer a read-receipt request is not known, and Graph has no switch like EWS's `SuppressReadReceipts`. Until a two-account live probe settles it (the pair sends with a receipt request; the main account marks it read and deletes another; the pair's inbox is checked), `mark_read` and `delete` leave out unread mail with `isReadReceiptRequested`, the plan records how many (`read_receipts`), and a line says so: "Left out: N asking for a read receipt, which could tell the sender".
+  - A future `older_than` is refused (N7); a folder reference goes into a URL as one path segment (N5); one long sender address hides only itself, and "no address" is said only when it is true (S2).
+  - **Round 2 (fail closed):** the walk above a folder goes to the top, reading at most 10 folders above it; a walk that can't reach the top (deeper than that, or a parent missing or unreadable) refuses the plan, and at carry-out refuses with `plan_changed`, never assuming "not in a bin" (R2-1). The top, Deleted Items and Junk Email must answer the well-known read, or nothing is planned; only Archive and Outbox may be missing, and only a 404 says so (R2-2). A row is taken as not asking for a read receipt only on an explicit `isReadReceiptRequested: false` or `isRead: true` (R2-3), and a move into Junk Email or below a bin leaves such mail out as a delete does (R2-4). tidy's request ceiling is 40, and a move's carry-out has 16 more for the target's reads.
+- **The type's own check** refuses any field that disagrees with another: the target for the action, counts and ids, sorted senders, the received window, the selection's mode, and a rule or override other than the one the selection and action give. Its fields are registered through `plans.register`, which refuses a type that redefines a shared field (review R2-3).
+
 **undo**
 ```
 receipt: {run: string, from_tool, made}
@@ -948,6 +963,7 @@ A plan expires 15 minutes after `made`. A call after that finds a tombstone or n
   - `says[0]` is "Review only: this plan can't be carried out — <reason>", worded with `LEAVE_SETTINGS_TO_THE_USER`.
 - `next` offers no act call, and there is nothing for an act tool to find.
 - A plan never gets partly done.
+- **As built (7a step 3):** a plan whose route needs an act tool this version doesn't register (`plans.BUILT_ACT_TOOLS`) is blocked too, with `blocked.later_version: true` and the review line "… — needs a later version", ahead of any other reason. In 7a that is every `far_reaching` plan.
 
 ### 5.9 Size, bulk limits and the deadline
 
@@ -961,6 +977,7 @@ A plan expires 15 minutes after `made`. A call after that finds a tombstone or n
 - **P-LAT1** measures 100 and 200 moves, and 20 and 50 responses, and the caps move to what it shows, with 2× headroom under 45 s.
 - **The cap is lowered rather than chunking.** One plan is one approval and one run.
 - **`ids_preview`.** The plan tool's envelope carries `ids_preview: list[{id, from: address, received}]`, outside the plan preview, for the agent to read or skip from. It's counted in the 24,000-character envelope cap and trimmed after sections.
+  - **As built (tidy):** a `messages` section, one item per planned message: `{n, from, received, others_wrote: {subject}}`, with `n` the number `skip` takes. No id: the agent skips by number, the person decides by subject and sender, and 100 immutable ids would add about 15,000 characters to every plan.
 - **`skip`.** Each act tool takes `skip: list[int] | None`, at most 100 entries: the plan's item numbers, from 1 (amendment P-UI1; tidy's items are its message ids). It only removes items, and it's a top-level argument, so the prompt shows it. A run that does anything keeps its skips: a rerun of a partly-run plan never does an item an earlier run skipped. `ItemResult.index` is the same number.
 - **Progress.** Over stdio, when the client sends a `progressToken`, the act tools emit progress notifications after each batch or item. The HTTP transport answers in plain JSON with no notifications mid-call, so it sends none.
 
@@ -1043,6 +1060,15 @@ ItemResult = {index: int, ref: id,
 | Inbox rule | the whole rule JSON | GET, compare | none: no etag [repo-live] | [doc K] |
 | Focused Inbox override | the address's override | GET the list | POST is an upsert | [doc K] |
 | Target folder | folder id | GET | — | [doc L] |
+
+**As built (7a step 3).** tidy's listing runs for **every** tidy action, not only the moves: `GET /me/mailFolders/{source}/messages?$filter=receivedDateTime ge <oldest planned> and receivedDateTime lt <newest planned + 1 s> and <the plan's clauses>&$select=id,isRead,categories,flag&$orderby=receivedDateTime asc&$top=1000`, at most 2 pages.
+- Bounded by the plan's own received window rather than `as_of`, so a plan selected by a domain or a scan still finds its messages within 2,000 rows.
+- It gives the read state, categories and flag each receipt op records as `was`, so a PATCH is recorded faithfully, and a message whose state can't be recorded (a flag date that doesn't parse) is not written (`failed`, `unrecordable`).
+- A planned message not listed is `gone` (`not_in_folder`), for a PATCH too: it left the folder or stopped matching, and is never touched. If the listing didn't reach its end, an unlisted message is `not_attempted` (`membership_unconfirmed`).
+- `already_so` is decided from the same row (read already, the category already there, flagged already), and nothing is written for it.
+- The clause that is the action's own effect (read state for mark_read and mark_unread, the flag for unflag) is left out of this listing, so a message that changed since is `already_so`, not `gone` (review N1).
+- **The target folder is read again** before the first write (this table's last row): the well-known ids and the folder with its parents. A target gone, renamed or moved since the plan (into Deleted Items, say) refuses the plan (`plan_changed`) with nothing written (review S1). The act ceiling has 12 more requests for it.
+- **Writes are sent once.** Only a 429 is sent again, envelope or sub-request, since Graph ran nothing it throttled; a 503 or any other 5xx may have run and is `unknown_outcome`, never replayed (#131, review S4). A wait for a 429 is taken only if it ends within the 45-second deadline, otherwise the write is `failed` (`throttled`) and a rerun takes it. Each reply is recorded as it arrives, before any wait, so a call cancelled while waiting keeps every answered write in the store and the receipt (review S3).
 
 **Why the move check is a listing, not a blind move.** A blind move of an id the person refiled elsewhere in the meantime would succeed, and undo their filing. One listing per plan costs one or two requests, not one per message.
 
@@ -1684,6 +1710,7 @@ A test, in a subprocess per selection, checks that the registered set after `con
   - keep receipts to undo;
   - replace the catch_up cursor; never merge it.
 - **Size:** at most 4,000 characters under `intents`.
+- **As built (7a step 3):** the plan bullet: "A plan tool changes nothing. Show the person its `says`; only once they approve, pass it unchanged as `summary` to the act tool `next` offers. If refused, tell them why before planning again." The receipt bullet names `outlook_undo`, so it is sent once that tool loads (step 4). To fit them, a classic rule an intent tool replaces is left out under `intents` when that tool is loaded: the delta tools' polling rule, which `outlook_catch_up`'s cursor replaces (`guidance.SUPERSEDED_UNDER_INTENTS`), and four intent bullets were shortened. Measured: 2,127 characters under `intents`, 3,679 under `classic,intents`, 3,882 with every group, 3,968 with every group and `outlook_undo`.
 - **As built:** a selection without an intent tool gets the classic text byte for byte, documents bullet included, and is not filtered (that would change what existing selections are told). Under `intents`, a bullet's `requires` is read from its own text. The intent bullets are the `others_wrote` sentence, the typed time forms, `candidates` and `incomplete`, and the catch_up cursor; the plan, act and receipt bullets wait for their tools. A working rule about a parameter (`is_markdown=True`, `concise=True`) is sent only when a loaded tool takes it, so `intents` alone isn't told about Markdown bodies. Measured: 2,028 characters under `intents`, 3,794 under `classic,intents`, 3,997 with every group; a test holds every selection with `intents` within 4,000.
 - Under `classic`, the text is byte-for-byte today's.
 
@@ -2199,7 +2226,7 @@ Sections:
 | `outlook_tidy` | `selection` (§4), `action`, `target`, `from_now_on` (`"rule"`, `"other"` or none) | a plan, plus `ids_preview` | 5.4 and 5.9; the oldest 100 | step 7 |
 | `outlook_undo` | `receipt` | a plan | §6.2 | step 6 |
 | `outlook_send` | `summary`, `draft_id`, `to`, `cc`, `bcc`, `subject`, `attachments`, `change_key`, `body_sha256`, `send_at` | sent or scheduled; receipt | §9.3 (this is its full page) | — |
-| `outlook_carry_out` | `summary`, `plan_id`, `skip` | ItemResults; receipt | §5.10; route `mailbox` | — |
+| `outlook_carry_out` | `summary`, `plan_id`, `skip` | ItemResults; receipt | §5.10; route `mailbox`. As built (7a step 3, `intents/act.py`): gates `read_only` and every needed category before any request, and refuses again any need for `mail_send` or `mail_rules`, or a setting, even past the route check; writes in `$batch`es of 20, each item marked in flight first; a 5xx or no answer is `unknown_outcome` and never resent; a 401 or 403 stops the run | — |
 | `outlook_carry_out_far_reaching` | `summary`, `plan_id`, `skip` | ItemResults; receipt | §5.10; route `far_reaching` | — |
 
 **As built: the four private tools (step 7a, second step).** Each is one call, gated on its category before any request (§9.1), and answers `done` with a sealed receipt (`run` null) or `candidates` with nothing written. Where they depart from the stubs above:

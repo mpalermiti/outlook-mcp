@@ -35,6 +35,9 @@ CEILINGS = {
     "outlook_open_loops": 40,
     "outlook_catch_up": 40,
     "outlook_brief": 40,
+    # §1.8: tidy reads the well-known folders (5), the folders it names with every
+    # folder above them up to the top (up to 11 each), and one listing or a scan of 10.
+    "outlook_tidy": 40,
     # The private tools. compose resolves every name before it writes, so that a
     # `choose` suggestion can carry the whole list: 40, against the contracts' 25,
     # leaves room for two or three names (a name is 6 to 18 requests after the sent

@@ -60,7 +60,18 @@ ROLES = ("organizer", "attendee")
 ORGANIZER_ACTIONS = ("update", "cancel", "delete", "skip", "end_series")
 ATTENDEE_ACTIONS = ("propose_time", "decline", "accept", "tentative")
 CLEAR_TIME_ACTIONS = ("decline", "tentative", "cancel", "delete", "move")
-TIDY_ACTIONS = ("archive", "move", "delete", "mark_read", "categorize")
+# tidy (§5.4), with the read state, category and flag actions 7a adds: mark_unread,
+# flag and unflag beside the contracts' mark_read and categorize.
+TIDY_ACTIONS = (
+    "archive",
+    "move",
+    "delete",
+    "mark_read",
+    "mark_unread",
+    "categorize",
+    "flag",
+    "unflag",
+)
 ACTIONS = frozenset(ORGANIZER_ACTIONS + ATTENDEE_ACTIONS + CLEAR_TIME_ACTIONS + TIDY_ACTIONS)
 SCHEDULE_OPS = ("create", "update_by_key")
 # §6.2.1: what undo can do. Rule and override reversals keep acting, so they route
@@ -153,6 +164,7 @@ _RESTORE_CONTAINERS = frozenset({"set", "expect", "was", "snapshot"})
 # Characters no plain string may hold: control, format (bidi overrides, zero-width),
 # surrogate, private use, unassigned, line and paragraph separators.
 _NOT_PLAIN = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+NOT_PLAIN = _NOT_PLAIN
 PLAIN_TEXT_MAX = 1_024
 LIST_MAX = 1_000
 ATTENDEES_AS_READ_MAX = 500

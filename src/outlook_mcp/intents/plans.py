@@ -67,6 +67,10 @@ PLAN_TOOLS = {kind: f"outlook_{kind}" for kind in PLAN_TYPES}
 MAILBOX, FAR_REACHING = shapes.MAILBOX, shapes.FAR_REACHING
 ACT_TOOLS = {MAILBOX: "outlook_carry_out", FAR_REACHING: "outlook_carry_out_far_reaching"}
 ROUTE_OF_TOOL = {tool: route for route, tool in ACT_TOOLS.items()}
+# The act tools this version registers. A plan whose route needs another is built in
+# full, for review, and never stored (§5.8): it "needs a later version". 7b adds the
+# far-reaching tool here, and nothing else changes.
+BUILT_ACT_TOOLS = frozenset({ACT_TOOLS[MAILBOX]})
 _EFFECT = {
     MAILBOX: "changes only your own mailbox, once",
     FAR_REACHING: "reaches other people or keeps acting",
@@ -142,8 +146,29 @@ class PlanKind:
     item_fields: Mapping[str, shapes.Field] = field(default_factory=dict)
 
 
-# Filled by the plan types as they are built (steps 3 and 4). Empty, nothing is storable.
+# Filled by the plan types as they are built (steps 3 and 4), through `register`.
+# A type that isn't here can't be made or stored.
 KINDS: dict[str, PlanKind] = {}
+
+
+def _shadowed(kind: PlanKind) -> list[str]:
+    """Shared fields a plan type would redefine. Each shared field has one check, the
+    same for every type: a type adds fields, it never loosens one (review R2-3)."""
+    return sorted(
+        {*(set(kind.fields) & set(shapes.PLAN_FIELDS))}
+        | {*(set(kind.item_fields) & set(shapes.ITEM_FIELDS))}
+    )
+
+
+def register(name: str, kind: PlanKind) -> None:
+    """Register a plan type once. A type that redefines a shared field is refused."""
+    if name not in PLAN_TYPES:
+        raise ValueError(f"unknown plan type {name!r}")
+    if name in KINDS:
+        raise ValueError(f"plan type {name!r} is already registered")
+    if shadowed := _shadowed(kind):
+        raise ValueError(f"plan type {name!r} redefines the shared field {', '.join(shadowed)}")
+    KINDS[name] = kind
 
 
 # ── Ids and markers ───────────────────────────────────────────────────────
@@ -667,6 +692,9 @@ def validate_plan(plan: Mapping[str, Any]) -> None:
     kind = KINDS.get(plan["type"])
     if kind is None:
         raise LookupError(f"plan type {plan['type']!r} is not built yet")
+    if shadowed := _shadowed(kind):
+        # However the type got into KINDS, it never loosens a shared check (R2-3).
+        raise ValueError(f"plan type redefines the shared field {', '.join(shadowed)}")
     items = shapes.Field(
         shapes.PLAN_FIELDS["items"].check, {**shapes.ITEM_FIELDS, **kind.item_fields}
     )
@@ -694,9 +722,16 @@ def blocked_for(config: Config, plan: Mapping[str, Any]) -> dict | None:
     """
     missing = missing_categories(config, needs(plan))
     settings = [s for s in needs_settings(plan) if not getattr(config, s)]
-    if not (config.read_only or missing or settings):
+    act_tool = ACT_TOOLS[route(plan)]
+    later = act_tool not in BUILT_ACT_TOOLS
+    if not (later or config.read_only or missing or settings):
         return None
     parts = []
+    if later:
+        parts.append(
+            f"This plan {_EFFECT[route(plan)]}, so it is carried out by {act_tool}, which "
+            "a later version of this server adds."
+        )
     if config.read_only:
         parts.append("The server is in read-only mode, so this plan can't be carried out.")
     if missing:
@@ -705,6 +740,7 @@ def blocked_for(config: Config, plan: Mapping[str, Any]) -> dict | None:
     if settings:
         parts.append(f"Carrying it out needs the {', '.join(settings)} setting.")
     return {
+        "later_version": later,
         "read_only": bool(config.read_only),
         "missing": missing,
         "needs_setting": settings,
@@ -715,7 +751,9 @@ def blocked_for(config: Config, plan: Mapping[str, Any]) -> dict | None:
 def review_only(plan: Mapping[str, Any], blocked: Mapping[str, Any]) -> dict:
     """The preview of a blocked plan: ``says[0]`` says so, and there is no ``plan_id``."""
     categories = sorted({need["category"] for need in blocked["missing"]})
-    if blocked["read_only"]:
+    if blocked.get("later_version"):
+        reason = "needs a later version"
+    elif blocked["read_only"]:
         reason = "read-only mode"
     elif len(categories) == 1:
         reason = f"needs {categories[0]}"
@@ -740,9 +778,23 @@ class ActDeadline:
     def may_start(self) -> bool:
         return self._clock() < self._ends
 
+    def left(self) -> float:
+        """Seconds until no new batch may start: what a throttled write may wait."""
+        return max(0.0, self._ends - self._clock())
+
+
+# A tidy move reads its target folder again before writing (§5.11, review S1): the
+# well-known folders' ids (5, one $batch) and the folder with its parents, up to the
+# top (at most 1 + tidy.FOLDER_DEPTH_MAX = 11; review R2-1).
+TIDY_TARGET_READS = 16
+_TIDY_MOVES = frozenset({"archive", "move", "delete"})
+
 
 def act_ceiling(plan: Mapping[str, Any]) -> int:
-    """Counted Graph requests a carry-out may make (§1.8): tidy 2 + items + 2; the
-    others 2 per item + 2."""
+    """Counted Graph requests a carry-out may make (§1.8): tidy 2 + items + 2, plus the
+    target folder's reads for a move; the others 2 per item + 2."""
     count = item_count(plan)
-    return 4 + count if plan["type"] == "tidy" else 2 + 2 * count
+    if plan["type"] == "tidy":
+        reads = TIDY_TARGET_READS if plan.get("action") in _TIDY_MOVES else 0
+        return 4 + count + reads
+    return 2 + 2 * count

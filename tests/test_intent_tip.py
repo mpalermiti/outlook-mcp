@@ -82,7 +82,18 @@ LIVE = {
         toolsets.TOOL_GROUPS.get(t) == toolsets.INTENTS
         for t in toolsets.TIP_WAITS_FOR.get(classic, ())
     )
+    and newer not in toolsets.TIP_HELD
 }
+
+
+def test_tidys_tips_wait_for_the_owner():
+    """7a step 3: outlook_tidy exists, and the classic triage tools' tips stay off: tidy
+    plans and carry_out does, two calls where they take one (`TIP_HELD`)."""
+    assert toolsets.TIP_HELD == {"outlook_tidy"}
+    assert toolsets.TOOL_GROUPS["outlook_tidy"] == toolsets.INTENTS
+    for tool in ("outlook_batch_triage", "outlook_move_message", "outlook_delete_message"):
+        assert toolsets.TIP_MAP[tool] == "outlook_tidy"
+        assert toolsets.tip_for(tool, _classic_loaded()) is None, tool
 
 
 @pytest.fixture

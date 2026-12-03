@@ -48,6 +48,9 @@ OUTCOMES = {
     "outlook_open_loops": frozenset({"answered", "incomplete", "candidates"}),
     "outlook_catch_up": frozenset({"answered", "incomplete"}),
     "outlook_brief": frozenset({"answered", "incomplete", "candidates"}),
+    # Plan and act tools (§1.2). tidy names no person, so it never has `candidates`.
+    "outlook_tidy": frozenset({"planned", "blocked", "nothing_to_do"}),
+    "outlook_carry_out": frozenset({"carried_out", "partly_carried_out"}),
     # The private tools (§1.2): written, or a name was unclear and nothing was.
     "outlook_compose": frozenset({"done", "candidates"}),
     "outlook_capture_task": frozenset({"done", "candidates"}),
