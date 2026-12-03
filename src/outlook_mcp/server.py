@@ -2531,8 +2531,8 @@ async def outlook_follow_up(
     clear: bool = False,
 ) -> dict:
     """Flag a message (message_id, or thread: a conversation's open flag, else its newest
-    message) to follow up by a date or time (2026-12-04, +3d), or clear=True to mark it
-    done. Only you see it."""
+    message) to follow up by a date or time (2026-12-04, +3d); clear=True completes it,
+    or all of a thread's. Only you see it."""
     return await intent_follow_up.follow_up(
         _get_graph_client(ctx),
         message_id=message_id,

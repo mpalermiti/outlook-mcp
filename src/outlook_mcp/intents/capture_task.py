@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
 
-from outlook_mcp.errors import NoMatchError, OutlookMCPError
+from outlook_mcp.errors import NoMatchError
 from outlook_mcp.intents import budget, private, receipts
 from outlook_mcp.intents.budget import RequestBudget
 from outlook_mcp.intents.envelope import failure, others_wrote, section, why
@@ -163,7 +163,7 @@ async def capture_task(
                 body["linkedResources"] = [link]
             try:
                 reply = await graph.write("POST", path, body, ids=False)
-            except (OutlookMCPError, *private.AFTER_WRITE_ERRORS) as error:
+            except private.AFTER_WRITE_ERRORS as error:
                 if not made:
                     raise  # nothing written: the error is the answer
                 broke = error

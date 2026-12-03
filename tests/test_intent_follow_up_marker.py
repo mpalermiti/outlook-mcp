@@ -16,12 +16,12 @@ from datetime import datetime, timezone
 import pytest
 
 from outlook_mcp.config import Config
-from outlook_mcp.errors import NoMatchError
+from outlook_mcp.errors import GraphAPIError, NoMatchError
 from outlook_mcp.intents import follow_up as follow_up_module
 from outlook_mcp.intents import ids, receipts, transport
 from outlook_mcp.intents.follow_up import follow_up
 from outlook_mcp.intents.ids import IdFamily
-from tests.intent_fakes import ME, FakeGraph, Mailbox, addr
+from tests.intent_fakes import ME, FakeGraph, Mailbox, addr, error
 
 NOW = datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc)  # 09:00 in Los Angeles
 ZONE = "America/Los_Angeles"
@@ -468,3 +468,64 @@ async def test_open_loops_reads_the_marker_follow_up_wrote_once(fake):
     assert len(found) == 1, [name for name, _ in found]
     codes = {w["code"] for w in found[0][1]["why"]}
     assert codes & {"flag_due", "flagged", "flag_overdue"}, codes
+
+
+# ── Round 2 of the review of #298 ─────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_r2_a_later_patch_that_fails_keeps_what_was_cleared_reported_and_receipted(fake):
+    """Clearing by thread writes one PATCH per open flag. One that fails after the
+    first must not hide the flags already completed: the answer is `done` and
+    `partial`, lists what was cleared, keeps their receipt, names the failure and
+    which flags are still open, as capture_task does for its tasks."""
+    fake.rows[MESSAGE]["flag"] = dict(FLAG)
+    fake.rows[OLDER]["flag"] = dict(FLAG)
+
+    def patch(seen, match):
+        if match.group(1) == OLDER:
+            return error(503, "ServiceUnavailable", "try later")
+        row = fake.rows[match.group(1)]
+        row["flag"] = {**row["flag"], "flagStatus": "complete"}
+        return dict(row)
+
+    fake.on(r"/me/messages/([^/]+)", patch, "PATCH")
+    env = await run(fake, thread=CONVERSATION, clear=True)
+    assert fake.rows[MESSAGE]["flag"]["flagStatus"] == "complete"
+    assert fake.rows[OLDER]["flag"]["flagStatus"] == "flagged"
+    assert env["outcome"] == "done" and env["partial"] is True
+    assert [i["id"] for i in env["sections"][0]["items"]] == [MESSAGE]
+    (op,) = receipts.expand(receipts.validate_receipt(env["receipt"], account=ME))
+    assert (op["id"], op["set"]["status"]) == (MESSAGE, "complete")
+    (failed,) = env["failed_sections"]
+    assert failed["section"] == "messages" and failed["code"] == "ServiceUnavailable"
+    assert env["understood"]["still_open"] == [OLDER]
+    assert env["understood"]["changed"] is True
+
+
+@pytest.mark.asyncio
+async def test_r2_a_first_patch_that_fails_raises_with_nothing_written(fake):
+    fake.rows[MESSAGE]["flag"] = dict(FLAG)
+    fake.rows[OLDER]["flag"] = dict(FLAG)
+    fake.on(r"/me/messages/([^/]+)", lambda seen, m: error(503, "ServiceUnavailable"), "PATCH")
+    with pytest.raises(GraphAPIError):
+        await run(fake, thread=CONVERSATION, clear=True)
+    assert open_flags(fake) == sorted([MESSAGE, OLDER])
+
+
+@pytest.mark.asyncio
+async def test_r2_naming_folders_after_the_writes_never_fails_the_call(fake, monkeypatch):
+    """The folder names are read after the writes; any failure there, an expired
+    sign-in included, leaves `folder` out rather than failing a call whose write
+    happened."""
+    from outlook_mcp.errors import AuthRequiredError
+    from outlook_mcp.intents import follow_up as module
+
+    async def refused(lookup, rows):
+        raise AuthRequiredError()
+
+    monkeypatch.setattr(module, "_folder_names", refused)
+    env = await run(fake, message_id=MESSAGE, by="+2d")
+    assert env["outcome"] == "done" and env["understood"]["changed"] is True
+    assert "folder" not in env["sections"][0]["items"][0]
+    assert env["receipt"] is not None

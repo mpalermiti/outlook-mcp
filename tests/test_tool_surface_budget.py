@@ -524,6 +524,9 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # and `reminder` do (+7, +4) and save_contact's drops "never a duplicate" (+1): the four
 # are 656 (164 each), the nine 1,629; default + intents 80 / 12,835; `intents` alone
 # 18 / 2,833; all groups 87 / 13,990. No raise.
+# Round 2 of that review: follow_up's says clearing a thread clears all its flags (+4):
+# the four are 660, the nine 1,633; default + intents 80 / 12,839; `intents` alone
+# 18 / 2,837; all groups 87 / 13,994. No raise.
 INTENT_TOOLS_CEILING = 1_635
 INTENTS_SELECTION_CEILING = 12_950
 

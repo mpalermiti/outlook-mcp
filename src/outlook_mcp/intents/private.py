@@ -36,9 +36,10 @@ from typing import Any, TypeVar
 from zoneinfo import ZoneInfo
 
 import httpx
+from azure.core.exceptions import ClientAuthenticationError
 
 from outlook_mcp._windows_zones import WINDOWS_TO_IANA
-from outlook_mcp.errors import AuthRequiredError, GraphAPIError, ReceiptError
+from outlook_mcp.errors import AuthRequiredError, OutlookMCPError, ReceiptError
 from outlook_mcp.intents import receipts, shapes
 from outlook_mcp.intents.budget import BudgetExhausted
 from outlook_mcp.intents.envelope import build_envelope, cut
@@ -76,8 +77,16 @@ _GRAPH_LOCAL = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{
 
 T = TypeVar("T")
 
-# What a read after the write may raise without failing the call.
-AFTER_WRITE_ERRORS = (GraphAPIError, BudgetExhausted, httpx.HTTPError, TimeoutError)
+# What a request after a write may raise without failing the call: any anticipated
+# failure (Graph's, a refused sign-in, a spent budget) and the transport's own. A
+# second write's failure is one too, once a first has landed (review of #298, R2-1).
+AFTER_WRITE_ERRORS = (
+    OutlookMCPError,
+    ClientAuthenticationError,
+    BudgetExhausted,
+    httpx.HTTPError,
+    TimeoutError,
+)
 
 
 def gate(config: Any, category: str, tool: str) -> None:

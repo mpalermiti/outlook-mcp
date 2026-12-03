@@ -21,6 +21,11 @@ The marker is a dated follow-up flag, a PATCH of a message's ``flag``:
   message into the conversation shouldn't choose where the marker lands.
 - The answer names each message it flagged: sender, folder (its name, read after the
   write, within the ceiling) and time received.
+- **Part done.** Clearing writes one PATCH per open flag. One that fails after the
+  first leaves the flags already completed, so the answer is ``done`` and ``partial``
+  with those, their receipt, the failure, and the ids still open
+  (``understood.still_open``), as capture_task reports its tasks. Raising would hide
+  flags that changed, and a retry would report one fewer (review of #298, R2-1).
 
 Only the user sees a flag. ``catch_up`` and ``open_loops`` find the marker by its
 flag (F1 and F2, ``flags.py``). To Do mirrors flagged mail into its
@@ -40,7 +45,7 @@ from urllib.parse import quote
 from outlook_mcp.errors import NoMatchError
 from outlook_mcp.intents import budget, flags, private, receipts, shapes
 from outlook_mcp.intents.budget import RequestBudget
-from outlook_mcp.intents.envelope import others_wrote, section, utc
+from outlook_mcp.intents.envelope import failure, others_wrote, section, utc
 from outlook_mcp.intents.people import is_valid_address, parse_time, sender_of
 from outlook_mcp.intents.resolver import Lookup, open_lookup
 from outlook_mcp.permissions import CATEGORY_MAIL_TRIAGE
@@ -250,10 +255,17 @@ async def follow_up(
 
         done: list[tuple[dict, dict]] = []
         ops: list[dict] = []
+        broke: Exception | None = None
         for row, was, expected, op in plans:
-            reply = await lookup.graph.write(
-                "PATCH", f"/me/messages/{quote(row['id'], safe='')}", body
-            )
+            try:
+                reply = await lookup.graph.write(
+                    "PATCH", f"/me/messages/{quote(row['id'], safe='')}", body
+                )
+            except private.AFTER_WRITE_ERRORS as error:
+                if not done:
+                    raise  # nothing written: the error is the answer
+                broke = error
+                break
             # Graph answers with the message; without one, the flag is what was sent.
             now_flag = _flag_of(reply) if isinstance(reply.get("flag"), dict) else expected
             try:
@@ -267,6 +279,12 @@ async def follow_up(
         folders = await private.after_write(_folder_names(lookup, [r for r, _ in done]), {})
 
     understood["changed"] = bool(done)
+    failed = []
+    if broke is not None:
+        code = getattr(broke, "error_code", None)
+        failed.append(failure("messages", "graph_error", code=code, message=str(broke)))
+        cleared = {r["id"] for r, _ in done}
+        understood["still_open"] = [r["id"] for r, *_ in plans if r["id"] not in cleared]
     if done:
         shown = done
     elif message_id is not None:
@@ -294,4 +312,5 @@ async def follow_up(
         graph_requests=spent.spent,
         ops=ops,
         signed_in=account,
+        failed_sections=failed,
     )
