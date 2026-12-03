@@ -301,16 +301,40 @@ async def read_view(
     """A calendar view over ``[start, end)``, in start order: at most ``pages`` pages of
     ``top``. Also whether more were left unread. In start order, a cap cuts the tail,
     so what was read is complete up to the last event read (review A1)."""
-    body = await lookup.graph.get(
-        path,
-        {
-            "startDateTime": utc(start),
-            "endDateTime": utc(end),
-            "$select": select,
-            "$orderby": VIEW_ORDER,
-            "$top": top,
-        },
-    )
+    (read,) = await read_views(lookup, [path], start, end, select, pages=pages, top=top)
+    return read
+
+
+async def read_views(
+    lookup: Lookup,
+    paths: list[str],
+    start: datetime,
+    end: datetime,
+    select: str,
+    *,
+    pages: int,
+    top: int = 100,
+) -> list[tuple[list[dict], bool]]:
+    """``read_view`` for each path: the first pages in one ``$batch`` (each calendar's
+    view is independent of the others: one request out, not one per calendar), then
+    each one's later pages. A first page that failed raises, as a lone read would."""
+    query = {
+        "startDateTime": utc(start),
+        "endDateTime": utc(end),
+        "$select": select,
+        "$orderby": VIEW_ORDER,
+        "$top": top,
+    }
+    firsts = await lookup.graph.get_many([(path, query) for path in paths])
+    for first in firsts:
+        if isinstance(first, GraphAPIError):
+            raise first
+    return [await more_pages(lookup, first, pages) for first in firsts]  # type: ignore[arg-type]
+
+
+async def more_pages(lookup: Lookup, body: dict, pages: int) -> tuple[list[dict], bool]:
+    """A first page's rows and those of up to ``pages - 1`` more, followed one at a time;
+    and whether more were left unread."""
     rows = list(body.get("value") or [])
     for _ in range(pages - 1):
         link = body.get("@odata.nextLink")
@@ -341,29 +365,41 @@ async def open_tasks(
     if len(lists) > lists_max:
         not_covered.append(f"task_lists_beyond_{lists_max}")
     pairs: list[tuple[dict, str]] = []
-    names = {t.id: t.display_name or "" for t in lists[:lists_max]}
-    filtered = True
-    for task_list in lists[:lists_max]:
-        path = f"/me/todo/lists/{quote(task_list.id, safe='')}/tasks"
-        extra = dict(params or {})
-        body = None
-        if filtered:
-            try:
-                # P-H1a: whether To Do takes this filter on a personal account. On a 400
-                # the lists are read unfiltered, and open tasks picked out locally. The
-                # refusal is remembered for the rest of the call: one extra request, not
-                # one per list (review A2).
-                body = await lookup.graph.get(
-                    path,
-                    {"$filter": "status ne 'completed'", "$top": TASK_TOP, **extra},
-                    ids=False,
-                )
-            except GraphAPIError as error:
-                if error.status_code != 400:
-                    raise
-                filtered = False
-        if body is None:
-            body = await lookup.graph.get(path, {"$top": TASK_TOP, **extra}, ids=False)
+    chosen = lists[:lists_max]
+    names = {t.id: t.display_name or "" for t in chosen}
+    extra = dict(params or {})
+    paths = [f"/me/todo/lists/{quote(t.id, safe='')}/tasks" for t in chosen]
+    open_only = {"$filter": "status ne 'completed'", "$top": TASK_TOP, **extra}
+    every = {"$top": TASK_TOP, **extra}
+
+    async def unfiltered(path: str) -> dict:
+        return await lookup.graph.get(path, every, ids=False)
+
+    bodies: list[dict] = []
+    if paths:
+        # P-H1a: whether To Do takes this filter on a personal account. On a 400 the
+        # lists are read unfiltered, and open tasks picked out locally. The first list
+        # is read alone so a refusal is learned once: one extra request, not one per
+        # list (review A2). The others then go out together in one request (step 7a,
+        # step 0), filtered or not as the first one showed.
+        filtered = True
+        try:
+            bodies.append(await lookup.graph.get(paths[0], open_only, ids=False))
+        except GraphAPIError as error:
+            if error.status_code != 400:
+                raise
+            filtered = False
+            bodies.append(await unfiltered(paths[0]))
+        rest = await lookup.graph.get_many(
+            [(path, open_only if filtered else every) for path in paths[1:]], ids=False
+        )
+        for path, body in zip(paths[1:], rest, strict=True):
+            if isinstance(body, GraphAPIError):
+                if not (filtered and body.status_code == 400):
+                    raise body
+                body = await unfiltered(path)  # this list refused the filter after all
+            bodies.append(body)
+    for task_list, body in zip(chosen, bodies, strict=True):
         rows = body.get("value") or []
         if (body.get("@odata.nextLink") or len(rows) >= TASK_TOP) and (
             "tasks_beyond_100" not in not_covered

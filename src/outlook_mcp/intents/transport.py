@@ -197,6 +197,30 @@ class IntentGraph:
         response = await self._send("POST", GRAPH_BASE + path, units=1, content=json.dumps(body))
         return graph_json(response)
 
+    async def get_many(
+        self, requests: list[tuple[str, Mapping[str, Any] | None]], *, ids: bool = True
+    ) -> list[dict | GraphAPIError]:
+        """Independent GETs of ``(path, params)``, in one unordered ``$batch`` when there
+        are several: one request out instead of one each (step 7a, step 0: test 4 made
+        3.7 times classic's Graph requests). Each result is the body ``get`` would
+        return, or the ``GraphAPIError`` it would raise, for the caller to raise or
+        handle as it did. Counted as ``get`` would count them: one each."""
+        if len(requests) == 1:
+            path, params = requests[0]
+            try:
+                return [await self.get(path, params, ids=ids)]
+            except GraphAPIError as error:
+                return [error]
+        replies = await self.batch([build_url(p, q) for p, q in requests], ids=ids)
+        return [
+            reply["body"]
+            if isinstance(reply.get("status"), int)
+            and 200 <= reply["status"] < 300
+            and isinstance(reply.get("body"), dict)
+            else sub_error(reply)
+            for reply in replies
+        ]
+
     async def batch(self, urls: list[str], *, ids: bool = True) -> list[dict]:
         """GET each relative URL in unordered ``$batch`` envelopes of at most 20.
 

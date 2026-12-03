@@ -48,7 +48,7 @@ from outlook_mcp.intents.reading import (
     local_midnight,
     open_tasks,
     outcome_of,
-    read_view,
+    read_views,
     response_of,
     show_as_of,
     task_item,
@@ -249,16 +249,17 @@ async def read_agenda(
             if beyond:
                 not_covered.append("calendars_beyond_5")
             seen: dict[str, tuple[dict, str]] = {}
-            for calendar in chosen:
-                rows, more = await read_view(
-                    lookup,
-                    f"/me/calendars/{quote(calendar.id, safe='')}/calendarView",
-                    start - _VIEW_MARGIN,
-                    end + _VIEW_MARGIN,
-                    EVENT_SELECT,
-                    pages=EVENT_PAGES,
-                    top=EVENT_TOP,
-                )
+            # Every calendar's first page in one request (step 7a, step 0).
+            views = await read_views(
+                lookup,
+                [f"/me/calendars/{quote(c.id, safe='')}/calendarView" for c in chosen],
+                start - _VIEW_MARGIN,
+                end + _VIEW_MARGIN,
+                EVENT_SELECT,
+                pages=EVENT_PAGES,
+                top=EVENT_TOP,
+            )
+            for calendar, (rows, more) in zip(chosen, views, strict=True):
                 if more:
                     if "events_beyond_300" not in not_covered:
                         not_covered.append("events_beyond_300")
@@ -319,9 +320,11 @@ async def read_agenda(
         if any(d["events_total"] > len(d["events"]) for d in day_items):
             # A day lists at most DAY_EVENTS: the rest are counted, not listed (PR 288).
             not_covered.append(f"day_events_beyond_{DAY_EVENTS}")
-        overlap_items = _overlap_items(events, tz, zone_name, moment)
+        # Every event names its calendar by its place in `understood.calendars`, as a
+        # day's events do: the id there is said once (step 7a, step 0).
+        overlap_items = _overlap_items(events, tz, zone_name, moment, place)
         invites = [
-            event_item(row, calendar=cal, tz=tz, zone_name=zone_name, now=moment)
+            event_item(row, calendar=place.get(cal, cal), tz=tz, zone_name=zone_name, now=moment)
             for row, cal in events
             if is_open_invite(row) and _starts_in(row, tz, start, end)
         ]
@@ -506,9 +509,14 @@ def _day_item(
 
 
 def _overlap_items(
-    events: list[tuple[dict, str]], tz: tzinfo, zone_name: str, now: datetime
+    events: list[tuple[dict, str]],
+    tz: tzinfo,
+    zone_name: str,
+    now: datetime,
+    place: dict[str, int],
 ) -> list[dict]:
-    """Busy events that overlap another busy event, each with whom it overlaps."""
+    """Busy events that overlap another busy event, each with whom it overlaps. Each
+    names its calendar by ``place``, its index in ``understood.calendars``."""
     busy = []
     for row, cal in events:
         span = event_span(row, tz)
@@ -524,7 +532,7 @@ def _overlap_items(
     for row, cal, _ in busy:
         if row["id"] not in partners:
             continue
-        item = event_item(row, calendar=cal, tz=tz, zone_name=zone_name, now=now)
+        item = event_item(row, calendar=place.get(cal, cal), tz=tz, zone_name=zone_name, now=now)
         # At most OVERLAP_PARTNERS reasons: a day of back-to-back meetings would otherwise
         # repeat every other id on every item.
         found = partners[row["id"]]

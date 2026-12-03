@@ -57,6 +57,7 @@ from outlook_mcp.intents.people import (
 )
 from outlook_mcp.intents.reading import (
     header_reads,
+    more_pages,
     outcome_of,
     recipients_of,
     thread_item,
@@ -363,34 +364,57 @@ async def read_open_loops(
     return with_coverage(env, coverage.open_loops(env, loaded_tools))
 
 
-async def _pages(lookup: Lookup, path: str, params: dict, pages: int) -> tuple[list[dict], bool]:
-    body = await lookup.graph.get(path, params)
-    rows = list(body.get("value") or [])
-    for _ in range(pages - 1):
-        link = body.get("@odata.nextLink")
-        if not isinstance(link, str) or not link:
-            return rows, False
-        body = await lookup.graph.follow(link)
-        rows += body.get("value") or []
-    return rows, bool(body.get("@odata.nextLink"))
-
-
-async def _sent_rows(lookup: Lookup, start: datetime) -> tuple[list[dict], bool]:
+def _sent_query(start: datetime) -> dict:
     """L1: the owner's letters in the window, newest first."""
-    query = {
+    return {
         "$filter": f"sentDateTime ge {utc(start)}",
         "$orderby": "sentDateTime desc",
         "$select": SENT_SELECT,
         "$top": PAGE_TOP,
     }
-    try:
-        return await _pages(lookup, SENT_PATH, query, SENT_PAGES)
-    except GraphAPIError as error:
+
+
+async def _window_reads(
+    lookup: Lookup, start: datetime
+) -> tuple[tuple[list[dict], bool], tuple[list[dict], bool], tuple[list[dict], bool] | None]:
+    """L1, L2 and L3: each folder's first page in one request (they don't depend on one
+    another; step 7a, step 0), then its later pages. ``None`` for an account without an
+    Archive folder."""
+    window_filter = {
+        "$filter": f"receivedDateTime ge {utc(start)}",
+        "$orderby": "receivedDateTime desc",
+        "$select": RECEIVED_SELECT,
+        "$top": PAGE_TOP,
+    }
+    sent, inbox, archive = await lookup.graph.get_many(
+        [
+            (SENT_PATH, _sent_query(start)),
+            ("/me/mailFolders/inbox/messages", window_filter),
+            ("/me/mailFolders/archive/messages", window_filter),
+        ]
+    )
+    if isinstance(sent, GraphAPIError):
         # P-SI1: Sent Items refusing the eventMessage cast is read without it; the
         # type annotation and the subject still mark meeting messages.
-        if error.status_code != 400:
-            raise
-        return await _pages(lookup, SENT_PATH, {**query, "$select": SENT_SELECT_PLAIN}, SENT_PAGES)
+        if sent.status_code != 400:
+            raise sent
+        sent = await lookup.graph.get(
+            SENT_PATH, {**_sent_query(start), "$select": SENT_SELECT_PLAIN}
+        )
+    if isinstance(inbox, GraphAPIError):
+        raise inbox
+    if isinstance(archive, GraphAPIError):
+        # An account without an Archive folder: said, not assumed empty.
+        if archive.status_code != 404:
+            raise archive
+        archive_read = None
+    else:
+        archive_read = await more_pages(lookup, archive, ARCHIVE_PAGES)
+    return (
+        await more_pages(lookup, sent, SENT_PAGES),
+        await more_pages(lookup, inbox, INBOX_PAGES),
+        archive_read,
+    )
 
 
 async def _sent_folder_id(lookup: Lookup, table: SentTable) -> str | None:
@@ -407,30 +431,14 @@ async def _sent_folder_id(lookup: Lookup, table: SentTable) -> str | None:
 
 async def _gather(lookup: Lookup, start: datetime, searched: set[str] | None) -> _Core:
     """L1, L2, L3 and L9: the window's mail, and the searched conversations' latest."""
-    window_filter = {
-        "$filter": f"receivedDateTime ge {utc(start)}",
-        "$orderby": "receivedDateTime desc",
-        "$select": RECEIVED_SELECT,
-        "$top": PAGE_TOP,
-    }
-    sent_rows, sent_more = await _sent_rows(lookup, start)
-    inbox, inbox_more = await _pages(
-        lookup, "/me/mailFolders/inbox/messages", window_filter, INBOX_PAGES
-    )
+    (sent_rows, sent_more), (inbox, inbox_more), archive_read = await _window_reads(lookup, start)
     capped = []
     if sent_more:
         capped.append("sent_beyond_300")
     if inbox_more:
         capped.append("inbox_beyond_300")
-    try:
-        archive, archive_more = await _pages(
-            lookup, "/me/mailFolders/archive/messages", window_filter, ARCHIVE_PAGES
-        )
-    except GraphAPIError as error:
-        # An account without an Archive folder: said, not assumed empty.
-        if error.status_code != 404:
-            raise
-        archive, archive_more = [], False
+    archive, archive_more = archive_read or ([], False)
+    if archive_read is None:
         capped.append("archive")
     if archive_more:
         capped.append("archive_beyond_100")

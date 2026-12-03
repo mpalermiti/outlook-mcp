@@ -300,7 +300,11 @@ async def test_overlaps_pair_busy_events_across_calendars(fake):
     assert set(overlaps) == {"ev-a", "ev-b"}
     assert {"code": "overlaps", "with": "ev-b"} in overlaps["ev-a"]["why"]
     assert {"code": "overlaps", "with": "ev-a"} in overlaps["ev-b"]["why"]
-    assert overlaps["ev-b"]["calendar"] == "cal-2"
+    # A calendar is named by its place in `understood.calendars`, as in a day's events.
+    assert overlaps["ev-b"]["calendar"] == 1
+    assert env["understood"]["calendars"][1]["id"] == "cal-2"
+    (invite,) = section(env, "invites")["items"]
+    assert invite["calendar"] == 1
 
 
 async def test_invites_are_open_invitations_with_no_known_flag(fake):
@@ -312,11 +316,8 @@ async def test_invites_are_open_invitations_with_no_known_flag(fake):
     # agenda reads no sent mail, so it cannot say whether the organizer is a stranger.
     assert "stranger_invite" not in {w["code"] for w in invite["warnings"]}
     assert {"code": "not_responded"} in invite["why"]
-    assert invite["start"] == {
-        "utc": "2026-11-26T13:30:00Z",
-        "local": "2026-11-26T13:30:00+00:00",
-        "zone": "UTC",
-    }
+    # The zone is the answer's (`understood.zone`), so the time does not repeat it.
+    assert invite["start"] == {"utc": "2026-11-26T13:30:00Z", "local": "2026-11-26T13:30:00+00:00"}
 
 
 async def test_a_cancelled_or_answered_invitation_is_not_open(fake):
@@ -396,7 +397,7 @@ async def test_the_zone_reads_the_window_and_shows_the_times(fake):
     assert env["understood"]["window"]["start"] == "2026-11-25T18:30:00Z"
     (invite,) = section(env, "invites")["items"]
     assert invite["start"]["local"] == "2026-11-26T19:00:00+05:30"
-    assert invite["start"]["zone"] == "Asia/Kolkata"
+    assert "zone" not in invite["start"]  # named once, in `understood.zone`
 
 
 # ── Failures, budget and requests ─────────────────────────────────────────

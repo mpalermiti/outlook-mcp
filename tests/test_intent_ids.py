@@ -152,6 +152,22 @@ async def test_a_batch_over_twenty_goes_in_more_than_one_envelope(fake):
     assert sum(1 for s in fake.seen if s.path == "/$batch") == 2
 
 
+async def test_independent_reads_go_out_in_one_batch_each_as_get_would_answer(fake):
+    """`get_many` (step 7a, step 0): one request out for several reads, each reply the
+    body `get` returns or the `GraphAPIError` it raises, each read counted once."""
+    fake.on("/me/messages", lambda seen, m: page([{"id": seen.params.get("$top")}]))
+    fake.on("/me/mailFolders/archive/messages", lambda seen, m: error(404, "ErrorItemNotFound"))
+    async with _graph(fake) as graph:
+        found, missing = await graph.get_many(
+            [("/me/messages", {"$top": 2}), ("/me/mailFolders/archive/messages", None)]
+        )
+        (alone,) = await graph.get_many([("/me/messages", {"$top": 3})])
+    assert found["value"] == [{"id": "2"}] and alone["value"] == [{"id": "3"}]
+    assert isinstance(missing, GraphAPIError) and missing.status_code == 404
+    assert [s.path for s in fake.seen if not s.in_batch] == ["/$batch", "/me/messages"]
+    assert fake.counted == 3
+
+
 async def test_each_request_is_counted_before_it_leaves(fake):
     fake.on("/me/messages", lambda seen, m: page([]))
     fake.on(r"/me/messages/(\w+)", lambda seen, m: {"id": m.group(1)})

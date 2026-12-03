@@ -6,6 +6,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+- Intent tools (preview): smaller answers. In the project's eval with the intent tools alone, they used fewer tokens than the classic tools but cost more, because their answers were large and new on every call, so the prompt cache wrote them in full. Over that eval's 380 recorded intent answers, what is sent drops from 3.71M to 2.05M characters (−45%). Nothing an agent read or passed on is left out: ids, `outcome`, `coverage` and the trust fields stay.
+  - Answers go out as compact JSON, not indented. The indentation was a third of the characters.
+  - Fields that repeat another or say nothing are left out: a message's opaque `folder_id`; null fields such as `flag` and `series_master_id`; a sender check's domain when it is the address's own; a thread's `conversation_id` and `last_at`, which repeated its `id` and `waiting_since`; an event time's zone when it is the answer's; and a non-person item's ranking `signals`.
+  - Previews past a section's fifth item are cut to 100 characters.
+  - Agenda events in `overlaps` and `invites` name their calendar by its place in `understood.calendars`, as a day's events already did.
+  - `docs/design/intent-contracts.md` §1.1 and §1.4 list every change.
+- Intent tools: fewer Graph requests. Reads that don't depend on one another now go out together in one `$batch`: agenda's and brief's calendar views, the To Do lists after the first, find's and brief's search with the Sent Items read, open_loops' three window reads, and brief's two mail reads for a person. On the eval's workload that is an estimated 24% fewer requests (24.2 per request asked to about 18.4). Each read still counts against the call's request budget, so no ceiling changes.
+
+### Added
+- `scripts/intent_answer_sizes.py`: the offline size check. It re-renders recorded intent answers as this checkout sends them, and reports characters per tool before and after. `tests/test_intent_answer_size.py` pins each tool's size and request count on the shared fixtures, so they don't grow back.
+
 ## [1.35.1] — 2026-11-29
 
 A correctness release for the intent tools (the opt-in preview). Intent answers now say whether
