@@ -152,6 +152,77 @@ async def test_a_batch_over_twenty_goes_in_more_than_one_envelope(fake):
     assert sum(1 for s in fake.seen if s.path == "/$batch") == 2
 
 
+async def test_independent_reads_go_out_in_one_batch_each_as_get_would_answer(fake):
+    """`get_many` (step 7a, step 0): one request out for several reads, each reply the
+    body `get` returns or the `GraphAPIError` it raises, each read counted once."""
+    fake.on("/me/messages", lambda seen, m: page([{"id": seen.params.get("$top")}]))
+    fake.on("/me/mailFolders/archive/messages", lambda seen, m: error(404, "ErrorItemNotFound"))
+    async with _graph(fake) as graph:
+        found, missing = await graph.get_many(
+            [("/me/messages", {"$top": 2}), ("/me/mailFolders/archive/messages", None)]
+        )
+        (alone,) = await graph.get_many([("/me/messages", {"$top": 3})])
+    assert found["value"] == [{"id": "2"}] and alone["value"] == [{"id": "3"}]
+    assert isinstance(missing, GraphAPIError) and missing.status_code == 404
+    assert [s.path for s in fake.seen if not s.in_batch] == ["/$batch", "/me/messages"]
+    assert fake.counted == 3
+
+
+async def test_a_sub_response_that_does_not_say_its_ids_are_immutable_is_read_alone(fake):
+    """P-A4 is unproven: Graph may honour the preference on lone requests and leave
+    `Preference-Applied` off sub-responses. Then a batched reply's ids can't be trusted
+    to be immutable, so it is read again alone, whose reply says which family it is.
+    Regular ids are never handed out on a batch's silence (review of #296, M1)."""
+    fake.batch_preference_applied = False
+    fake.on("/me/mailFolders/inbox/messages", lambda seen, m: page([{"id": "i1"}]))
+    fake.on("/me/mailFolders/sentitems/messages", lambda seen, m: page([{"id": "s1"}]))
+    family = IdFamily()
+    async with _graph(fake, family=family) as graph:
+        inbox, sent = await graph.get_many(
+            [
+                ("/me/mailFolders/inbox/messages", {"$top": 1}),
+                ("/me/mailFolders/sentitems/messages", {"$top": 1}),
+            ]
+        )
+    assert inbox["value"] == [{"id": "i1"}] and sent["value"] == [{"id": "s1"}]
+    assert family.family == "immutable"  # learned from the lone reads, never "rest"
+    lone = [s.path for s in fake.seen if not s.in_batch and s.path != "/$batch"]
+    assert sorted(lone) == ["/me/mailFolders/inbox/messages", "/me/mailFolders/sentitems/messages"]
+    assert fake.counted == 4  # each read counted twice: in the batch, and alone
+
+
+async def test_a_search_or_an_id_free_reply_in_a_batch_is_not_read_again(fake):
+    """A `$search` reply never votes (its ids are translated), and To Do's replies carry
+    no Outlook ids: neither is read again for a missing header."""
+    fake.batch_preference_applied = False
+    fake.on("/me/messages", lambda seen, m: page([{"id": "x"}]))
+    fake.on("/me/todo/lists/L/tasks", lambda seen, m: page([]))
+    async with _graph(fake) as graph:
+        await graph.get_many(
+            [("/me/messages", {"$search": '"a"'}), ("/me/messages", {"$search": '"b"'})]
+        )
+        await graph.get_many(
+            [("/me/todo/lists/L/tasks", None), ("/me/todo/lists/L/tasks", {"$top": 1})],
+            ids=False,
+        )
+    assert [s.path for s in fake.seen if not s.in_batch] == ["/$batch", "/$batch"]
+
+
+async def test_find_hands_out_immutable_ids_when_sub_responses_say_nothing(fake, monkeypatch):
+    """End to end: find's search rides with the sent table in one batch. With the
+    header off the sub-responses, the table is read again alone, the family is
+    immutable, and the search's ids are translated as before."""
+    from tests import test_intent_find as find_t
+
+    family = IdFamily()
+    monkeypatch.setattr(ids, "ID_FAMILY", family)
+    fake.batch_preference_applied = False
+    env = await find_t.run(fake, kind="message", words="budget review")
+    assert family.family == "immutable"
+    assert any(s.path == "/me/translateExchangeIds" for s in fake.seen)
+    assert env["sections"][0]["items"]
+
+
 async def test_each_request_is_counted_before_it_leaves(fake):
     fake.on("/me/messages", lambda seen, m: page([]))
     fake.on(r"/me/messages/(\w+)", lambda seen, m: {"id": m.group(1)})

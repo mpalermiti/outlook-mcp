@@ -15,7 +15,7 @@ import httpx
 from azure.core.exceptions import ClientAuthenticationError
 from mcp.server.caching import CacheHint
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.types import ContentBlock
+from mcp.types import ContentBlock, TextContent
 from pydantic import BaseModel, ValidationError
 
 from outlook_mcp import __version__, auth, guidance, http_transport, toolsets
@@ -43,6 +43,7 @@ from outlook_mcp.intents import act as intent_act
 from outlook_mcp.intents import agenda as intent_agenda
 from outlook_mcp.intents import brief as intent_brief
 from outlook_mcp.intents import catch_up as intent_catch_up
+from outlook_mcp.intents import envelope as intent_envelope
 from outlook_mcp.intents import find as intent_find
 from outlook_mcp.intents import ids as intent_ids
 from outlook_mcp.intents import open_loops as intent_open_loops
@@ -2276,7 +2277,29 @@ async def outlook_get_mail_tips(ctx: Context, emails: list[str]) -> dict:
 # ── Intent Tools (opt-in `intents` group, preview) ─────────────────────
 
 
+def _compact_answer(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Send an intent tool's envelope as one text block of compact JSON.
+
+    The SDK writes a dict result with indent=2. Intent answers are large and new on
+    every call, so the model reads, and the prompt cache writes, every byte of that
+    indentation: in the step-6 eval (test 4) it was a third of what the intent tools
+    sent. The envelope's size cap already measures the compact form (contracts §1.5).
+    The signature and the docstring are the wrapped tool's, so the advertised schema
+    does not change.
+    """
+
+    @functools.wraps(func)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        result = await func(*args, **kwargs)
+        if isinstance(result, dict):
+            return TextContent(type="text", text=intent_envelope.wire(result))
+        return result
+
+    return wrapper
+
+
 @mcp.tool()
+@_compact_answer
 @_wrap_tool_errors
 async def outlook_find(
     ctx: Context,
@@ -2320,6 +2343,7 @@ async def outlook_find(
 
 
 @mcp.tool()
+@_compact_answer
 @_wrap_tool_errors
 async def outlook_agenda(
     ctx: Context,
@@ -2353,6 +2377,7 @@ async def outlook_agenda(
 
 
 @mcp.tool()
+@_compact_answer
 @_wrap_tool_errors
 async def outlook_open_loops(
     ctx: Context,
@@ -2381,6 +2406,7 @@ async def outlook_open_loops(
 
 
 @mcp.tool()
+@_compact_answer
 @_wrap_tool_errors
 async def outlook_catch_up(
     ctx: Context,
@@ -2404,6 +2430,7 @@ async def outlook_catch_up(
 
 
 @mcp.tool()
+@_compact_answer
 @_wrap_tool_errors
 async def outlook_brief(
     ctx: Context,

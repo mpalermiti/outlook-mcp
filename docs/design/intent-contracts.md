@@ -54,7 +54,7 @@ Envelope
   as_of: utc                        "YYYY-MM-DDTHH:MM:SSZ", when Graph was read
   understood: object                every input as resolved (per contract below)
   sections: list[Section]           ordered most important first; [] when unused
-  partial: bool                     true if any section status ≠ "ok", or trimmed
+  partial: bool                     true if any section status ≠ "ok", or trimmed; as built, exactly when `coverage` says Incomplete, Trimmed or Partial (below)
   failed_sections: list[Failure]
   graph_requests: int               counted Graph requests this call made
   next: list[Suggestion][≤5]
@@ -96,6 +96,12 @@ Reason / Warning
 
 **`coverage`** (added after the step-6 eval, where agents re-read with classic tools what an answer already held). One line from the read tools (`find`, `agenda`, `open_loops`, `catch_up`, `brief`), right after `outcome`: what the call read (folders, calendars, task lists, the window, counts); whether that is complete; and the one call for anything it left out (a section past its cap, full text behind a preview). One function writes the status from the envelope's state, and the safe state is the default: "Complete" only when the tool vouches that it records every bounded read that may have stopped early (a `$top` that came back full or with a nextLink, a page budget, a skip, a failure) and none did, `outcome` is not `incomplete`, every section is `ok`, nothing was trimmed, no section shows fewer items than it counted or counts without listing, no day lists fewer events than it counted, and nothing under `understood` says a check failed, a gap was skipped or a cursor dropped; otherwise it says which (Incomplete, Trimmed, Shown in part, Partial, with the cause named) and the step: call again for a section that failed or ran out of budget or time, narrow for a read that was cut, the loaded tool for the rest of a capped section, or that no loaded tool lists it. The "Read" clause speaks only for sections that finished. It names only loaded tools; and it is built from fixed server words, numbers, UTC times and tool names, never from Graph text (1.3). Bounded at 600 characters and not counted in the size cap (1.5). Built in `intents/coverage.py`.
 
+**`partial` follows the line** (the PR 288 review's nit: the line said "Partial" for shown messages whose sender was not checked while the field stayed false). The same function settles both, from the same facts: `partial` is true exactly when the status says Incomplete, Trimmed or Partial. A section listed only to its cap ("Shown in part", "Counted, not listed") was read whole, so that alone leaves it false. A `partial` with no cause the line has words for still says "Partial: part of it was not read (see understood)".
+
+**What is sent** (step 7a, step 0). Test 4 of the step-6 eval, intent tools alone, used fewer tokens than classic and cost more: the answers were large and new on every call, so the prompt cache wrote them in full. Two changes followed, measured over test 4's 380 recorded intent results with `scripts/intent_answer_sizes.py` (3.71M characters before, 2.05M after, −45%):
+- The envelope goes out as one text block of compact JSON (`envelope.wire`, the form 1.5 measures), not the SDK's indent=2. That indentation was a third of the characters.
+- `envelope.lighten` leaves out what repeats another field or says nothing, before the size cap. No agent in test 4 read or passed on any of it. The fields are listed in 1.4 under "Left out". Ids an agent needs, `outcome`, `coverage`, and the trust fields (`sender_auth.result`, `why`, `warnings`, `others_wrote`) are never left out.
+
 ### 1.2 `outcome` values
 
 | Tool kind | Values |
@@ -127,12 +133,12 @@ These value types may appear outside `others_wrote`; nothing else may:
 
 Keys inside `others_wrote`, each with a length cap:
 - `subject` 120
-- `preview` 160
+- `preview` 160 (100 past a section's fifth item, 1.4 "Left out")
 - `name` 64, the display name
 - `location` 80
 - `title` 120, for a task or rule
 - `file_name` 120
-- `body_preview` 160
+- `body_preview` 160 (likewise)
 - `organizer_name` 64
 - `address_text` 254
 
@@ -178,17 +184,28 @@ Item fields by kind. All of them also carry `why`, `warnings` and `others_wrote`
 | `NO_HEADER` or `UNREADABLE` | `unverified` |
 | headers not fetched | `not_checked` |
 
+**Left out** (as built, step 7a step 0, `envelope.lighten`):
+- A message's `folder_id`. It is an opaque id that no agent used (0 of 559 in test 4). `folder` names the folder when it is known.
+- These fields when null, since absent means none: `flag`, `folder`, `first_seen`, `series_master_id`, `attendee_count`, `linked_message_id`, `message_count`, and `signals.name_match`.
+- `sender_auth.from_domain` when it is null or the domain of the address beside it. It is shown when it differs, which is the case that matters.
+- In a thread, `conversation_id` when it equals `id` (a thread's id is its conversation id), and `last_at` when it equals `waiting_since`.
+- An event time's `zone` when it is the answer's zone (`understood.zone`, or `understood.window.zone`).
+- A non-person item's `signals` when they name no match and no contact: the items already come in score order. A person keeps them.
+- Previews past a section's fifth item are cut to 100 characters. In test 4, an agent quoted from the first item's preview a quarter of the time, and from those further down 9-15% of the time.
+- Every agenda event, in `overlaps` and `invites` too, names its calendar by its index in `understood.calendars`, as a day's events already did.
+- `understood.filters` and `understood.selection` (find) list only the options that have a value.
+
 ### 1.5 Size cap
 
-The serialized result (`json.dumps(env, ensure_ascii=False, separators=(",", ":"))`) is capped at **24,000 characters**, about 6,000 proxy tokens. The cap does not apply to `plan`, `receipt` and `cursor`, which have their own limits (§5.9, §6.1, §7.1).
+The serialized result (`json.dumps(env, ensure_ascii=False, separators=(",", ":"))`, which is also what is sent, 1.1) is capped at **24,000 characters**, about 6,000 proxy tokens. The cap does not apply to `plan`, `receipt` and `cursor`, which have their own limits (§5.9, §6.1, §7.1).
 
 Trimming is deterministic and stops as soon as the result fits:
-1. Remove items from the last section, then the one before it, keeping at least one item per section. `total` stays as it was.
+1. Remove items from the last section, then the one before it, keeping at least one item per section. `total` stays as it was. An item with a follow-up flag reason (`flag_due`, `flag_overdue`, `flagged`) is not removed in this step.
 2. Cut every `others_wrote.preview` and `body_preview` to 80 characters.
 3. Drop `preview` and `body_preview` entirely.
-4. Remove items down to zero per section, again from the last section first.
+4. Remove items down to zero per section, again from the last section first: every item without a follow-up flag, then those with one.
 
-Any trim sets `trimmed: true` and `partial: true`.
+Any trim sets `trimmed: true` and `partial: true`. Flagged items go last because a flag is the owner's own word that something is open (step-6 eval 4, H017: "Which emails are flagged and still open?" lost flagged waits to the cap and the trim).
 
 ### 1.6 Closed vocabularies (`why` / `warnings`)
 
@@ -196,7 +213,7 @@ These lists are exhaustive. A test fails on any other code.
 
 **why:**
 - People: `exact_address`, `exact_name`, `first_name`, `name_prefix`, `name_contains`, `written_to` {count, last, basis: "scan" \| "search"}, `saved_contact`.
-- Mail: `you_are_on_to`, `you_are_on_cc`, `only_recipient`, `sender_written_to`, `sender_saved_contact`, `no_reply_from_you`, `reply_from_them` {at}, `you_replied` {at}, `flag_due` {due}, `flag_overdue` {due}, `high_importance`, `has_attachments`, `search_match`, `filter_match`, `you_wrote_in_thread` {at}.
+- Mail: `you_are_on_to`, `you_are_on_cc`, `only_recipient`, `sender_written_to`, `sender_saved_contact`, `no_reply_from_you`, `reply_from_them` {at}, `you_replied` {at}, `flag_due` {due, message_id?}, `flag_overdue` {due, message_id?}, `flagged` {message_id?} (a flag with no due date), `high_importance`, `has_attachments`, `search_match`, `filter_match`, `you_wrote_in_thread` {at}. On a thread item, `message_id` names the flagged message when it is not the latest one.
 - Events: `organizer_you`, `organizer_written_to`, `not_responded`, `overlaps` {with: id}, `today`, `changed_since_cursor`, `cancelled`, `meeting_with_them`.
 - Tasks: `due_today`, `due_in_window`, `overdue` {due}, `linked_to_message`.
 
@@ -246,6 +263,8 @@ Rules:
 | a `$batch` chained with `dependsOn` | 1: Graph sends its sub-requests one at a time **[doc I1]** |
 
   The limiter is per process, and every request from the Graph client goes through it, intent and classic tools alike. Sections run concurrently under it.
+- **Independent reads go out together** (as built, step 7a step 0: test 4 made 3.7 times classic's Graph requests). Reads that don't depend on one another share one unordered `$batch` (`IntentGraph.get_many`). Each result is the body or the `GraphAPIError` a lone read would give, so fallbacks (P-SI1, P-H1a, a missing Archive) work as before. The batched reads are agenda's and brief's calendar views, To Do lists after the first, find's and brief's search with the sent table (Q1), open_loops' L1 to L3, and brief's P2 and P3. Each sub-request still spends one from the budget, so the ceilings below don't change; what drops is the HTTP requests, an estimated 24% on test 4's workload (24.2 a run to about 18.4).
+  - **Ids stay immutable inside a batch, or the read goes alone** (review of #296, M1). A successful id-bearing sub-response whose `Preference-Applied` does not say `IdType="ImmutableId"` is read again as a lone request, whose reply sets the family as any lone read's does. So a batch never hands out regular ids on its silence; if Graph ever stops returning the header on sub-responses, the cost is requests, not correctness. P-A4 has a live guard, `test_p_a4_a_batched_read_says_its_ids_are_immutable`, which also follows a nextLink out of a batched first page.
 - **Error routing:**
   - These propagate at once and fail the whole call: `AuthRequiredError`, a refused token refresh, `ReadOnlyError`, `PermissionDeniedError`, and any `OutlookMCPError` that isn't a `GraphAPIError`.
   - A `GraphAPIError` inside a section becomes a `Failure`.
@@ -1826,7 +1845,7 @@ Every page uses the same conventions:
 | rule | 1 |
 | folder | ≤ 2 |
 
-Maximum **23**, under a ceiling of 30. As built since live round 1, every `$search` whose ids are handed out (Q2, and the message, thread, file and draft searches) is followed by one `POST /me/translateExchangeIds`: live, a `$search` returns regular ids while lists return immutable ones (P-SR1). The light path is then at most 6.
+Maximum **23**, under a ceiling of 30. As built since step 7a step 0, a mail search and the sent table (Q1) go out in one `$batch` (1.8). As built since live round 1, every `$search` whose ids are handed out (Q2, and the message, thread, file and draft searches) is followed by one `POST /me/translateExchangeIds`: live, a `$search` returns regular ids while lists return immutable ones (P-SR1). The light path is then at most 6.
 
 **Docstring** (at most 450 characters): what each kind finds; that words are names or search words, never roles; that a single match is acted on only when it's an exact id or address or someone you've written to, and otherwise candidates come back.
 
@@ -1945,8 +1964,8 @@ The **look-ahead** H = max(end of today, local time, window end), capped at now 
 | L1 | Sent Items in the window: `$filter=sentDateTime ge <start>&$orderby=sentDateTime desc&$select=id,conversationId,from,toRecipients,ccRecipients,bccRecipients,sentDateTime,flag&$top=100` | 3 |
 | L2 | Inbox in the window: `$filter=receivedDateTime ge <start>&$orderby=receivedDateTime desc&$select=id,conversationId,from,toRecipients,ccRecipients,receivedDateTime,inferenceClassification,importance,subject,bodyPreview&$top=100` | 3 |
 | L3 | Archive in the window, the same query | 1 |
-| L4 | F1, flagged mail | 1 |
-| L5 | F2, reply checks for flagged *sent* mail older than the window | 5 |
+| L4 | F1, flagged mail (as built: read for both directions, once per call) | 1 |
+| L5 | F2, reply checks for flagged mail older than the window, sent and received together (as built) | 5 |
 | L6 | headers for waiting_on_me candidates whose sender isn't known | 10 |
 | L7 | person, light path | 5 |
 | L8 | `words`: one `$search` over all mail, `$top=25` | 1 |
@@ -1965,12 +1984,12 @@ The **look-ahead** H = max(end of today, local time, window end), capped at now 
 - not bulk or auto-generated, where headers were read (L6, unknown senders only);
 - now − received ≥ `older_than`.
 
-Rank: To before Cc; then sender known (count, descending); then waiting longest first; then id. Fields: the thread item (§1.4) with `waits_on: "me"` and `waiting_since`. why: `you_are_on_to` or `you_are_on_cc`, `sender_written_to`, `no_reply_from_you`. Cap 25.
+Rank: flagged first (a conversation with a flagged message among those read, due soonest first, no due date last); then To before Cc; then sender known (count, descending); then waiting longest first; then id. Fields: the thread item (§1.4) with `waits_on: "me"` and `waiting_since`. why: `flag_due`, `flag_overdue` or `flagged` when flagged, `you_are_on_to` or `you_are_on_cc`, `sender_written_to`, `no_reply_from_you`. Cap 25.
 
-**waiting_on_them:** L(c) is my letter (not an `eventMessage`), with at least one recipient outside `me`, sent at least `older_than` ago. Flagged sent mail older than the window, where F2 finds no reply, is included too.
+**waiting_on_them:** L(c) is my letter (not an `eventMessage`), with at least one recipient outside `me`, sent at least `older_than` ago. Flagged sent mail older than the window, where F2 finds no reply, is included too. As built, so is received flagged mail older than the window in **waiting_on_me**, where F2 finds no later letter of the owner's (below).
 - The thread item adds `waits_on: "them"` and `waiting_for: list[address]`: To recipients first, then Cc, `me` excluded.
-- why includes `flag_due` or `flag_overdue` when flagged.
-- Oldest first; cap 25.
+- why includes `flag_due`, `flag_overdue` or `flagged` when a message in the conversation is flagged.
+- Flagged first, then oldest first; cap 25.
 
 **Filters:**
 - `person` keeps conversations where the address appears in any message of the conversation in the data.
@@ -1985,10 +2004,19 @@ Rank: To before Cc; then sender known (count, descending); then waiting longest 
 - L6 reads the 8 top-ranked waits, known senders included (review C1), and `draft_reply` goes only to a wait whose check ran and did not fail. L9 reads 4 conversations, the newest 3 messages each, and judges a conversation by its latest message that is not a draft.
 - When a window read is cut at its cap, only conversations whose latest message is at least as new as the oldest message read from every capped folder are judged; `understood.judged_since` and `conversations_not_judged` say so, and the answer is `incomplete` (review C2).
 - One deadline from the start of the call covers the person and word lookups and the core read too (review C3).
+- L1, L2 and L3's first pages go out in one `$batch` (1.8, step 7a step 0); later pages are followed one at a time.
 - Worst case 36 requests (L7 3-5, L8 1, L1 3, L2 3, L3 1, L9 4, L4 1, L5 5, the two folder ids, 5 confirmations, L6 8); 38 with both P-SI1 fallbacks.
 - A conversation whose latest message is a meeting message is skipped, not read by its message before.
 - L1 also selects `parentFolderId`, `subject`, `bodyPreview` and the eventMessage cast (P-SI1, read again without the cast on a 400). F1 also selects the recipients and the subject, so a flagged letter says whom it waits on.
-- P-D3a's fallback scans Sent Items only (open_loops reads flags only for sent letters), and the section's `total_exact` is false.
+- Flagged mail (step-6 eval 4, H017: "Which emails are flagged and still open?" got 1 of 4, because flagged conversations with a recent latest message ranked past the cap, and no item said it was flagged). L2 and L3 also select `flag`. A conversation is flagged when any message read in it is (the owner flags the message that asked, and the thread moves on), and its item carries `flag_due`/`flag_overdue` {due} or `flagged`, with `message_id` when the flag is on an earlier message. Flagged conversations rank first in both sections, and the size trim takes them last (1.5). A flag also keeps a wait that would be left out as filed as Other, as list or machine mail, or as not addressed to the owner: those filters drop mail nobody waits on, and the flag says the owner does.
+- Flags older than the window (review of #294, S4). "Not read: older conversations (unless flagged)" was true only of the owner's flagged letters: a received message flagged weeks ago and never answered was absent under a line that said Complete. As built:
+  - F1 is read once for both sections (`_older_flags`), and its rows mark any conversation in the window whose flagged message is older than the window.
+  - The flags in conversations outside the window share L5's five reply checks, soonest due first, one per conversation. A sent letter stays while no checked reply from someone it went to came (B1). A received message stays while the owner has not written later in its conversation; it needs no confirmed reply, so it costs no confirmation reads. It lists in `waiting_on_me` with its conversation's newest message read as the latest. More flags than checks add `flagged_letters_beyond_5`.
+  - With `direction=on_me`, F1 and the checks are read too. If F1 fails, `waiting_on_me` still answers from the window and adds `flagged_mail_unread` ("flagged mail could not be read", call again); `waiting_on_them` fails, as before.
+  - A flagged message in Junk or Deleted Items is no open loop (review round 2, R1): dealt with and deleted, or never wanted. When F1 holds any received flag, the two folders' ids are read once (one batch), the flags there are dropped before the checks, so they take no check, and the same ids serve the confirmations and keep a later message there from being a conversation's latest. If those ids can't be read, `junk_not_told_apart` is named.
+  - The worst case does not change, since the checks are shared and the folder ids are the ones the confirmations already read: 36, or 38 with both P-SI1 fallbacks. P-D3a's fallback costs the refused F1 and two scans (Sent Items, and the Inbox when received flags are wanted, not the Archive), two more than F1: 40 at most, the ceiling. Past it the budget skips a section (`skipped_budget`, the line Incomplete); the tests pin both.
+- An account with no Archive is named under "Not read" ("Archive (there is none)"), and that alone no longer sets `partial`: nothing there went unread.
+- P-D3a's fallback scans Sent Items, and the Inbox too when `waiting_on_me` is asked for (received flags; not the Archive, to stay within the ceiling), and the sections' `total_exact` is false.
 - A failed reply check keeps the flagged letter and lists its id in `understood.reply_checks_failed`; a failed header read reads `not_checked` and the item stays.
 - An account without an Archive folder (404) adds `archive` to `not_covered`. Caps that cut a read add `sent_beyond_300`, `inbox_beyond_300`, `archive_beyond_100`, `flags_beyond_first_page`, `flagged_letters_beyond_5` or `searched_conversations_beyond_9`, and set `partial`.
 - The window must start in the past and reach now. `older_than` is an offset (units m, h, d, w), at most 365 days.
@@ -2053,9 +2081,9 @@ Rank: To before Cc; then sender known (count, descending); then waiting longest 
   - a day item carries `events_total`, and its events are concise (times local, no organizer);
   - free time never starts before now, so a past day has none;
   - each view is read with `$orderby=start/dateTime`, so a capped read is the window's head; past the last event read on a capped calendar nothing is free, `understood.events_read_until` says where, the calendar sections are `total_exact: false` and the answer is `incomplete`;
-  - a day's events name their calendar by its index in `understood.calendars`; when the answer is too long, day events lose their location, then the last days lose their events (counted in `events_total`), before the envelope's own trim;
+  - every event names its calendar by its index in `understood.calendars` (a day's events from the start; overlaps and invites since step 7a step 0); when the answer is too long, day events lose their location, then the last days lose their events (counted in `events_total`), before the envelope's own trim;
   - an overlap item names at most five others;
-  - P-H1a's refusal is remembered for the call, so the fallback costs one request;
+  - P-H1a's refusal is remembered for the call, so the fallback costs one request: the first list is read alone, and the others then go out together in one `$batch` (1.8); every calendar's first page goes out in one `$batch` too;
   - `brief_meeting` is offered only for a meeting the owner organizes or has accepted.
   - "The owner organizes it" is Graph's `isOrganizer`, never the organizer's address (live round 1, P-SI1 (b): the owner's own events read true; a received meeting naming the owner reads false with response `organizer`). In catch_up and brief, that response on a meeting the owner doesn't organize carries `stranger_invite`, as in find.
 
@@ -2156,6 +2184,7 @@ Sections:
 
 **As built:**
 - M0 reuses the resolver's event search (up to 3 pages on each of 5 calendars, and the sent table), so the meeting path is at most 25, not 15. The topic path also reads the sent table (Q1), so a sender's `known` and the lookalike checks are real: at most 22, not 19.
+- Requests that go out together (1.8, step 7a step 0): P2 with P3; T1 with the sent table; T2's calendar views.
 - P3 keeps only letters that list the exact address (P-SE1) and fall within the window. The owner's mail is what is in Sent Items; a message elsewhere that only claims the owner's address is on neither side of a loop.
 - M3's search is built from the subject, which someone else may have written: it runs, but is not echoed in `understood.queries` (`understood.queries_not_echoed` counts it). A message matches when one of the event's people other than the owner is on it.
 - `others_wrote` gains `company`, `job_title`, `phones` and `birthday` for a saved contact's details. Attendee items are people (§2.4's `Who`) with `response` and `type`.
@@ -2265,7 +2294,7 @@ Fetched 2026-11-26. "Allowed" means the "Delegated (personal Microsoft account)"
 | **P-MK1** | WRITE | Create an event with the `IntentPlan` property; query it with the `find_events_by_key` filter at 0 s, 1 s, 5 s and 30 s | found at 0 s means the marker guards a fast retry. Later means `transactionId` is the only fast guard | §5.12 |
 | P-A2 | GET | `GET /me/mailFolders/inbox/messages?$top=1&$select=id` with and without `Prefer: IdType="ImmutableId"` | `Preference-Applied` present means immutable. This sets expectations only; each process detects at run time (§6.3) | — |
 | P-A3 | WRITE | With the header, move to `deleteditems`, then GET the same id | 200 means stable | §6.3 |
-| P-A4 | GET | a `$batch` sub-request carrying the header | its id is immutable, and `Preference-Applied` shows in the sub-response headers | §6.3 |
+| P-A4 | GET | a `$batch` sub-request carrying the header | its id is immutable, and `Preference-Applied` shows in the sub-response headers. As built: a live guard (`test_live_intent_read_queries.py`), and a sub-response without it is read again alone (1.8) | §6.3 |
 | P-A6 | GET | a To Do task id with and without the header | identical means unaffected | §6.3 |
 | P-B1 | WRITE | A stale `If-Match` on (a) a single-event PATCH and (b) an `accept` POST on B's invite | 412 or 2xx, each. If (b) is ignored, a real response goes to B: between test accounts only | §5.11 |
 | P-B2 | WRITE | A stale `If-Match` on a message PATCH | 412 or 2xx | §5.11 |

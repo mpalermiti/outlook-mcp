@@ -275,6 +275,245 @@ def test_trim_order_is_items_then_previews_then_everything():
     assert [s["total"] for s in tiny["sections"]] == [3, 3]
 
 
+def test_flagged_items_are_trimmed_last():
+    """Eval-4, H017: a flagged item is the clearest open loop there is. Step 1 passes
+    over it, and step 4 takes it only after every unflagged item, in any section."""
+    flag = [{"code": "flag_overdue", "due": "2026-11-20T00:00:00Z"}]
+    a = [_item(n, preview="z" * 160) for n in range(4)]
+    b = [_item(n, preview="z" * 160) for n in range(10, 14)]
+    b[3]["why"] = flag  # the last item of the last section: the first one step 1 meets
+    env = _envelope([section("a", a, cap=10), section("b", b, cap=10)])
+    full = _size(env)
+
+    def ids_after(cap: int) -> list[list[str]]:
+        trimmed = envelope.trim_to_cap(env, cap=cap)
+        return [[i["id"][-2:] for i in s["items"]] for s in trimmed["sections"]]
+
+    # Step 1: section b loses its last unflagged item, not the flagged one after it.
+    assert ids_after(full - 300) == [["x0", "x1", "x2", "x3"], ["10", "11", "13"]]
+    # Further in, b keeps only its flagged item: it is the one item step 1 leaves.
+    assert ids_after(full - 1000)[1] == ["13"]
+    # Step 4: every unflagged item goes, section a's too, before the flagged one.
+    bare = {**b[3], "others_wrote": {"subject": b[3]["others_wrote"]["subject"]}}
+    only_flagged = _size(_envelope([section("a", [], cap=10), section("b", [bare], cap=10)]))
+    assert ids_after(only_flagged) == [[], ["13"]]
+    assert ids_after(400) == [[], []]
+
+
+# ── What the answer leaves out (step 7a, step 0) ──────────────────────────
+# Test 4 of the step-6 eval: intent answers were large and new on every call, so the
+# prompt cache wrote them in full. Fields that repeat another, or are empty, are
+# left out of what is sent; nothing an agent reads or passes on is.
+
+CONV = "AQQkADAwATNiZmYAZS1iZjNkLTliMzAtMDACLTAwCgAQAI42Kw6uyRtNm"
+
+
+def _message(**over) -> dict:
+    item = {
+        "kind": "message",
+        "id": ID,
+        "conversation_id": CONV,
+        "received": "2026-11-25T21:10:00Z",
+        "folder": None,
+        "folder_id": "AQMkADAwATNiZmYAZS1iZjNkLTliMzAtMDACLTAwCgAuAAAD4WN4wx45fk2IU",
+        "from": {
+            "address": "chris@roofing.example.com",
+            "known": False,
+            "sender_auth": {"result": "verified", "from_domain": "roofing.example.com"},
+        },
+        "to_me": "to",
+        "has_attachments": False,
+        "is_read": False,
+        "flag": None,
+        "first_seen": None,
+        "signals": {"score": 10, "name_match": None, "saved_contact": False},
+        "why": [],
+        "warnings": [],
+        "others_wrote": others_wrote(subject="Roof", preview="p" * 160),
+    }
+    return {**item, **over}
+
+
+def _thread(**over) -> dict:
+    item = {
+        "kind": "thread",
+        "id": CONV,
+        "conversation_id": CONV,
+        "last_message_id": ID,
+        "last_from": {"address": "dana@example.com", "known": True},
+        "last_at": "2026-11-20T09:00:00Z",
+        "message_count": None,
+        "waits_on": "me",
+        "waiting_since": "2026-11-20T09:00:00Z",
+        "sender_auth": {"result": "not_checked", "from_domain": None},
+        "why": [],
+        "warnings": [],
+        "others_wrote": others_wrote(subject="Lease"),
+    }
+    return {**item, **over}
+
+
+def test_a_message_leaves_out_the_folder_id_and_empty_fields():
+    (sent,) = envelope.lighten({"understood": {}, "sections": [section("m", [_message()], cap=5)]})[
+        "sections"
+    ][0]["items"]
+    assert "folder_id" not in sent  # an opaque id no agent used (0 of 559 in test 4)
+    for empty in ("folder", "flag", "first_seen"):
+        assert empty not in sent, empty
+    # Signals that name no match and no contact: the items are in score order already.
+    assert "signals" not in sent
+    # What an agent reads or passes on stays: ids, the trust fields, false values.
+    assert sent["id"] == ID and sent["conversation_id"] == CONV
+    assert sent["is_read"] is False and sent["has_attachments"] is False
+    assert sent["why"] == [] and sent["warnings"] == []
+    assert sent["others_wrote"]["preview"] == "p" * 160
+
+
+def test_the_sender_check_names_its_domain_only_when_it_differs_from_the_address():
+    same, other, unchecked = envelope.lighten(
+        {
+            "understood": {},
+            "sections": [
+                section(
+                    "m",
+                    [
+                        _message(),
+                        _message(
+                            **{
+                                "from": {
+                                    "address": "chris@roofing.example.com",
+                                    "known": False,
+                                    "sender_auth": {
+                                        "result": "failed",
+                                        "from_domain": "r00fing.example.net",
+                                    },
+                                }
+                            }
+                        ),
+                        _thread(),
+                    ],
+                    cap=5,
+                )
+            ],
+        }
+    )["sections"][0]["items"]
+    assert same["from"]["sender_auth"] == {"result": "verified"}
+    assert other["from"]["sender_auth"] == {
+        "result": "failed",
+        "from_domain": "r00fing.example.net",
+    }
+    assert unchecked["sender_auth"] == {"result": "not_checked"}
+
+
+def test_a_thread_says_its_conversation_and_wait_once():
+    (thread,) = envelope.lighten(
+        {"understood": {}, "sections": [section("t", [_thread()], cap=5)]}
+    )["sections"][0]["items"]
+    # A thread's id is its conversation id; the wait began with its latest message.
+    assert thread["id"] == CONV and "conversation_id" not in thread
+    assert thread["waiting_since"] == "2026-11-20T09:00:00Z" and "last_at" not in thread
+    assert "message_count" not in thread
+    assert thread["last_message_id"] == ID and thread["waits_on"] == "me"
+    # Unequal values are both kept.
+    (odd,) = envelope.lighten(
+        {
+            "understood": {},
+            "sections": [
+                section("t", [_thread(id="other", last_at="2026-11-21T09:00:00Z")], cap=5)
+            ],
+        }
+    )["sections"][0]["items"]
+    assert odd["conversation_id"] == CONV and odd["last_at"] == "2026-11-21T09:00:00Z"
+
+
+def test_an_event_time_names_its_zone_only_when_the_answer_does_not():
+    when = {"utc": "2026-11-26T17:00:00Z", "local": "2026-11-26T09:00:00-08:00"}
+    event = {
+        "kind": "event",
+        "id": ID,
+        "series_master_id": None,
+        "start": {**when, "zone": "America/Los_Angeles"},
+        "end": {**when, "zone": "Europe/Paris"},
+        "attendee_count": None,
+        "why": [],
+        "warnings": [],
+        "others_wrote": {},
+    }
+    day = {"kind": "day", "id": "2026-11-26", "events": [event], "why": [], "warnings": []}
+    day["others_wrote"] = {}
+    light = envelope.lighten(
+        {
+            "understood": {"window": {"zone": "America/Los_Angeles"}},
+            "sections": [section("e", [event], cap=5), section("d", [day], cap=5)],
+        }
+    )
+    sent = light["sections"][0]["items"][0]
+    assert sent["start"] == when and sent["end"]["zone"] == "Europe/Paris"
+    assert "series_master_id" not in sent and "attendee_count" not in sent
+    assert sent["others_wrote"] == {}  # every item carries it (§1.1), empty or not
+    nested = light["sections"][1]["items"][0]
+    assert nested["events"][0]["start"] == when
+
+
+def test_find_echoes_only_the_filters_it_was_given():
+    understood = {
+        "kind": "message",
+        "filters": {"sender": None, "after": "2026-11-01T00:00:00Z", "folder": None},
+        "selection": {"mode": "search", "from": [], "words": "2209", "older_than": None},
+        "queries": ['"2209"'],
+    }
+    light = envelope.lighten({"understood": understood, "sections": []})["understood"]
+    assert light["filters"] == {"after": "2026-11-01T00:00:00Z"}
+    assert light["selection"] == {"mode": "search", "words": "2209"}
+    assert light["queries"] == ['"2209"'] and light["kind"] == "message"
+
+
+def test_a_person_keeps_its_signals_without_the_empty_ones():
+    person = {
+        "kind": "person",
+        "id": "person:sam@example.com",
+        "signals": {"score": 40, "name_match": "first_or_last", "saved_contact": True},
+        "why": [],
+        "warnings": [],
+        "others_wrote": {"name": "Sam"},
+    }
+    shown = envelope.lighten({"understood": {}, "sections": [section("p", [person], cap=5)]})
+    assert shown["sections"][0]["items"][0]["signals"] == person["signals"]
+    checked = {
+        **person,
+        "address": "sam@example.com",
+        "sender_auth": {"result": "verified", "from_domain": "example.com"},
+    }
+    shown = envelope.lighten({"understood": {}, "sections": [section("p", [checked], cap=5)]})
+    assert shown["sections"][0]["items"][0]["sender_auth"] == {"result": "verified"}
+    unmatched = {**person, "signals": {"score": 3, "name_match": None, "saved_contact": False}}
+    shown = envelope.lighten({"understood": {}, "sections": [section("p", [unmatched], cap=5)]})
+    assert shown["sections"][0]["items"][0]["signals"] == {"score": 3, "saved_contact": False}
+
+
+def test_previews_past_the_first_items_are_shorter():
+    """Agents quoted the first item's preview most (a quarter of the time in test 4),
+    and those further down less; their previews are cut to 100 characters."""
+    items = [_message(id=f"{ID}{n}") for n in range(7)]
+    sent = envelope.lighten({"understood": {}, "sections": [section("m", items, cap=10)]})
+    previews = [i["others_wrote"]["preview"] for i in sent["sections"][0]["items"]]
+    assert [len(p) for p in previews] == [160] * envelope.PREVIEW_FULL_ITEMS + [100, 100]
+    assert previews[-1].endswith("…")
+    assert all(i["others_wrote"]["subject"] == "Roof" for i in sent["sections"][0]["items"])
+
+
+def test_lighten_leaves_its_input_alone():
+    item = _message()
+    env = {"understood": {}, "sections": [section("m", [item], cap=5)]}
+    envelope.lighten(env)
+    assert item == _message()
+
+
+def test_the_envelope_is_built_light():
+    env = _envelope([section("matches", [_message()], cap=5)])
+    assert "folder_id" not in env["sections"][0]["items"][0]
+
+
 # ── The budget ────────────────────────────────────────────────────────────
 
 

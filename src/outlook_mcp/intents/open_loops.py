@@ -6,10 +6,13 @@ own letter to someone else. These are candidates for the agent to judge, never
 verdicts: nothing here knows whether a message needs an answer.
 
 The data is a look-back window (14 days unless given) of Sent Items (L1), the
-Inbox (L2) and the Archive (L3). Flagged letters older than the window are added
-when no reply came (§8.2: F1 and the F2 reply checks, L4 and L5). Unknown senders
+Inbox (L2) and the Archive (L3). Flagged mail older than the window is added: the
+owner's letters when no reply came, received messages when the owner has not written
+since (§8.2: F1 and the F2 reply checks, L4 and L5, read once for both sections). Unknown senders
 of what waits on the owner get a header read (L6): mailing-list and machine mail
-is dropped, and the sender check is shown. ``person`` narrows to conversations a
+is dropped, and the sender check is shown. A conversation with a flagged message
+ranks first and says so, and its flag keeps it even when filed as Other or sent by
+a list (eval-4, H017). ``person`` narrows to conversations a
 person is in (the light path, L7); ``words`` to the conversations a search finds
 (L8), reading the latest message of those outside the window (L9). 38 requests at
 most, under a ceiling of 40.
@@ -42,9 +45,10 @@ from outlook_mcp.intents.envelope import (
 )
 from outlook_mcp.intents.flags import (
     Flags,
-    flag_reasons,
+    flag_due,
     flagged_mail,
     is_flagged,
+    not_reply_folders,
     reply_checks,
 )
 from outlook_mcp.intents.people import (
@@ -56,7 +60,9 @@ from outlook_mcp.intents.people import (
     sender_of,
 )
 from outlook_mcp.intents.reading import (
+    Once,
     header_reads,
+    more_pages,
     outcome_of,
     recipients_of,
     thread_item,
@@ -88,7 +94,7 @@ PAGE_TOP = 100
 SENT_PAGES = 3  # L1
 INBOX_PAGES = 3  # L2
 ARCHIVE_PAGES = 1  # L3
-FLAG_CHECKS = 5  # L5
+FLAG_CHECKS = 5  # L5: the reply checks of flags older than the window, sent and received
 HEADER_READS = 8  # L6: the top-ranked waits, whoever they claim to be from (review C1)
 PERSON_LIMIT = 5  # L7
 SEARCH_TOP = 25  # L8
@@ -102,12 +108,13 @@ SENT_SELECT_PLAIN = (
     "parentFolderId,subject,bodyPreview"
 )
 SENT_SELECT = SENT_SELECT_PLAIN + ",microsoft.graph.eventMessage/meetingMessageType"
-# L2 and L3's list, plus `parentFolderId`.
+# L2 and L3's list, plus `parentFolderId`, and `flag`: a conversation with a flagged
+# message ranks first and says so (eval-4, H017).
 RECEIVED_SELECT = (
     "id,conversationId,from,toRecipients,ccRecipients,receivedDateTime,"
-    "inferenceClassification,importance,subject,bodyPreview,parentFolderId"
+    "inferenceClassification,importance,subject,bodyPreview,parentFolderId,flag"
 )
-LATEST_SELECT = RECEIVED_SELECT + ",sentDateTime,flag,isDraft"
+LATEST_SELECT = RECEIVED_SELECT + ",sentDateTime,isDraft"
 SEARCH_SELECT = "id,conversationId"
 NOT_COVERED = ["rule_filed_folders", "junk", "older_than_window_unless_flagged_or_searched"]
 _OFFSET = re.compile(r"^-?(\d{1,5})([mhdw])$", re.IGNORECASE)
@@ -154,6 +161,27 @@ class _Core:
     not_judged: int = 0
     searched_unread: int = 0
     searched_unjudged: int = 0
+
+
+@dataclass
+class _Older:
+    """L4 and L5, read once for both sections: every flag (F1), and the flags older
+    than the window that are still open after their reply check (F2).
+
+    - ``by_conversation``: the soonest-due flagged message of each conversation, any
+      folder, so a conversation in the window whose flag is older is marked too.
+    - ``sent_open``: the owner's flagged letters no reply settled, ``(row, sent)``.
+    - ``received_open``: flagged messages the owner has not answered since, with the
+      newest message read in their conversation, ``(row, received, latest)``.
+    - ``notes``: ``not_covered`` codes and the checks that failed or could not be
+      confirmed, said once in ``understood``.
+    """
+
+    by_conversation: dict[str, dict]
+    sent_open: list[tuple[dict, datetime]]
+    received_open: list[tuple[dict, datetime, dict]]
+    notes: dict
+    exact: bool
 
 
 def _conversation_of(row: dict) -> str:
@@ -275,6 +303,7 @@ async def read_open_loops(
         failed: list[dict] = []
         understood_extra: dict = {}
         me_notes: dict = {}
+        flag_codes: list[str] = []
         exact = True
         if core_result.status != "ok":
             for name in names:
@@ -288,11 +317,25 @@ async def read_open_loops(
                     return False
                 return resolved is None or resolved in _people_in(mails)
 
-            async def on_me() -> list[dict]:
-                return await _waiting_on_me(lookup, core, keep, waited, me_notes)
+            async def read_older() -> _Older:
+                return await _older_flags(
+                    lookup,
+                    core,
+                    sent_wanted="waiting_on_them" in names,
+                    received_wanted="waiting_on_me" in names,
+                    waited=waited,
+                    start=start,
+                    resolved=resolved,
+                    searched=searched,
+                )
 
-            async def on_them() -> tuple[list[dict], dict, bool]:
-                return await _waiting_on_them(lookup, core, keep, waited, start, resolved, searched)
+            older_once = Once(read_older)
+
+            async def on_me() -> tuple[list[dict], bool]:
+                return await _waiting_on_me(lookup, core, keep, waited, me_notes, older_once)
+
+            async def on_them() -> tuple[list[dict], bool]:
+                return await _waiting_on_them(lookup, core, keep, waited, older_once)
 
             runs = []
             if "waiting_on_me" in names:
@@ -306,17 +349,21 @@ async def read_open_loops(
                     sections.append(section(name, [], cap=CAPS[name], status=result.status))
                     failed.append(result.failure)
                     continue
+                items, flags_exact = result.value
+                # A missing Archive leaves nothing unread: only a cut read is inexact.
+                section_exact = flags_exact and not any(c != "archive" for c in core.capped)
+                exact = exact and section_exact
                 if name == "waiting_on_me":
-                    items = result.value
+                    flag_codes += me_notes.pop("not_covered", [])
                     understood_extra.update(me_notes)
-                    sections.append(
-                        section(name, items, cap=CAPS[name], total_exact=not core.capped)
-                    )
-                else:
-                    items, notes, flags_exact = result.value
-                    understood_extra.update(notes)
-                    exact = flags_exact and not core.capped
-                    sections.append(section(name, items, cap=CAPS[name], total_exact=exact))
+                sections.append(section(name, items, cap=CAPS[name], total_exact=section_exact))
+            # What the older flags' read left out, said once for both sections.
+            older = older_once.value_if_read()
+            if older is not None:
+                flag_codes += older.notes.get("not_covered", [])
+                understood_extra.update(
+                    {k: v for k, v in older.notes.items() if k != "not_covered"}
+                )
         queries = list(lookup.graph.queries)
 
     not_covered = list(NOT_COVERED)
@@ -334,7 +381,7 @@ async def read_open_loops(
             understood_extra["searched_conversations_unread"] = core.searched_unread
         if core.searched_unjudged:
             understood_extra["searched_conversations_unjudged"] = core.searched_unjudged
-    not_covered += understood_extra.pop("not_covered", [])
+    not_covered += [c for c in flag_codes if c not in not_covered]
     not_covered += search_capped
     understood = {
         "window": window_echo(window, start, end, zone),
@@ -355,7 +402,9 @@ async def read_open_loops(
         failed_sections=failed,
         graph_requests=spent.spent,
         next=build_next(_suggestions(sections), loaded_tools),
-        capped=len(not_covered) > len(NOT_COVERED)
+        # A read cut short, beyond the by-design scope; an account without an Archive
+        # has nothing there to read, so "archive" alone is not one.
+        capped=any(c not in (*NOT_COVERED, "archive") for c in not_covered)
         or bool(understood.get("reply_checks_failed"))
         or bool(understood.get("replies_unconfirmed"))
         or not exact,
@@ -363,34 +412,57 @@ async def read_open_loops(
     return with_coverage(env, coverage.open_loops(env, loaded_tools))
 
 
-async def _pages(lookup: Lookup, path: str, params: dict, pages: int) -> tuple[list[dict], bool]:
-    body = await lookup.graph.get(path, params)
-    rows = list(body.get("value") or [])
-    for _ in range(pages - 1):
-        link = body.get("@odata.nextLink")
-        if not isinstance(link, str) or not link:
-            return rows, False
-        body = await lookup.graph.follow(link)
-        rows += body.get("value") or []
-    return rows, bool(body.get("@odata.nextLink"))
-
-
-async def _sent_rows(lookup: Lookup, start: datetime) -> tuple[list[dict], bool]:
+def _sent_query(start: datetime) -> dict:
     """L1: the owner's letters in the window, newest first."""
-    query = {
+    return {
         "$filter": f"sentDateTime ge {utc(start)}",
         "$orderby": "sentDateTime desc",
         "$select": SENT_SELECT,
         "$top": PAGE_TOP,
     }
-    try:
-        return await _pages(lookup, SENT_PATH, query, SENT_PAGES)
-    except GraphAPIError as error:
+
+
+async def _window_reads(
+    lookup: Lookup, start: datetime
+) -> tuple[tuple[list[dict], bool], tuple[list[dict], bool], tuple[list[dict], bool] | None]:
+    """L1, L2 and L3: each folder's first page in one request (they don't depend on one
+    another; step 7a, step 0), then its later pages. ``None`` for an account without an
+    Archive folder."""
+    window_filter = {
+        "$filter": f"receivedDateTime ge {utc(start)}",
+        "$orderby": "receivedDateTime desc",
+        "$select": RECEIVED_SELECT,
+        "$top": PAGE_TOP,
+    }
+    sent, inbox, archive = await lookup.graph.get_many(
+        [
+            (SENT_PATH, _sent_query(start)),
+            ("/me/mailFolders/inbox/messages", window_filter),
+            ("/me/mailFolders/archive/messages", window_filter),
+        ]
+    )
+    if isinstance(sent, GraphAPIError):
         # P-SI1: Sent Items refusing the eventMessage cast is read without it; the
         # type annotation and the subject still mark meeting messages.
-        if error.status_code != 400:
-            raise
-        return await _pages(lookup, SENT_PATH, {**query, "$select": SENT_SELECT_PLAIN}, SENT_PAGES)
+        if sent.status_code != 400:
+            raise sent
+        sent = await lookup.graph.get(
+            SENT_PATH, {**_sent_query(start), "$select": SENT_SELECT_PLAIN}
+        )
+    if isinstance(inbox, GraphAPIError):
+        raise inbox
+    if isinstance(archive, GraphAPIError):
+        # An account without an Archive folder: said, not assumed empty.
+        if archive.status_code != 404:
+            raise archive
+        archive_read = None
+    else:
+        archive_read = await more_pages(lookup, archive, ARCHIVE_PAGES)
+    return (
+        await more_pages(lookup, sent, SENT_PAGES),
+        await more_pages(lookup, inbox, INBOX_PAGES),
+        archive_read,
+    )
 
 
 async def _sent_folder_id(lookup: Lookup, table: SentTable) -> str | None:
@@ -407,30 +479,14 @@ async def _sent_folder_id(lookup: Lookup, table: SentTable) -> str | None:
 
 async def _gather(lookup: Lookup, start: datetime, searched: set[str] | None) -> _Core:
     """L1, L2, L3 and L9: the window's mail, and the searched conversations' latest."""
-    window_filter = {
-        "$filter": f"receivedDateTime ge {utc(start)}",
-        "$orderby": "receivedDateTime desc",
-        "$select": RECEIVED_SELECT,
-        "$top": PAGE_TOP,
-    }
-    sent_rows, sent_more = await _sent_rows(lookup, start)
-    inbox, inbox_more = await _pages(
-        lookup, "/me/mailFolders/inbox/messages", window_filter, INBOX_PAGES
-    )
+    (sent_rows, sent_more), (inbox, inbox_more), archive_read = await _window_reads(lookup, start)
     capped = []
     if sent_more:
         capped.append("sent_beyond_300")
     if inbox_more:
         capped.append("inbox_beyond_300")
-    try:
-        archive, archive_more = await _pages(
-            lookup, "/me/mailFolders/archive/messages", window_filter, ARCHIVE_PAGES
-        )
-    except GraphAPIError as error:
-        # An account without an Archive folder: said, not assumed empty.
-        if error.status_code != 404:
-            raise
-        archive, archive_more = [], False
+    archive, archive_more = archive_read or ([], False)
+    if archive_read is None:
         capped.append("archive")
     if archive_more:
         capped.append("archive_beyond_100")
@@ -536,16 +592,32 @@ def _latest(mails: list[_Mail]) -> _Mail | None:
 
 
 async def _waiting_on_me(
-    lookup: Lookup, core: _Core, keep, waited: timedelta, notes: dict | None = None
-) -> list[dict]:
-    """Conversations whose latest message is someone else's, to the owner (§12.3).
+    lookup: Lookup,
+    core: _Core,
+    keep,
+    waited: timedelta,
+    notes: dict | None = None,
+    older_once: Once | None = None,
+) -> tuple[list[dict], bool]:
+    """Conversations whose latest message is someone else's, to the owner (§12.3), and
+    flagged messages older than the window the owner has not answered since (S4).
+    Also whether the flags were read by a filter (not P-D3a's scan).
 
     ``notes`` gets what the answer leaves out without listing (PR 288 review): how many
-    such conversations Focused Inbox filed as Other (``filed_as_other``), and how many
-    of the waits shown carry no sender check (``senders_not_checked``)."""
+    such conversations Focused Inbox filed as Other (``filed_as_other``), how many of
+    the waits shown carry no sender check (``senders_not_checked``), and
+    ``flagged_mail_unread`` when the flags could not be read."""
     notes = {} if notes is None else notes
     me = core.table.me
-    found: list[tuple[_Mail, str]] = []
+    older: _Older | None = None
+    if older_once is not None:
+        try:
+            older = await older_once.get()
+        except GraphAPIError:
+            # The waits in the window stand without the flags; the answer says so.
+            notes["not_covered"] = ["flagged_mail_unread"]
+    flags_by_conversation = older.by_conversation if older else {}
+    found: list[tuple[_Mail, str, dict | None]] = []
     for conversation, mails in core.conversations.items():
         latest = _latest(mails)
         if latest is None or latest.mine or not keep(conversation, mails):
@@ -554,39 +626,54 @@ async def _waiting_on_me(
             continue
         row = latest.row
         line = to_me(row, me)
-        if (
-            is_meeting_type(row)
-            or line == "none"
-            or (latest.at is not None and lookup.now - latest.at < waited)
-        ):
+        flag_row = _conversation_flag(mails, flags_by_conversation.get(conversation))
+        if is_meeting_type(row) or (latest.at is not None and lookup.now - latest.at < waited):
             continue
-        if row.get("inferenceClassification") == "other":
+        # Mail not to the owner, filed as Other, or from a list or a machine (below) is
+        # left out because nobody waits on it; the owner's flag says something does.
+        if line == "none" and flag_row is None:
+            continue
+        if row.get("inferenceClassification") == "other" and flag_row is None:
             notes["filed_as_other"] = notes.get("filed_as_other", 0) + 1
             continue
-        found.append((latest, line))
+        found.append((latest, line, flag_row))
+    for flagged_row, flagged_at, newest in older.received_open if older else []:
+        at = parse_time(newest.get("receivedDateTime")) or flagged_at
+        found.append((_Mail(newest, mine=False, at=at), to_me(flagged_row, me), flagged_row))
 
-    def rank(entry: tuple[_Mail, str]) -> tuple:
-        latest, line = entry
+    def rank(entry: tuple[_Mail, str, dict | None]) -> tuple:
+        latest, line, flag_row = entry
         entry_in_table = core.table.get(sender_of(latest.row)[0] or "")
         count = entry_in_table.count if entry_in_table else 0
-        return (0 if line == "to" else 1, -count, latest.at, _conversation_of(latest.row))
+        # Flagged first, due soonest first, so the cap and the size trim reach them
+        # last (H017: flagged waits with a recent latest message fell past the cap).
+        flagged_first = (0, _due_key(flag_row)) if flag_row else (1, 0.0)
+        return (
+            *flagged_first,
+            0 if line == "to" else 1,
+            -count,
+            latest.at,
+            _conversation_of(latest.row),
+        )
 
     found.sort(key=rank)
     # L6: the sender check and the bulk check for the waits shown first, whoever they
     # claim to be from: a spoof of someone the owner writes to ranks high, so it is the
     # one that most needs reading (review C1).
-    top = [latest.row["id"] for latest, _ in found if isinstance(latest.row.get("id"), str)][
+    top = [latest.row["id"] for latest, _, _ in found if isinstance(latest.row.get("id"), str)][
         :HEADER_READS
     ]
     reads = await header_reads(lookup, top)
 
     items = []
-    for latest, line in found:
+    for latest, line, flag_row in found:
         read = reads.get(str(latest.row.get("id")))
-        if read is not None and (read.bulk or read.auto):
+        if read is not None and (read.bulk or read.auto) and flag_row is None:
             continue  # mailing-list or machine mail does not wait on anyone
         address = sender_of(latest.row)[0]
-        reasons = [why("you_are_on_to" if line == "to" else "you_are_on_cc")]
+        reasons = _flag_reasons(flag_row, latest.row, lookup.now)
+        if line != "none":
+            reasons.append(why("you_are_on_to" if line == "to" else "you_are_on_cc"))
         written = written_reason(address, core.table, "window")
         if written is not None:
             reasons.append(written)
@@ -606,22 +693,20 @@ async def _waiting_on_me(
     )
     if unchecked:
         notes["senders_not_checked"] = unchecked
-    return items
+    return items, older.exact if older else True
 
 
 async def _waiting_on_them(
-    lookup: Lookup,
-    core: _Core,
-    keep,
-    waited: timedelta,
-    start: datetime,
-    resolved: str | None,
-    searched: set[str] | None,
-) -> tuple[list[dict], dict, bool]:
+    lookup: Lookup, core: _Core, keep, waited: timedelta, older_once: Once
+) -> tuple[list[dict], bool]:
     """Conversations whose latest message is the owner's letter to someone else, and
-    flagged letters older than the window that no reply followed (§12.3, §8.2)."""
+    flagged letters older than the window that no reply followed (§12.3, §8.2). Also
+    whether the flags were read by a filter. A failed flag read fails this section."""
     me = core.table.me
+    older: _Older = await older_once.get()
     found: list[tuple[dict, datetime | None]] = []
+    # The flagged message of each conversation listed (H017), by conversation.
+    flagged_in: dict[str, dict] = {}
     for conversation, mails in core.conversations.items():
         latest = _latest(mails)
         if latest is None or not latest.mine or not keep(conversation, mails):
@@ -635,61 +720,28 @@ async def _waiting_on_them(
         if latest.at is not None and lookup.now - latest.at < waited:
             continue
         found.append((latest.row, latest.at))
-
+        flag_row = _conversation_flag(mails, older.by_conversation.get(conversation))
+        if flag_row is not None:
+            flagged_in[conversation] = flag_row
     # L4, L5: flagged letters older than the window, when no reply followed.
-    flags: Flags = await flagged_mail(lookup, fallback_folders=("sentitems",))
-    sent_folder = core.sent_folder or await _sent_folder_id(lookup, core.table)
-    older: list[tuple[dict, datetime]] = []
-    for row in flags.rows:
-        at = parse_time(row.get("sentDateTime"))
-        conversation = _conversation_of(row)
-        if (
-            row.get("parentFolderId") != sent_folder
-            or at is None
-            or at >= start
-            or conversation in core.conversations
-            or is_meeting_type(row)
-            or lookup.now - at < waited
-            or (searched is not None and conversation not in searched)
-            or (resolved is not None and resolved not in _people_in([_Mail(row, True, at)]))
-            or not recipients_of(row, ("toRecipients", "ccRecipients"), me)
-        ):
-            continue
-        older.append((row, at))
-    older.sort(key=lambda pair: (_due_key(pair[0]), pair[1]))
-    notes: dict = {"not_covered": []}
-    if not flags.exact:
-        # The fallback scan found them, not a filter: name it (PR 288 re-review N4).
-        notes["not_covered"].append("flags_fallback_scan")
-    if flags.beyond_first_page:
-        notes["not_covered"].append("flags_beyond_first_page")
-    if len(older) > FLAG_CHECKS:
-        notes["not_covered"].append(f"flagged_letters_beyond_{FLAG_CHECKS}")
-    checked = older[:FLAG_CHECKS]
-    checks = await reply_checks(lookup, checked, sent_folder=sent_folder, me=me)
-    failed_checks, unconfirmed = [], []
-    for row, at in checked:
-        check = checks[str(row.get("id"))]
-        if not check.checked:
-            # Not checked is not "no reply": the letter stays, and the answer says so.
-            failed_checks.append(row.get("id"))
-        elif check.reply is not None:
-            continue  # they answered: a checked reply from whom it went to (review B1)
-        elif check.unconfirmed:
-            # Something came back that could not be confirmed as their reply: the
-            # follow-up stays open, and the answer says so.
-            unconfirmed.append(row.get("id"))
-        found.append((row, at))
-    if failed_checks:
-        notes["reply_checks_failed"] = failed_checks
-    if unconfirmed:
-        notes["replies_unconfirmed"] = unconfirmed
+    found += older.sent_open
+
+    def flag_of(row: dict) -> dict | None:
+        """A conversation's flag, or an older flagged letter's own."""
+        return flagged_in.get(_conversation_of(row)) or (row if is_flagged(row) else None)
 
     items = []
+    # Flagged first, then oldest first (H017: the cap and the size trim reach the
+    # flagged ones last).
     for row, at in sorted(
-        found, key=lambda pair: (pair[1] or lookup.now, _conversation_of(pair[0]))
+        found,
+        key=lambda pair: (
+            flag_of(pair[0]) is None,
+            pair[1] or lookup.now,
+            _conversation_of(pair[0]),
+        ),
     ):
-        reasons = flag_reasons(row, lookup.now) if is_flagged(row) else []
+        reasons = _flag_reasons(flag_of(row), row, lookup.now)
         waiting_for = recipients_of(row, ("toRecipients",), me) + [
             a
             for a in recipients_of(row, ("ccRecipients",), me)
@@ -706,14 +758,160 @@ async def _waiting_on_them(
                 waiting_for=waiting_for,
             )
         )
-    return items, notes, flags.exact
+    return items, older.exact
 
 
 def _due_key(row: dict) -> float:
-    from outlook_mcp.intents.flags import flag_due
-
     due = flag_due(row)
     return due.timestamp() if due else float("inf")
+
+
+def _is_sent(row: dict, sent_folder: str | None) -> bool:
+    """Whether a flagged row is the owner's own letter, in Sent Items."""
+    return sent_folder is not None and row.get("parentFolderId") == sent_folder
+
+
+def _conversation_flag(mails: list[_Mail], older: dict | None = None) -> dict | None:
+    """The conversation's open follow-up: of its messages read, and ``older`` (F1's
+    flagged message in it, which may be from before the window), the flagged one due
+    soonest (one without a due date last), or ``None``. A flag on any message counts,
+    not only the latest: the owner flags the message that asked, and the thread moves
+    on (eval-4, H017: three of four flags sat on an earlier message)."""
+    rows = [m.row for m in mails if is_flagged(m.row)]
+    if older is not None and is_flagged(older):
+        rows.append(older)
+    return min(rows, key=_due_key) if rows else None
+
+
+async def _older_flags(
+    lookup: Lookup,
+    core: _Core,
+    *,
+    sent_wanted: bool,
+    received_wanted: bool,
+    waited: timedelta,
+    start: datetime,
+    resolved: str | None,
+    searched: set[str] | None,
+) -> _Older:
+    """L4 and L5 for both directions (§8.2; review of #294, S4).
+
+    F1 reads every flag, the owner's letters and received messages alike. Those in a
+    conversation outside the window are older loops: a flagged letter waits on them
+    until a reply from someone it went to; a flagged message waits on the owner until
+    the owner writes later in its conversation. The soonest due of them, sent and
+    received together, get one reply check each (``FLAG_CHECKS``: the ceiling stays as
+    it was), and more are named in ``not_covered``. Received flags need no confirmed
+    reply from anyone, so theirs cost no confirmation reads."""
+    # P-D3a's fallback scans the Inbox too for received flags, not the Archive: two
+    # scans for the refused F1 keep the worst case at the ceiling (review round 2, R2).
+    folders = ("sentitems",) + (("inbox",) if received_wanted else ())
+    flags: Flags = await flagged_mail(lookup, fallback_folders=folders)
+    sent_folder = core.sent_folder or await _sent_folder_id(lookup, core.table)
+    me = core.table.me
+    notes: dict = {"not_covered": []}
+    rows = list(flags.rows)
+    not_replies: set[str] | None = None
+    if any(not _is_sent(row, sent_folder) for row in rows):
+        # A flagged message in Junk or Deleted Items is no open loop: dealt with and
+        # deleted, or never wanted (review round 2, R1). Their ids, read once, also
+        # serve the reply checks' confirmations.
+        not_replies = await not_reply_folders(lookup)
+        if not_replies is None:
+            notes["not_covered"].append("junk_not_told_apart")
+        else:
+            rows = [r for r in rows if r.get("parentFolderId") not in not_replies]
+    by_conversation: dict[str, dict] = {}
+    for row in rows:
+        conversation = _conversation_of(row)
+        best = by_conversation.get(conversation)
+        if best is None or _due_key(row) < _due_key(best):
+            by_conversation[conversation] = row
+    candidates: dict[str, tuple[dict, datetime, bool]] = {}
+    for row in sorted(rows, key=_due_key):
+        mine = _is_sent(row, sent_folder)
+        at = parse_time(row.get("sentDateTime" if mine else "receivedDateTime"))
+        conversation = _conversation_of(row)
+        if (
+            at is None
+            or at >= start
+            or conversation in core.conversations
+            or conversation in candidates  # one per conversation, the soonest due
+            or is_meeting_type(row)
+            or lookup.now - at < waited
+            or (searched is not None and conversation not in searched)
+            or (resolved is not None and resolved not in _people_in([_Mail(row, mine, at)]))
+        ):
+            continue
+        if mine and not (sent_wanted and recipients_of(row, ("toRecipients", "ccRecipients"), me)):
+            continue  # a letter only to oneself waits on no one
+        if not mine and not (received_wanted and sender_of(row)[0] not in me):
+            continue  # one that only claims the owner's address is no one's (find's B1)
+        candidates[conversation] = (row, at, mine)
+    older = sorted(candidates.values(), key=lambda c: (_due_key(c[0]), c[1]))
+    if not flags.exact:
+        # The fallback scan found them, not a filter: name it (PR 288 re-review N4).
+        notes["not_covered"].append("flags_fallback_scan")
+    if flags.beyond_first_page:
+        notes["not_covered"].append("flags_beyond_first_page")
+    if len(older) > FLAG_CHECKS:
+        notes["not_covered"].append(f"flagged_letters_beyond_{FLAG_CHECKS}")
+    checked = older[:FLAG_CHECKS]
+    checks = await reply_checks(
+        lookup,
+        [(row, at) for row, at, _ in checked],
+        sent_folder=sent_folder,
+        me=me,
+        confirm={str(row.get("id")) for row, _, mine in checked if mine},
+        not_replies=not_replies,
+    )
+    sent_open: list[tuple[dict, datetime]] = []
+    received_open: list[tuple[dict, datetime, dict]] = []
+    failed_checks, unconfirmed = [], []
+    for row, at, mine in checked:
+        check = checks[str(row.get("id"))]
+        if not check.checked:
+            # Not checked is not "no reply": the flag stays, and the answer says so.
+            failed_checks.append(row.get("id"))
+        elif mine and check.reply is not None:
+            continue  # they answered: a checked reply from whom it went to (review B1)
+        elif mine and check.unconfirmed:
+            # Something came back that could not be confirmed as their reply: the
+            # follow-up stays open, and the answer says so.
+            unconfirmed.append(row.get("id"))
+        if mine:
+            sent_open.append((row, at))
+            continue
+        newest = check.latest_other or row
+        newest_at = parse_time(newest.get("receivedDateTime")) or at
+        if check.you_replied is not None and check.you_replied >= newest_at:
+            continue  # the owner wrote last in its conversation
+        received_open.append((row, at, {**newest, "conversationId": row.get("conversationId")}))
+    if failed_checks:
+        notes["reply_checks_failed"] = failed_checks
+    if unconfirmed:
+        notes["replies_unconfirmed"] = unconfirmed
+    return _Older(
+        by_conversation=by_conversation,
+        sent_open=sent_open,
+        received_open=received_open,
+        notes=notes,
+        exact=flags.exact,
+    )
+
+
+def _flag_reasons(flag_row: dict | None, latest: dict, now: datetime) -> list[dict]:
+    """``flag_overdue`` or ``flag_due`` with the due time, or ``flagged`` when the flag
+    has none; with the flagged message's id when it is not the latest one shown."""
+    if flag_row is None:
+        return []
+    params: dict = {}
+    if flag_row.get("id") != latest.get("id") and isinstance(flag_row.get("id"), str):
+        params["message_id"] = flag_row["id"]
+    due = flag_due(flag_row)
+    if due is None:
+        return [why("flagged", **params)]
+    return [why("flag_overdue" if due < now else "flag_due", due=utc(due), **params)]
 
 
 def _suggestions(sections: list[dict]) -> list[dict]:

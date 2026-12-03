@@ -1,0 +1,113 @@
+"""What each intent answer costs: characters sent and Graph requests, pinned per tool.
+
+Test 4 of the step-6 eval (intent tools alone) used fewer tokens than the classic
+tools and still cost more. The answers were large and new on every call, so the
+prompt cache wrote them in full, and they made 3.7 times classic's Graph requests.
+Step 7a's step 0 cut both:
+
+- **Size.** Answers go out as compact JSON (``server._compact_answer``; the SDK's
+  default indent=2 was a third of the characters), without the fields that repeat
+  another or say nothing (``envelope.lighten``), with shorter previews past a
+  section's first items. Over test 4's 380 recorded intent results, re-rendered by
+  ``scripts/intent_answer_sizes.py``: 3.71M characters before, 2.05M after (-45%).
+- **Requests.** Reads that don't depend on one another go out in one ``$batch``
+  (``IntentGraph.get_many``): agenda's calendar views and To Do lists, find's and
+  brief's search with the sent table, open_loops' three window reads, brief's two
+  mail reads for a person. Each sub-request still counts against the call's budget
+  and the §1.8 ceilings, as before.
+
+The budgets below are each scenario's size and request counts at the time, on the
+shared fixtures, so an answer or a fan-out that grows back fails here. Raise one
+only on purpose, saying why, as ``test_tool_surface_budget.py`` does for schemas.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from outlook_mcp.intents import envelope
+from tests import test_intent_agenda as agenda_t
+from tests import test_intent_brief as brief_t
+from tests import test_intent_catch_up as catch_up_t
+from tests import test_intent_find as find_t
+from tests import test_intent_open_loops as open_loops_t
+
+fake = agenda_t.fake  # the same FakeGraph fixture every intent test uses
+
+# name: (how to run it on the fake, characters sent, HTTP requests, counted operations).
+# Before step 0 (29d5d5d), on the same fixtures: characters as the SDK sent them
+# (indent=2), then HTTP requests; counted operations are unchanged.
+#   find message 1073/2, find person 3250/6, find event 1098/2, find task 852/2,
+#   agenda week 13867/5, open_loops 7563/8, catch_up 12615/11,
+#   brief person 10683/14, brief topic 4478/7, brief meeting 4936/7; and, measured on
+#   5ba2da4 (#294 merged), open_loops flagged 24662/7.
+# The first ten in all: 60,415 characters and 64 requests then; 32,195 and 58 now
+# (open_loops flagged: 24,662 and 7, now 11,098 and 5). The fixtures
+# hold two calendars and one To Do list, where the test account holds three and
+# four, so the request saving here is the floor of it.
+SCENARIOS = {
+    "find message": (lambda f: find_t.run(f, kind="message", words="invoice"), 600, 1, 2),
+    "find person": (lambda f: find_t.run(f, kind="person", words="sam"), 1818, 6, 9),
+    "find event": (
+        lambda f: find_t.run(f, kind="event", words="standup", window="+7d"),
+        742,
+        2,
+        2,
+    ),
+    "find task": (lambda f: find_t.run(f, kind="task", words="report"), 537, 2, 2),
+    "agenda week": (lambda f: agenda_t.run(f, window="this_week"), 6932, 4, 5),
+    "open_loops": (lambda f: open_loops_t.run(f), 3903, 6, 14),
+    # #294's flagged-first path: three flagged threads ahead of thirty waits.
+    "open_loops flagged": (
+        lambda f: open_loops_t.run(f, open_loops_t.flagged_mailbox()),
+        11098,
+        5,
+        15,
+    ),
+    "catch_up": (lambda f: catch_up_t.run(f), 6899, 11, 16),
+    "brief person": (lambda f: brief_t.run(f, person=brief_t.SAM), 5577, 13, 15),
+    "brief topic": (lambda f: brief_t.run(f, topic="budget"), 2425, 6, 7),
+    "brief meeting": (lambda f: brief_t.run(f, meeting="budget sync"), 2762, 7, 7),
+}
+
+
+async def measured(fake, name: str) -> tuple[int, int, int]:
+    """One scenario's characters sent, HTTP requests (a ``$batch`` is one) and counted
+    operations (a ``$batch`` counts its sub-requests, §1.8)."""
+    run = SCENARIOS[name][0]
+    env = await run(fake)
+    http = len([s for s in fake.seen if not s.in_batch])
+    return len(envelope.wire(env)), http, fake.counted
+
+
+def account_shaped_agenda():
+    """The agenda fixture with the test account's shape: three calendars, four To Do
+    lists besides the flagged-mail one."""
+    box = agenda_t.mailbox()
+    box.calendars.append({"id": "cal-3", "name": "Birthdays", "isDefaultCalendar": False})
+    box.events["cal-3"] = []
+    for n in range(2, 5):
+        box.task_lists.append(
+            {"id": f"list-{n}", "displayName": f"List {n}", "wellknownListName": "none"}
+        )
+        box.tasks[f"list-{n}"] = []
+    return box
+
+
+async def test_agenda_reads_every_calendar_and_list_in_two_requests_more(fake):
+    """Before step 0 this took nine requests (the calendars, three views, the lists,
+    four task reads); now five: the views in one, the first list alone (to learn
+    whether To Do takes the filter, P-H1a), the other three in one."""
+    await agenda_t.run(fake, account_shaped_agenda(), window="this_week")
+    http = [s for s in fake.seen if not s.in_batch]
+    assert len(http) == 5 and fake.counted == 9
+    assert sum(1 for s in http if s.path == "/$batch") == 2
+
+
+@pytest.mark.parametrize("name", list(SCENARIOS))
+async def test_an_answer_stays_within_its_size_and_request_budget(fake, name):
+    _, chars, http, operations = SCENARIOS[name]
+    sent, requests, counted = await measured(fake, name)
+    assert sent <= chars, f"{name}: {sent} characters, budget {chars}"
+    assert requests <= http, f"{name}: {requests} requests, budget {http}"
+    assert counted <= operations, f"{name}: {counted} operations, budget {operations}"

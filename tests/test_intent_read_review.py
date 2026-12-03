@@ -719,7 +719,6 @@ async def test_e1_a_spoof_in_the_inbox_is_checked_before_next_points_at_it(fake)
     assert top["id"] == "inbox-spoof"
     assert top["from"]["sender_auth"]["result"] == "failed"
     assert {"code": "sender_failed"} in top["warnings"]
-    assert top["folder_id"] == "inbox-id"
     assert "inbox-spoof" not in json.dumps(env["next"])
 
 
