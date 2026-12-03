@@ -22,6 +22,10 @@ only when all of these hold, so a new path cannot claim it by accident:
   went unread, a cursor was dropped or a gap was skipped;
 - the tool states no by-design bound (``Facts.bounds``) for this call.
 
+``partial`` follows the line (``settle_partial``): it is true exactly when the status
+says Incomplete, Trimmed or Partial, and false when the line is whole or a section is
+only shown to its cap.
+
 Anything else is said plainly ("only the newest 10 messages from them were read",
 "4 arrivals counted, not listed") with the one call that reaches the rest, or "no
 loaded tool reaches it". ``_compose`` is the only place a line is written; the
@@ -86,7 +90,8 @@ _CUT_WORDS = [
     (r"sent_beyond_(\d+)", "only your newest {n} letters were read"),
     (r"inbox_beyond_(\d+)", "only the newest {n} Inbox messages were read"),
     (r"archive_beyond_(\d+)", "only the newest {n} Archive messages were read"),
-    (r"flagged_letters_beyond_(\d+)", "only {n} older flagged letters were checked"),
+    (r"flagged_letters_beyond_(\d+)", "only {n} older flagged messages were checked for a reply"),
+    (r"flagged_mail_unread", "flagged mail could not be read"),
     (r"searched_conversations_beyond_(\d+)", "only {n} older matching conversations were read"),
     (r"attachments_unread", "some messages' files could not be read"),
     (r"junk_not_told_apart", "Junk could not be told apart"),
@@ -292,8 +297,9 @@ def status(env: dict, facts: Facts, *, level: int = 0) -> str:
         told.append(f"Counted, not listed: {'; '.join(counted)}.")
     if shown:
         told.append(f"Shown in part: {'; '.join(shown)}.")
-    if not told and env.get("partial"):
-        # A cause this module has no words for: never let it read as whole.
+    if env.get("partial") and not gaps["head"] and not partial:
+        # A cause this module has no words for: never let it read as whole, and never
+        # let the field say Partial while the line does not.
         told.append("Partial: part of it was not read (see understood).")
     if told:
         return " ".join(told)
@@ -305,9 +311,25 @@ def not_read(codes: Collection[str]) -> str:
     return f"Not read: {', '.join(words)}." if words else ""
 
 
+def settle_partial(env: dict, facts: Facts) -> None:
+    """``partial`` from the same gaps the line names (the PR 288 review's nit: the field
+    stayed false while the line said "Partial" for unchecked senders).
+
+    The rule: ``partial`` is true exactly when the status says Incomplete, Trimmed or
+    Partial. A section listed only to its cap ("Shown in part", "Counted, not listed")
+    was read whole, so that alone leaves it false. Already-true stays true."""
+    gaps = _gaps(env, facts)
+    if gaps["head"] or gaps["partial"]:
+        env["partial"] = True
+
+
 def _compose(env: dict, facts: Facts) -> str:
     """The line. When it runs long it gives up, in order: the Read clause, the closing
-    clause, the Not read clause, the routes of capped sections. The status stays."""
+    clause, the Not read clause, the routes of capped sections. The status stays.
+
+    It also settles ``partial`` (``settle_partial``), so the field and the line are
+    written from the same facts in one place."""
+    settle_partial(env, facts)
     clauses = [text for text, needs in facts.reads if _ok(env, needs)]
     read = f"{facts.lead} {'; '.join(clauses)}." if clauses else ""
     scope = not_read(facts.scope)
@@ -527,6 +549,7 @@ def open_loops(env: dict, loaded: Collection[str]) -> str:
         cuts={
             **_common_cuts(loaded),
             "search_hits": "fewer, more exact words or a shorter window",
+            "flagged_mail_unread": "call again",
             "conversations_not_judged": narrow,
             "searched_conversations": narrow,
         },

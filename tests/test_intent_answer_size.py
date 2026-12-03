@@ -39,13 +39,15 @@ fake = agenda_t.fake  # the same FakeGraph fixture every intent test uses
 # (indent=2), then HTTP requests; counted operations are unchanged.
 #   find message 1073/2, find person 3250/6, find event 1098/2, find task 852/2,
 #   agenda week 13867/5, open_loops 7563/8, catch_up 12615/11,
-#   brief person 10683/14, brief topic 4478/7, brief meeting 4936/7.
-# In all: 60,415 characters and 64 requests then; 32,256 and 58 now. The fixtures
+#   brief person 10683/14, brief topic 4478/7, brief meeting 4936/7; and, measured on
+#   5ba2da4 (#294 merged), open_loops flagged 24662/7.
+# The first ten in all: 60,415 characters and 64 requests then; 32,195 and 58 now
+# (open_loops flagged: 24,662 and 7, now 11,098 and 5). The fixtures
 # hold two calendars and one To Do list, where the test account holds three and
 # four, so the request saving here is the floor of it.
 SCENARIOS = {
     "find message": (lambda f: find_t.run(f, kind="message", words="invoice"), 600, 1, 2),
-    "find person": (lambda f: find_t.run(f, kind="person", words="sam"), 1846, 6, 9),
+    "find person": (lambda f: find_t.run(f, kind="person", words="sam"), 1818, 6, 9),
     "find event": (
         lambda f: find_t.run(f, kind="event", words="standup", window="+7d"),
         742,
@@ -54,11 +56,18 @@ SCENARIOS = {
     ),
     "find task": (lambda f: find_t.run(f, kind="task", words="report"), 537, 2, 2),
     "agenda week": (lambda f: agenda_t.run(f, window="this_week"), 6932, 4, 5),
-    "open_loops": (lambda f: open_loops_t.run(f), 3904, 6, 14),
-    "catch_up": (lambda f: catch_up_t.run(f), 6900, 11, 16),
-    "brief person": (lambda f: brief_t.run(f, person=brief_t.SAM), 5606, 13, 15),
-    "brief topic": (lambda f: brief_t.run(f, topic="budget"), 2426, 6, 7),
-    "brief meeting": (lambda f: brief_t.run(f, meeting="budget sync"), 2763, 7, 7),
+    "open_loops": (lambda f: open_loops_t.run(f), 3903, 6, 14),
+    # #294's flagged-first path: three flagged threads ahead of thirty waits.
+    "open_loops flagged": (
+        lambda f: open_loops_t.run(f, open_loops_t.flagged_mailbox()),
+        11098,
+        5,
+        15,
+    ),
+    "catch_up": (lambda f: catch_up_t.run(f), 6899, 11, 16),
+    "brief person": (lambda f: brief_t.run(f, person=brief_t.SAM), 5577, 13, 15),
+    "brief topic": (lambda f: brief_t.run(f, topic="budget"), 2425, 6, 7),
+    "brief meeting": (lambda f: brief_t.run(f, meeting="budget sync"), 2762, 7, 7),
 }
 
 

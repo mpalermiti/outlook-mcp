@@ -139,6 +139,10 @@ class Once:
             raise self._error
         return self._value
 
+    def value_if_read(self) -> Any:
+        """The value if a caller has read it without an error, else ``None``."""
+        return self._value if self._done and self._error is None else None
+
 
 # ── Events ────────────────────────────────────────────────────────────────
 

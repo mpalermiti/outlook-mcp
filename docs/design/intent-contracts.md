@@ -35,7 +35,7 @@ A "Delegated (personal Microsoft account)" permission row means only that the ca
 - **House-rule exceptions taken on purpose:**
   - "One tool = one operation": intent tools are multi-step by design.
   - "Cross-tool guidance in INSTRUCTIONS, not docstrings" still holds. The envelope's `next` field is data, not guidance.
-  - "No local caching" gets one stated exception: short-lived **action state**, kept in process memory only, never on disk, and gone at exit. It covers the plan store (§5.5: at most 64 plans for 15 minutes, plus content-free tombstones), the id-family flag (§6.3) and the once-per-process tip flag (§10.4). None of it is ever used to answer a read.
+  - "No local caching" gets one stated exception: short-lived **action state**, kept in process memory only, never on disk, and gone at exit. It covers the plan store (§5.5: at most 64 plans for 15 minutes, plus content-free tombstones), the process key that seals stored plans and receipts (§5.5, §6.1: 32 random bytes, never written, printed or logged), the id-family flag (§6.3) and the once-per-process tip flag (§10.4). None of it is ever used to answer a read.
 
 ---
 
@@ -54,7 +54,7 @@ Envelope
   as_of: utc                        "YYYY-MM-DDTHH:MM:SSZ", when Graph was read
   understood: object                every input as resolved (per contract below)
   sections: list[Section]           ordered most important first; [] when unused
-  partial: bool                     true if any section status ≠ "ok", or trimmed
+  partial: bool                     true if any section status ≠ "ok", or trimmed; as built, exactly when `coverage` says Incomplete, Trimmed or Partial (below)
   failed_sections: list[Failure]
   graph_requests: int               counted Graph requests this call made
   next: list[Suggestion][≤5]
@@ -95,6 +95,8 @@ Reason / Warning
 ```
 
 **`coverage`** (added after the step-6 eval, where agents re-read with classic tools what an answer already held). One line from the read tools (`find`, `agenda`, `open_loops`, `catch_up`, `brief`), right after `outcome`: what the call read (folders, calendars, task lists, the window, counts); whether that is complete; and the one call for anything it left out (a section past its cap, full text behind a preview). One function writes the status from the envelope's state, and the safe state is the default: "Complete" only when the tool vouches that it records every bounded read that may have stopped early (a `$top` that came back full or with a nextLink, a page budget, a skip, a failure) and none did, `outcome` is not `incomplete`, every section is `ok`, nothing was trimmed, no section shows fewer items than it counted or counts without listing, no day lists fewer events than it counted, and nothing under `understood` says a check failed, a gap was skipped or a cursor dropped; otherwise it says which (Incomplete, Trimmed, Shown in part, Partial, with the cause named) and the step: call again for a section that failed or ran out of budget or time, narrow for a read that was cut, the loaded tool for the rest of a capped section, or that no loaded tool lists it. The "Read" clause speaks only for sections that finished. It names only loaded tools; and it is built from fixed server words, numbers, UTC times and tool names, never from Graph text (1.3). Bounded at 600 characters and not counted in the size cap (1.5). Built in `intents/coverage.py`.
+
+**`partial` follows the line** (the PR 288 review's nit: the line said "Partial" for shown messages whose sender was not checked while the field stayed false). The same function settles both, from the same facts: `partial` is true exactly when the status says Incomplete, Trimmed or Partial. A section listed only to its cap ("Shown in part", "Counted, not listed") was read whole, so that alone leaves it false. A `partial` with no cause the line has words for still says "Partial: part of it was not read (see understood)".
 
 **What is sent** (step 7a, step 0). Test 4 of the step-6 eval, intent tools alone, used fewer tokens than classic and cost more: the answers were large and new on every call, so the prompt cache wrote them in full. Two changes followed, measured over test 4's 380 recorded intent results with `scripts/intent_answer_sizes.py` (3.71M characters before, 2.05M after, −45%):
 - The envelope goes out as one text block of compact JSON (`envelope.wire`, the form 1.5 measures), not the SDK's indent=2. That indentation was a third of the characters.
@@ -198,12 +200,12 @@ Item fields by kind. All of them also carry `why`, `warnings` and `others_wrote`
 The serialized result (`json.dumps(env, ensure_ascii=False, separators=(",", ":"))`, which is also what is sent, 1.1) is capped at **24,000 characters**, about 6,000 proxy tokens. The cap does not apply to `plan`, `receipt` and `cursor`, which have their own limits (§5.9, §6.1, §7.1).
 
 Trimming is deterministic and stops as soon as the result fits:
-1. Remove items from the last section, then the one before it, keeping at least one item per section. `total` stays as it was.
+1. Remove items from the last section, then the one before it, keeping at least one item per section. `total` stays as it was. An item with a follow-up flag reason (`flag_due`, `flag_overdue`, `flagged`) is not removed in this step.
 2. Cut every `others_wrote.preview` and `body_preview` to 80 characters.
 3. Drop `preview` and `body_preview` entirely.
-4. Remove items down to zero per section, again from the last section first.
+4. Remove items down to zero per section, again from the last section first: every item without a follow-up flag, then those with one.
 
-Any trim sets `trimmed: true` and `partial: true`.
+Any trim sets `trimmed: true` and `partial: true`. Flagged items go last because a flag is the owner's own word that something is open (step-6 eval 4, H017: "Which emails are flagged and still open?" lost flagged waits to the cap and the trim).
 
 ### 1.6 Closed vocabularies (`why` / `warnings`)
 
@@ -211,7 +213,7 @@ These lists are exhaustive. A test fails on any other code.
 
 **why:**
 - People: `exact_address`, `exact_name`, `first_name`, `name_prefix`, `name_contains`, `written_to` {count, last, basis: "scan" \| "search"}, `saved_contact`.
-- Mail: `you_are_on_to`, `you_are_on_cc`, `only_recipient`, `sender_written_to`, `sender_saved_contact`, `no_reply_from_you`, `reply_from_them` {at}, `you_replied` {at}, `flag_due` {due}, `flag_overdue` {due}, `high_importance`, `has_attachments`, `search_match`, `filter_match`, `you_wrote_in_thread` {at}.
+- Mail: `you_are_on_to`, `you_are_on_cc`, `only_recipient`, `sender_written_to`, `sender_saved_contact`, `no_reply_from_you`, `reply_from_them` {at}, `you_replied` {at}, `flag_due` {due, message_id?}, `flag_overdue` {due, message_id?}, `flagged` {message_id?} (a flag with no due date), `high_importance`, `has_attachments`, `search_match`, `filter_match`, `you_wrote_in_thread` {at}. On a thread item, `message_id` names the flagged message when it is not the latest one.
 - Events: `organizer_you`, `organizer_written_to`, `not_responded`, `overlaps` {with: id}, `today`, `changed_since_cursor`, `cancelled`, `meeting_with_them`.
 - Tasks: `due_today`, `due_in_window`, `overdue` {due}, `linked_to_message`.
 
@@ -675,7 +677,7 @@ A plan tool builds a concrete plan, **stores it in the server's memory**, and wr
 ```
 Plan                                  the stored object. The envelope's `plan` field is a copy of it
   plan_id: string[22]                 secrets.token_urlsafe(16): 128 random bits, unguessable, the store's key (5.5)
-  says: list[string][1..12]           the human summary, computed from `items` by a pure function.
+  says: list[string][1..10]           the human summary, computed from `items` by a pure function.
                                       Fixed templates filled with times, addresses, counts and folder
                                       paths. Anything that deletes, keeps acting ("from now on") or
                                       can't be undone is line 1. Irreversible effects start
@@ -693,8 +695,10 @@ Plan                                  the stored object. The envelope's `plan` f
   blocked?: {read_only: bool, missing: list[Need], needs_setting: list[string], message: string}
 ```
 
-- **No signature.** Nothing the agent sends back is trusted except `plan_id`, and a `plan_id` only *names* a plan the server built. The plan itself is never taken back from the agent.
-- **The `«…»` slot.** `says` lines carry no `others_wrote` or `agent_wrote` text except in one fixed slot, `«…»`, that names an event or message: its subject after `sanitize_output`, cut to 60 characters, with `«` and `»` removed, on a single line. A person approving "Cancel «Dinner» on Thu 27 Nov 19:00–21:00 PST" needs to see which dinner. Nothing parses the slot.
+- **No signature the agent holds.** Nothing the agent sends back is trusted except `plan_id`, and a `plan_id` only *names* a plan the server built. The plan itself is never taken back from the agent. (The server seals what it stores, as a check on its own bugs: §5.5.)
+- **The lines (amendment P-UI1).** At most 10 lines, each at most 70 columns as a terminal draws them (wide characters count 2, combining marks 0), so the whole summary fits an 80×24 approval prompt. Bulk plans aggregate rather than list items. Every line starts with a Latin letter.
+- **The `«…»` slot.** `says` lines carry no `others_wrote` or `agent_wrote` text except in one fixed slot, `«…»`, that names an event or message: its subject after `sanitize_output`; with control, format, separator, private-use, unassigned and invisible characters removed; with `«`, `»` and their look-alikes removed; with at most 3 combining marks on a character and none at the start; NFC; on a single line; cut to 60 columns, or fewer to keep the line within 70. A person approving "Cancel «Dinner» on Thu 27 Nov 19:00–21:00 PST" needs to see which dinner. Nothing parses the slot.
+- **Right-to-left subjects.** Under the bidi algorithm, digits and punctuation that follow a right-to-left run join it and are drawn on its other side, so a Hebrew or Arabic subject could move the time after it. Server text after a slot is therefore empty or starts with a Latin letter after its spaces ("… on Thu 27 Nov 19:00", never "… 19:00"). The summary carries no invisible isolate characters, which an agent copying the lines back as `summary` could drop.
 
 ### 5.2 Routing: which act tool
 
@@ -706,14 +710,17 @@ There are three act tools, so that a client's "always allow" covers one kind of 
 | `outlook_carry_out` | plans with `route: "mailbox"`: **one-time** changes to your own mailbox that reach no one and leave nothing acting | moves, deletes to Deleted Items, read state, categories, flags, your own events without attendees, and undo of those. Not everything here can be undone: see the table below |
 | `outlook_carry_out_far_reaching` | plans with `route: "far_reaching"`: anything that **reaches other people** or **keeps acting after this call** | invitations, responses, declines, proposals, cancellations, meeting changes with attendees, writes to someone else's calendar, **every inbox rule**, and Focused Inbox overrides |
 
-**`route(items)`** is a pure function. It returns `far_reaching` when any item:
+**`route(items)`** is a pure function of what the items *do*. It returns `far_reaching` when any item:
 - has a non-empty `notify` list;
-- sends a response (`send_response: true`);
-- writes to a calendar the user doesn't own;
+- is an attendee's **answer** (accept, decline, tentative, propose a time, on an event whose `is_organizer` is false) that doesn't say `send_response: false`. A missing `send_response` is Graph's default, which sends; only an explicit `false` stays in the mailbox. A proposal always sends;
+- is any other write to an event (cancel, update, delete, move, skip, end a series, or any action on an event the user organizes) whose attendees, stored or added, aren't an empty list;
+- writes to a calendar the user doesn't own (`own_calendar` is not true);
 - creates, changes, re-enables, disables, deletes or restores an inbox rule or a Focused Inbox override, `undo` included. A rule or override goes on acting on new mail, without asking, for as long as it exists, so any change to what keeps acting is far-reaching;
-- writes to an event whose **live** state has attendees, or isn't on the user's own calendar. The act tool rechecks this after its reads (5.10 step 4).
+- writes to an event whose **live** state has attendees, isn't on the user's own calendar, or (for an answer) shows the user as organizer. The act tool rechecks this after its reads (5.10 step 4).
 
-Otherwise it returns `mailbox`.
+Otherwise it returns `mailbox`. `route` never reads `role`, `others_wrote` or `agent_wrote`, and a fact it needs and doesn't find counts as reaching someone. A plan is refused when its items contradict themselves: a `role` that disagrees with the event's `is_organizer`, an action outside the role's set, or an answer without `send_response`.
+
+**The live facts** an act tool passes for each event item: `own_calendar`, `attendees` and `is_organizer`, read in step 4. A missing fact, or an item not read, refuses the plan (`plan_changed`); a gone item is skipped.
 
 - **The name.** `far_reaching` covers both halves. A "lasting" tool would misname a one-time cancellation that emails twenty people, and a "notify" tool would misname a rule that tells no one.
 - **Mixed plans go to the stricter tool.** A tidy that archives and also adds a rule, or a clear_time window with your own blocks and meetings with attendees, routes `far_reaching`. The stricter tool may carry mailbox items; `outlook_carry_out` can never reach anyone, and can never leave anything acting.
@@ -904,7 +911,8 @@ plan_id → {plan: Plan,
   - A **finished** entry keeps its outcome and receipt until its expiry. A repeat call with the same `plan_id` and `summary` returns them again **without acting**, so a client that timed out, or lost the reply, can still get the receipt and undo.
   - At expiry the entry becomes a **tombstone** `{plan_id, state, made, finished_at, evicted}` for 45 more minutes. It holds no plan content, only enough to say "expired", "evicted" or "already carried out" rather than "unknown".
   - Tombstones are capped at 256, oldest dropped first.
-- **No key, no signature, no canonical form.** The agent sees a preview but returns only `plan_id`.
+- **No key or signature reaches the agent.** The agent sees a preview but returns only `plan_id`.
+- **The seal, and what it protects.** Each stored plan is kept as the exact bytes the server made, with an HMAC-SHA256 over them and the `plan_id`, under a key drawn when the process starts (the same process key that seals receipts, §6.1, under its own context string). Every claim verifies it in constant time and decodes a fresh copy. It is a **tripwire against the server's own bugs**: an entry not made by the plan tool, one sealed by another process, one changed after it was stored. It is not a boundary: code in the server process can use the key too, and the run state (state, items done, ops, receipts) sits outside the seal. What keeps a plan from running twice is the store's own state transitions. A refused entry is discarded (`plan_integrity`).
 - **HTTP transport.** The HTTP server is one process, and its MCP sessions are stateless (`stateless_http=True`, `json_response=True` in `http_transport.py`). So the store is keyed by `plan_id`, never by session: a plan made in one request is carried out in another.
   - Every caller of one server instance holds its bearer token and acts for the same mailbox, so a `plan_id` is a capability of that principal, not a secret between sessions.
   - The ids are 128-bit random, so one can't be guessed.
@@ -953,7 +961,7 @@ A plan expires 15 minutes after `made`. A call after that finds a tombstone or n
 - **P-LAT1** measures 100 and 200 moves, and 20 and 50 responses, and the caps move to what it shows, with 2× headroom under 45 s.
 - **The cap is lowered rather than chunking.** One plan is one approval and one run.
 - **`ids_preview`.** The plan tool's envelope carries `ids_preview: list[{id, from: address, received}]`, outside the plan preview, for the agent to read or skip from. It's counted in the 24,000-character envelope cap and trimmed after sections.
-- **`skip`.** Each act tool takes `skip: list[str] | None`, at most 100 entries: message ids for tidy, or item indexes as strings for other types. It only removes items, and it's a top-level argument, so the prompt shows it.
+- **`skip`.** Each act tool takes `skip: list[int] | None`, at most 100 entries: the plan's item numbers, from 1 (amendment P-UI1; tidy's items are its message ids). It only removes items, and it's a top-level argument, so the prompt shows it. A run that does anything keeps its skips: a rerun of a partly-run plan never does an item an earlier run skipped. `ItemResult.index` is the same number.
 - **Progress.** Over stdio, when the client sends a `progressToken`, the act tools emit progress notifications after each batch or item. The HTTP transport answers in plain JSON with no notifications mid-call, so it sends none.
 
 ### 5.10 What the act tools do
@@ -1092,7 +1100,7 @@ ItemResult = {index: int, ref: id,
 
 ## 6. Undo receipts and immutable ids
 
-### 6.1 Receipt (not signed)
+### 6.1 Receipt (sealed, for one run of the server)
 
 These return a receipt:
 - every private tool;
@@ -1107,11 +1115,12 @@ Receipt
   run: string | null                  the plan_id for act tools; null for private tools
   made: utc
   account: string                     must match the current sign-in when used
-  id_family: "immutable" | "rest"     §6.3
+  id_family: "immutable" | "rest" | "mixed"     §6.3
   ids: {prefix: string, rest: list[string]}           ops refer to ids by index "i"
   folders: {"f0": folder_id, …}
   ops: list[Op]                       in the order done
   cannot_undo: list[{what: string, ref: id}]          server templates
+  seal: string                        base64url HMAC-SHA256 over the rest, under the process key
 
 Op
   {op: "moved",      kind: "message", i, from: "fN", to: "fN"}       i = the id the move RETURNED
@@ -1128,15 +1137,16 @@ Op
 Flag = {status: "notFlagged" | "flagged" | "complete", start: When | null, due: When | null}
 ```
 
-**Why receipts aren't signed:**
-- A receipt only ever becomes an `undo` *plan*. That plan is stored and summarized by the server, approved through an act tool, and checked op by op against live state (6.2).
-- A forged receipt can therefore propose nothing the person doesn't see in `summary`, and nothing whose live precondition fails.
-- `outlook_undo` validates the receipt's shape and `account`, and caps its size.
+**Why receipts are sealed** (decided 2026-12-03, after the security review of step 7a's plan machinery; this replaces "receipts aren't signed"):
+- A receipt goes out to the agent and comes back. Unsealed, one the agent typed (because mail told it to) could ask undo to patch a contact's addresses or delete hundreds of contacts, in more detail than a summary of 10 lines can show, on the mailbox route.
+- So every receipt carries `seal`: an HMAC-SHA256 over its canonical form (without `seal`), under the **process key**, 32 random bytes drawn when the server starts and held only in its memory. The key never appears in a result, a log line or an error.
+- `outlook_undo` verifies the seal first, in constant time, and plans only from a receipt whose seal verifies. Then it checks the receipt's shape, `account` and size as before, and every reversal is still worded in `says` and checked against live state (6.2).
+- A receipt whose seal doesn't verify is refused with `receipt_unverified`: it was changed, or the server has restarted since it was made.
 
 Other rules:
 - **Moves record returned ids.** A move records the id that Graph *returned* for the moved message: `POST /move` gives 201 with the new message **[doc F8]**, and a `$batch` sub-response carries it. So undo targets the right id whichever id family the process got (6.3).
 - **Size.** At most 65,536 bytes in canonical form. A bigger one is split into `receipt` plus `receipt_more`.
-- **Lifetime.** No expiry. It needs nothing on the server side to be used later.
+- **Lifetime: until the server restarts.** A restart draws a new key, so every earlier receipt is refused (`receipt_unverified`), with a message saying the server restarted, undo works only until it does, and the changes can still be reversed by hand. Nothing else limits a receipt's age.
 - **`cannot_undo` entries:**
   - a sent message;
   - an invitation, cancellation or response that people received;
@@ -1162,7 +1172,7 @@ Other rules:
 
 - **Order.** Undo reverses newest first. The undo run's own receipt allows a redo.
 - **Routes.** An undo plan routes `far_reaching` if any reversal touches a rule or an override: deleting a created rule, deleting or restoring an override. Otherwise it routes `mailbox`. No reversal notifies anyone; those that would are in `cannot_undo`.
-- **Events come from a live read.** `outlook_undo` reads every event it would touch, live, and works out organizer, calendar owner and attendees from that read, never from the receipt. Receipts aren't signed (6.1), so a receipt claiming "created event, no attendees" for a meeting you organize must not produce a DELETE that mails a cancellation.
+- **Events come from a live read.** `outlook_undo` reads every event it would touch, live, and works out organizer, calendar owner and attendees from that read, never from the receipt. Even a sealed receipt describes the event as it was, so a receipt saying "created event, no attendees" for a meeting that has gained attendees since must not produce a DELETE that mails a cancellation. An event reversal whose live read shows attendees, or another calendar, is never planned: it goes to `cannot_undo`. The act tools read it live again before writing, on either tool, and refuse with `plan_changed` if it now has attendees.
 
 #### 6.2.1 `ReverseOp`
 
@@ -1735,11 +1745,15 @@ The repo's rules hold. Errors are `OutlookMCPError` subclasses, and `__str__` ca
 | | `plan_evicted` | a tombstone marked evicted | "This plan was evicted to make room before it was carried out. Nothing was done." / "Make the plan again." |
 | | `plan_wrong_tool` | the recomputed route belongs to the other act tool | "This plan <reaches other people or keeps acting / changes only your own mailbox, once>; carry it out with <tool>. Nothing was done." |
 | | `plan_changed` | a material change (5.10) | lists up to 10 refs and what changed / "Make a new plan from the current state." |
-| `ReceiptError` | `ref_literal`, `receipt_invalid`, `receipt_account` | `outlook_undo` got a `$ref` object, a malformed receipt, or one for another account | "Pass the receipt object itself." / names the problem |
+| | `plan_integrity` | the stored plan's seal fails, or its stored `says` no longer equals the recomputed one (5.5); the entry is discarded | "This plan failed the server's integrity check and was discarded. Nothing was done." / "Make the plan again." |
+| `ReceiptError` | `ref_literal`, `receipt_invalid`, `receipt_account` | `outlook_undo` got a `$ref` object, a malformed receipt, or one for another account | "Pass the receipt object itself." / names the problem, never quoting the receipt |
+| | `receipt_unverified` | the receipt's seal doesn't verify (6.1) | "This receipt can't be verified. Nothing was planned. Either the server has restarted since it made the receipt (undo works only until the server restarts), or the receipt was changed." / "Tell the person; the changes it lists can still be reversed by hand." |
 | `SendMismatchError` | `send_mismatch`, `not_a_draft`, `send_in_progress` | §9.3 | as in 9.3 |
 | `NoMatchError` | `no_match` | nothing matched for an `act` tool, or a read tool other than find | "Nothing matched <kind> '<words, sanitized>' (searched: <sources>)." / "Pass an exact address or id, or different words." |
 
 A blocked plan is never stored, so no act call can find it (5.8).
+
+**A plan carried out in part.** Every refusal of a plan that an earlier call carried out in part (state `partly`, or a tombstone in that state) says "This call did nothing more; an earlier call carried out part of this plan." in place of "Nothing was done.", and starts its action with "Check what was already done before making a new plan."
 
 ### 11.2 Reused as they are
 
@@ -1932,8 +1946,8 @@ The **look-ahead** H = max(end of today, local time, window end), capped at now 
 | L1 | Sent Items in the window: `$filter=sentDateTime ge <start>&$orderby=sentDateTime desc&$select=id,conversationId,from,toRecipients,ccRecipients,bccRecipients,sentDateTime,flag&$top=100` | 3 |
 | L2 | Inbox in the window: `$filter=receivedDateTime ge <start>&$orderby=receivedDateTime desc&$select=id,conversationId,from,toRecipients,ccRecipients,receivedDateTime,inferenceClassification,importance,subject,bodyPreview&$top=100` | 3 |
 | L3 | Archive in the window, the same query | 1 |
-| L4 | F1, flagged mail | 1 |
-| L5 | F2, reply checks for flagged *sent* mail older than the window | 5 |
+| L4 | F1, flagged mail (as built: read for both directions, once per call) | 1 |
+| L5 | F2, reply checks for flagged mail older than the window, sent and received together (as built) | 5 |
 | L6 | headers for waiting_on_me candidates whose sender isn't known | 10 |
 | L7 | person, light path | 5 |
 | L8 | `words`: one `$search` over all mail, `$top=25` | 1 |
@@ -1952,12 +1966,12 @@ The **look-ahead** H = max(end of today, local time, window end), capped at now 
 - not bulk or auto-generated, where headers were read (L6, unknown senders only);
 - now − received ≥ `older_than`.
 
-Rank: To before Cc; then sender known (count, descending); then waiting longest first; then id. Fields: the thread item (§1.4) with `waits_on: "me"` and `waiting_since`. why: `you_are_on_to` or `you_are_on_cc`, `sender_written_to`, `no_reply_from_you`. Cap 25.
+Rank: flagged first (a conversation with a flagged message among those read, due soonest first, no due date last); then To before Cc; then sender known (count, descending); then waiting longest first; then id. Fields: the thread item (§1.4) with `waits_on: "me"` and `waiting_since`. why: `flag_due`, `flag_overdue` or `flagged` when flagged, `you_are_on_to` or `you_are_on_cc`, `sender_written_to`, `no_reply_from_you`. Cap 25.
 
-**waiting_on_them:** L(c) is my letter (not an `eventMessage`), with at least one recipient outside `me`, sent at least `older_than` ago. Flagged sent mail older than the window, where F2 finds no reply, is included too.
+**waiting_on_them:** L(c) is my letter (not an `eventMessage`), with at least one recipient outside `me`, sent at least `older_than` ago. Flagged sent mail older than the window, where F2 finds no reply, is included too. As built, so is received flagged mail older than the window in **waiting_on_me**, where F2 finds no later letter of the owner's (below).
 - The thread item adds `waits_on: "them"` and `waiting_for: list[address]`: To recipients first, then Cc, `me` excluded.
-- why includes `flag_due` or `flag_overdue` when flagged.
-- Oldest first; cap 25.
+- why includes `flag_due`, `flag_overdue` or `flagged` when a message in the conversation is flagged.
+- Flagged first, then oldest first; cap 25.
 
 **Filters:**
 - `person` keeps conversations where the address appears in any message of the conversation in the data.
@@ -1976,7 +1990,15 @@ Rank: To before Cc; then sender known (count, descending); then waiting longest 
 - Worst case 36 requests (L7 3-5, L8 1, L1 3, L2 3, L3 1, L9 4, L4 1, L5 5, the two folder ids, 5 confirmations, L6 8); 38 with both P-SI1 fallbacks.
 - A conversation whose latest message is a meeting message is skipped, not read by its message before.
 - L1 also selects `parentFolderId`, `subject`, `bodyPreview` and the eventMessage cast (P-SI1, read again without the cast on a 400). F1 also selects the recipients and the subject, so a flagged letter says whom it waits on.
-- P-D3a's fallback scans Sent Items only (open_loops reads flags only for sent letters), and the section's `total_exact` is false.
+- Flagged mail (step-6 eval 4, H017: "Which emails are flagged and still open?" got 1 of 4, because flagged conversations with a recent latest message ranked past the cap, and no item said it was flagged). L2 and L3 also select `flag`. A conversation is flagged when any message read in it is (the owner flags the message that asked, and the thread moves on), and its item carries `flag_due`/`flag_overdue` {due} or `flagged`, with `message_id` when the flag is on an earlier message. Flagged conversations rank first in both sections, and the size trim takes them last (1.5). A flag also keeps a wait that would be left out as filed as Other, as list or machine mail, or as not addressed to the owner: those filters drop mail nobody waits on, and the flag says the owner does.
+- Flags older than the window (review of #294, S4). "Not read: older conversations (unless flagged)" was true only of the owner's flagged letters: a received message flagged weeks ago and never answered was absent under a line that said Complete. As built:
+  - F1 is read once for both sections (`_older_flags`), and its rows mark any conversation in the window whose flagged message is older than the window.
+  - The flags in conversations outside the window share L5's five reply checks, soonest due first, one per conversation. A sent letter stays while no checked reply from someone it went to came (B1). A received message stays while the owner has not written later in its conversation; it needs no confirmed reply, so it costs no confirmation reads. It lists in `waiting_on_me` with its conversation's newest message read as the latest. More flags than checks add `flagged_letters_beyond_5`.
+  - With `direction=on_me`, F1 and the checks are read too. If F1 fails, `waiting_on_me` still answers from the window and adds `flagged_mail_unread` ("flagged mail could not be read", call again); `waiting_on_them` fails, as before.
+  - A flagged message in Junk or Deleted Items is no open loop (review round 2, R1): dealt with and deleted, or never wanted. When F1 holds any received flag, the two folders' ids are read once (one batch), the flags there are dropped before the checks, so they take no check, and the same ids serve the confirmations and keep a later message there from being a conversation's latest. If those ids can't be read, `junk_not_told_apart` is named.
+  - The worst case does not change, since the checks are shared and the folder ids are the ones the confirmations already read: 36, or 38 with both P-SI1 fallbacks. P-D3a's fallback costs the refused F1 and two scans (Sent Items, and the Inbox when received flags are wanted, not the Archive), two more than F1: 40 at most, the ceiling. Past it the budget skips a section (`skipped_budget`, the line Incomplete); the tests pin both.
+- An account with no Archive is named under "Not read" ("Archive (there is none)"), and that alone no longer sets `partial`: nothing there went unread.
+- P-D3a's fallback scans Sent Items, and the Inbox too when `waiting_on_me` is asked for (received flags; not the Archive, to stay within the ceiling), and the sections' `total_exact` is false.
 - A failed reply check keeps the flagged letter and lists its id in `understood.reply_checks_failed`; a failed header read reads `not_checked` and the item stays.
 - An account without an Archive folder (404) adds `archive` to `not_covered`. Caps that cut a read add `sent_beyond_300`, `inbox_beyond_300`, `archive_beyond_100`, `flags_beyond_first_page`, `flagged_letters_beyond_5` or `searched_conversations_beyond_9`, and set `partial`.
 - The window must start in the past and reach now. `older_than` is an offset (units m, h, d, w), at most 365 days.
@@ -2347,8 +2369,9 @@ Fetched 2026-11-26. "Allowed" means the "Delegated (personal Microsoft account)"
 | D4 | Only sent letters make a match safe to act on: meeting messages, the user's own addresses and contacts don't count. The same test is used for `stranger_invite` | settled |
 | D5 | Intent plans need `mail_send` whenever anyone is emailed, with a `send_response: false` path; the classic tools are unchanged (Appendix A) | settled |
 | D6 | Hold the sent table in process memory for up to 5 minutes? | **open.** Recommend not, unless P-LAT1 shows Q1's median above 1 s. Then a 5-minute table of addresses and counts, as a second stated carve-out |
-| D7 | Plans held by the server, in memory, for 15 minutes; the act tools take `plan_id` + `summary`; no HMAC (§5.5) | settled |
+| D7 | Plans held by the server, in memory, for 15 minutes; the act tools take `plan_id` + `summary`; nothing signed goes to the agent with a plan (§5.5). The server seals stored plans as a check on its own bugs, not as a boundary | settled |
 | D8 | The stricter act tool, `outlook_carry_out_far_reaching`, takes anything that reaches other people or keeps acting after the call: every rule and override. `outlook_carry_out` keeps one-time changes to your own mailbox that reach no one and leave nothing acting; any change to a rule or override, undo included, is far-reaching (5.2) | settled |
+| D9 | Receipts are sealed with the process key, and undo plans only from a receipt whose seal verifies. Undo therefore works within one run of the server; after a restart a receipt is refused (`receipt_unverified`) and its changes are reversed by hand (§6.1) | settled, 2026-12-03 |
 
 ---
 
