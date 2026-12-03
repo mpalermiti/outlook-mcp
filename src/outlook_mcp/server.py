@@ -2461,6 +2461,7 @@ async def outlook_brief(
 
 
 @mcp.tool()
+@_compact_answer
 @_wrap_tool_errors
 async def outlook_compose(
     ctx: Context,
@@ -2492,6 +2493,7 @@ async def outlook_compose(
 
 
 @mcp.tool()
+@_compact_answer
 @_wrap_tool_errors
 async def outlook_capture_task(
     ctx: Context,
@@ -2519,6 +2521,7 @@ async def outlook_capture_task(
 
 
 @mcp.tool()
+@_compact_answer
 @_wrap_tool_errors
 async def outlook_follow_up(
     ctx: Context,
@@ -2542,6 +2545,7 @@ async def outlook_follow_up(
 
 
 @mcp.tool()
+@_compact_answer
 @_wrap_tool_errors
 async def outlook_save_contact(
     ctx: Context,

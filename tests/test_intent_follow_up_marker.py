@@ -364,6 +364,16 @@ async def test_s1_re_dating_by_thread_moves_its_open_flag_rather_than_adding_one
 
 @pytest.mark.asyncio
 async def test_s1_the_thread_form_skips_junk_and_deleted_items_and_says_whose(fake):
+    names = {"inbox-id": "Inbox", "junk-id": "Junk Email", "deleted-id": "Deleted Items"}
+    ids = {"junkemail": "junk-id", "deleteditems": "deleted-id"}
+
+    def folder(seen, match):
+        key = match.group(1)
+        if key in ids:
+            return {"id": ids[key]}
+        return {"id": key, "displayName": names[key]} if key in names else (404, {})
+
+    fake.on(r"/me/mailFolders/([^/]+)", folder)
     arrives(
         fake, JUNK, when="2026-12-03T16:30:00Z", sender="stranger@evil.example", folder="junk-id"
     )
@@ -373,7 +383,7 @@ async def test_s1_the_thread_form_skips_junk_and_deleted_items_and_says_whose(fa
     assert item["id"] == MESSAGE
     assert item["from"] == {"address": "sam@example.com"}
     assert item["received"] == "2026-12-02T10:00:00Z"
-    assert item["folder_id"] == "inbox-id"
+    assert item["folder"] == "Inbox"  # #296 sends no opaque folder id; the name says it
     assert open_flags(fake) == [MESSAGE]
 
 
@@ -384,3 +394,77 @@ async def test_s1_a_thread_with_only_junk_and_drafts_matches_nothing(fake):
     with pytest.raises(NoMatchError):
         await run(fake, thread=CONVERSATION, by="+2d")
     assert patches(fake) == []
+
+
+# ── The marker, read back by the read tools (after #296's lighter answers) ──
+
+
+def _patch_rows(fake, rows: list[dict]) -> None:
+    """A PATCH of a message's flag lands on the fixture's row, as Graph would keep it."""
+
+    def patch(seen, match):
+        row = next(r for r in rows if r["id"] == match.group(1))
+        row["flag"] = dict(seen.body["flag"])
+        return dict(row)
+
+    fake.on(r"/me/messages/([^/]+)", patch, "PATCH")
+
+
+@pytest.mark.asyncio
+async def test_catch_up_reads_the_marker_follow_up_wrote_as_one_follow_up(fake):
+    """§8.2: the flag follow_up writes is what catch_up's F1 read finds, due today, in
+    `follow_ups`, once, through the lighter answer #296 sends."""
+    from tests import test_intent_catch_up as catch_up_t
+
+    fake.routes.clear()
+    parts = catch_up_t.mailbox()
+    catch_up_t.install(fake, parts)
+    _patch_rows(fake, parts[0].received)
+    written = await follow_up(
+        fake.graph_client(),
+        message_id="old",
+        by="2026-11-26T18:00",  # later today; a date alone is due at 00:00, overdue by noon
+        config=Config(timezone="UTC"),
+        signed_in=ME,
+        now=catch_up_t.NOW,
+    )
+    assert written["understood"]["changed"] is True
+    env = await catch_up_t.run(fake, parts, install_it=False)
+    shown = [
+        (s["name"], i["id"]) for s in env["sections"] for i in s["items"] if i.get("id") == "old"
+    ]
+    assert shown == [("follow_ups", "old")]
+    (item,) = [i for i in catch_up_t.section(env, "follow_ups")["items"] if i["id"] == "old"]
+    assert {"code": "flag_due", "due": "2026-11-26T18:00:00Z"} in item["why"]
+    assert item["flag"]["status"] == "flagged"
+
+
+@pytest.mark.asyncio
+async def test_open_loops_reads_the_marker_follow_up_wrote_once(fake):
+    """The same marker in open_loops, flagged mail first since #294: its conversation
+    shows once, with the flag's due date as its reason."""
+    from tests import test_intent_open_loops as open_loops_t
+
+    fake.routes.clear()
+    box = open_loops_t.mailbox()
+    box.install(fake)
+    _patch_rows(fake, box.received)
+    await follow_up(
+        fake.graph_client(),
+        message_id="r1",
+        by="2026-11-28",
+        config=Config(timezone="UTC"),
+        signed_in=ME,
+        now=open_loops_t.NOW,
+    )
+    env = await open_loops_t.run(fake, box)
+    conversation = next(r["conversationId"] for r in box.received if r["id"] == "r1")
+    found = [
+        (s["name"], i)
+        for s in env["sections"]
+        for i in s["items"]
+        if conversation in (i.get("id"), i.get("conversation_id"))
+    ]
+    assert len(found) == 1, [name for name, _ in found]
+    codes = {w["code"] for w in found[0][1]["why"]}
+    assert codes & {"flag_due", "flagged", "flag_overdue"}, codes

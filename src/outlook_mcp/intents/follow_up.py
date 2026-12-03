@@ -19,7 +19,8 @@ The marker is a dated follow-up flag, a PATCH of a message's ``flag``:
   second call never adds a second marker. With none, it flags the newest message
   that is not a draft and is not in Junk or Deleted Items: whoever can thread a
   message into the conversation shouldn't choose where the marker lands.
-- The answer names each message it flagged: sender, folder and time received.
+- The answer names each message it flagged: sender, folder (its name, read after the
+  write, within the ceiling) and time received.
 
 Only the user sees a flag. ``catch_up`` and ``open_loops`` find the marker by its
 flag (F1 and F2, ``flags.py``). To Do mirrors flagged mail into its
@@ -44,7 +45,7 @@ from outlook_mcp.intents.people import is_valid_address, parse_time, sender_of
 from outlook_mcp.intents.resolver import Lookup, open_lookup
 from outlook_mcp.permissions import CATEGORY_MAIL_TRIAGE
 from outlook_mcp.tools.mail_read import RECEIVED_FLOOR
-from outlook_mcp.validation import validate_graph_id
+from outlook_mcp.validation import sanitize_output, validate_graph_id
 
 TOOL = "outlook_follow_up"
 MESSAGE_SELECT = "id,conversationId,subject,isDraft,flag,from,receivedDateTime,parentFolderId"
@@ -125,18 +126,34 @@ async def _latest_to_flag(lookup: Lookup, conversation_id: str) -> dict:
     raise NoMatchError("thread", conversation_id, ["its newest messages, Junk and Deleted aside"])
 
 
-def _item(row: dict, flag: dict) -> dict:
+async def _folder_names(lookup: Lookup, rows: list[dict]) -> dict[str, str]:
+    """The names of the folders ``rows`` sit in, as many as the budget left can read,
+    in one batch. The user's own words, shown as a folder path is (§1.3)."""
+    wanted = list(
+        dict.fromkeys(r["parentFolderId"] for r in rows if isinstance(r.get("parentFolderId"), str))
+    )[: max(lookup.graph.budget.remaining, 0)]
+    replies = await lookup.graph.batch(
+        [f"/me/mailFolders/{quote(f, safe='')}?$select=displayName" for f in wanted], ids=False
+    )
+    names = {}
+    for folder, reply in zip(wanted, replies, strict=True):
+        name = (reply.get("body") or {}).get("displayName")
+        if 200 <= (reply.get("status") or 0) < 300 and isinstance(name, str) and name:
+            names[folder] = sanitize_output(name)
+    return names
+
+
+def _item(row: dict, flag: dict, folders: dict[str, str]) -> dict:
     """A flagged message as the answer shows it, naming whose and where it is."""
     address, name = sender_of(row)
     received = parse_time(row.get("receivedDateTime"))
-    folder = row.get("parentFolderId")
     return {
         "kind": "message",
         "id": row["id"],
         "conversation_id": row.get("conversationId"),
         "from": {"address": address} if address and is_valid_address(address) else None,
         "received": utc(received) if received else None,
-        "folder_id": folder if isinstance(folder, str) else None,
+        "folder": folders.get(row.get("parentFolderId")),
         "flag": _shown(flag),
         "why": [],
         "warnings": [],
@@ -246,6 +263,9 @@ async def follow_up(
             done.append((row, now_flag))
             ops.append(op)
 
+        # After the writes: where each message is, if the budget left can say.
+        folders = await private.after_write(_folder_names(lookup, [r for r, _ in done]), {})
+
     understood["changed"] = bool(done)
     if done:
         shown = done
@@ -268,7 +288,9 @@ async def follow_up(
         "done",
         now=moment,
         understood=understood,
-        sections=[section("messages", [_item(r, f) for r, f in shown], cap=OPEN_FLAGS_MAX + 1)],
+        sections=[
+            section("messages", [_item(r, f, folders) for r, f in shown], cap=OPEN_FLAGS_MAX + 1)
+        ],
         graph_requests=spent.spent,
         ops=ops,
         signed_in=account,

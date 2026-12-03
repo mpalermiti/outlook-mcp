@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 
 import httpx
 import pytest
+from mcp.types import TextContent
 
 from outlook_mcp import toolsets
 from outlook_mcp.config import Config
@@ -305,7 +306,10 @@ def test_the_server_passes_the_config_and_the_saved_sign_in(
     monkeypatch.setattr(module, function, stand_in)
     monkeypatch.setattr(server, "_get_graph_client", lambda ctx: object())
     monkeypatch.setattr(auth, "saved_username", lambda: ME)
-    assert asyncio.run(getattr(server, tool)(_ctx(config), **args)) == {"tool": tool}
+    result = asyncio.run(getattr(server, tool)(_ctx(config), **args))
+    # Sent as one block of compact JSON, as every intent answer is (#296).
+    assert isinstance(result, TextContent)
+    assert result.text == json.dumps({"tool": tool}, ensure_ascii=False, separators=(",", ":"))
     assert seen["config"] is config
     assert seen["signed_in"] == ME
     assert {k: seen[k] for k in args} == args
