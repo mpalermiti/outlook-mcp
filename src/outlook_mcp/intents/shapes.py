@@ -109,8 +109,13 @@ RECEIPT_KINDS = (
     "linked_resource",
     "attachment",
 )
+# Why undo leaves a reversal out of its plan (7a step 4, §6.2): the item changed since
+# the receipt (or Graph gave no version to check that by), it is gone, reversing it
+# would email someone or keep acting, or this version doesn't reverse its kind.
+# `already_so` (already as it was) is shared with the other types.
+UNDO_LEFT_OUT = ("changed_since", "no_version", "gone", "would_notify", "keeps_acting", "not_built")
 # Why an item was left out of a plan (§5.1).
-SKIPPED_REASONS = WARNING_CODES | {"over_cap", "clash", "already_so"}
+SKIPPED_REASONS = WARNING_CODES | {"over_cap", "clash", "already_so"} | set(UNDO_LEFT_OUT)
 FLAG_STATUSES = ("notFlagged", "flagged", "complete")
 _ENUMS: dict[str, frozenset[str]] = {
     "role": frozenset(ROLES),

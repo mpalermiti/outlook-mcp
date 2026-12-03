@@ -536,15 +536,23 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # and three arguments. The eleven are 1,973; default + intents is 82 / 13,179;
 # `intents` alone 20 / 3,177; all groups 89 / 14,333. Raised from 1,635, 12,950 and
 # 2,850, with ~1% headroom.
-INTENT_TOOLS_CEILING = 1_990
-INTENTS_SELECTION_CEILING = 13_300
+#
+# 7a step 4, the second and last plan tools, one deliberate raise for the pair, at the
+# owner's ~200 per tool: `outlook_schedule` (§5.4 schedule) is 200, a 241-character
+# description and ten arguments, `show_as` an enum of five; `outlook_undo` (§6.2) is 96,
+# a 164-character description and one argument, the receipt. The thirteen are 2,270;
+# default + intents is 84 / 13,475; `intents` alone 22 / 3,474; all groups 91 / 14,630.
+# Raised from 1,990, 13,300 and 3,210, with ~1% headroom. The instructions with every
+# group loaded are 3,968 characters, the undo bullet now sent (cap 4,000).
+INTENT_TOOLS_CEILING = 2_290
+INTENTS_SELECTION_CEILING = 13_600
 
 # `intents` on its own (the contracts' template selection, §10.7): the intent tools,
 # the follow-up core of seven classic tools their suggestions point to (§10.5) and
 # the two account tools. Measured 14 / 2,162 with the core; 7 / 1,063 before it;
 # 18 / 2,821 with the four private tools (raised with the intent tools' ceiling above);
-# 20 / 3,177 with tidy and carry_out too.
-INTENTS_ALONE_CEILING = 3_210
+# 20 / 3,177 with tidy and carry_out too; 22 / 3,474 with schedule and undo.
+INTENTS_ALONE_CEILING = 3_510
 
 
 def test_the_intent_tools_fit_their_own_ceiling_and_leave_the_default_alone():

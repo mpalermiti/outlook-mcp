@@ -98,6 +98,8 @@ TOOL_GROUPS: dict[str, str] = {
     "outlook_catch_up": INTENTS,
     "outlook_brief": INTENTS,
     "outlook_tidy": INTENTS,
+    "outlook_schedule": INTENTS,
+    "outlook_undo": INTENTS,
     "outlook_carry_out": INTENTS,
     "outlook_compose": INTENTS,
     "outlook_capture_task": INTENTS,
@@ -239,6 +241,8 @@ READ_ONLY: set[str] = {
     # A plan tool reads and stores a plan in the server's memory; it never writes
     # to the mailbox (intent contracts §9.1).
     "outlook_tidy",
+    "outlook_schedule",
+    "outlook_undo",
     "outlook_export_message",
     "outlook_auth_status",
     "outlook_whoami",
@@ -481,8 +485,9 @@ TIP_MAP: dict[str, str] = {
 # for the person to approve and outlook_carry_out does it: two calls where the classic
 # tools take one, so a tip claiming it does their job "in fewer calls" would be false.
 # The classic triage tools' tips stay off until a tip that says what tidy does is
-# decided (7a step 3).
-TIP_HELD = frozenset({"outlook_tidy"})
+# decided (7a step 3). outlook_schedule is held for the same reason (7a step 4): it
+# plans an event for the person to approve, where outlook_create_event takes one call.
+TIP_HELD = frozenset({"outlook_tidy", "outlook_schedule"})
 
 # A tip that waits for a second tool as well as the one it names. compose writes a
 # draft and never sends (7a): a tip on a classic send, reply or forward naming it

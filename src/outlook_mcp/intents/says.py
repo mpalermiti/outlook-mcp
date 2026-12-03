@@ -47,6 +47,11 @@ from outlook_mcp.validation import sanitize_output
 
 SAYS_MAX_LINES = 10
 SAYS_MAX_WIDTH = 70
+# P-UI1 at 80 columns: Claude Code draws a summary line 8 columns in, quoted and followed
+# by a comma, and wraps one of 70 onto a second row, so 10 lines of 70 don't fit 80x24.
+# A line of 62 was drawn on one row (7a step 3's tidy summary). The plan types built
+# after that run (schedule, undo) hold their lines to it: no wrap, so every line is a row.
+PROMPT_WIDTH = 62
 SLOT_MAX_WIDTH = 60
 # Narrower than this, a subject can't tell one event from another: the template is wrong.
 SLOT_MIN_WIDTH = 8
@@ -158,13 +163,18 @@ def _anchored_after(after: str) -> bool:
     return not after or (bool(rest) and _is_latin_letter(rest[0]))
 
 
-def slot_line(before: str, subject: str | None, after: str = "") -> str:
-    """``before«subject»after``, the slot shrunk so the line fits ``SAYS_MAX_WIDTH``.
+def slot_line(
+    before: str, subject: str | None, after: str = "", *, width: int = SAYS_MAX_WIDTH
+) -> str:
+    """``before«subject»after``, the slot shrunk so the line fits ``width`` columns (at
+    most ``SAYS_MAX_WIDTH``; ``PROMPT_WIDTH`` for a type that keeps to one row a line).
 
     ``before`` and ``after`` are server template text; ``subject`` is another person's.
     ``before`` starts with a Latin letter, and ``after`` is empty or starts with one
     after its spaces, so a right-to-left subject can't carry the server's text with it.
     """
+    if isinstance(width, bool) or not isinstance(width, int) or not 0 < width <= SAYS_MAX_WIDTH:
+        raise ValueError(f"a summary line is at most {SAYS_MAX_WIDTH} columns")
     _check_template(before)
     _check_template(after)
     if not before or not _is_latin_letter(before[0]):
@@ -173,7 +183,7 @@ def slot_line(before: str, subject: str | None, after: str = "") -> str:
         raise ValueError("server text after a slot starts with a Latin letter")
     if _unanchored_right_to_left(before + OPEN):
         raise ValueError("right-to-left text before a slot must meet a Latin letter first")
-    room = min(SLOT_MAX_WIDTH, SAYS_MAX_WIDTH - display_width(before + after) - 2)
+    room = min(SLOT_MAX_WIDTH, width - display_width(before + after) - 2)
     if room < SLOT_MIN_WIDTH:
         raise ValueError("the template leaves no room for the «…» slot")
     return f"{before}{OPEN}{slot(subject, room)}{CLOSE}{after}"

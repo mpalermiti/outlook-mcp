@@ -82,6 +82,16 @@ def test_a_slot_line_shrinks_the_slot_to_fit_70_columns():
     assert "…»" in line
 
 
+def test_a_slot_line_can_be_held_narrower_than_70_columns():
+    """7a step 4: schedule and undo keep their lines to ``PROMPT_WIDTH``, the width
+    P-UI1 saw drawn on one row at 80 columns, so their summaries never wrap."""
+    line = slot_line("Add ", "D" * 100, " to your calendar", width=says.PROMPT_WIDTH)
+    assert display_width(line) == says.PROMPT_WIDTH
+    assert line.startswith("Add «D") and line.endswith("…» to your calendar")
+    with pytest.raises(ValueError):
+        slot_line("Add ", "Dinner", width=says.SAYS_MAX_WIDTH + 1)
+
+
 def test_a_template_that_leaves_no_room_for_the_slot_is_a_bug():
     with pytest.raises(ValueError):
         slot_line("x" * 61, "Dinner")

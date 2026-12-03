@@ -790,11 +790,22 @@ TIDY_TARGET_READS = 16
 _TIDY_MOVES = frozenset({"archive", "move", "delete"})
 
 
+# A schedule carry-out reads at most 3 (the event or the plan's marker, the calendar,
+# the default calendar) and writes once (7a step 4).
+SCHEDULE_ACT_REQUESTS = 6
+
+
 def act_ceiling(plan: Mapping[str, Any]) -> int:
     """Counted Graph requests a carry-out may make (§1.8): tidy 2 + items + 2, plus the
-    target folder's reads for a move; the others 2 per item + 2."""
+    target folder's reads for a move; schedule 6; undo 4 per item + 4 (a read, a read
+    again alone if its batch reply doesn't confirm the id family, an event's calendar,
+    a write; plus Deleted Items' id and the default calendar); the others 2 per item + 2."""
     count = item_count(plan)
     if plan["type"] == "tidy":
         reads = TIDY_TARGET_READS if plan.get("action") in _TIDY_MOVES else 0
         return 4 + count + reads
+    if plan["type"] == "schedule":
+        return SCHEDULE_ACT_REQUESTS
+    if plan["type"] == "undo":
+        return 4 + 4 * count
     return 2 + 2 * count

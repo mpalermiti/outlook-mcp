@@ -242,12 +242,15 @@ def test_the_plan_rule_says_how_a_plan_is_approved_and_carried_out():
 
 
 def test_the_undo_rule_waits_for_outlook_undo_and_still_fits():
+    """7a step 4 registers outlook_undo, so every intents selection sends the rule, and
+    still fits the 4,000-character cap (3,968 with every group loaded)."""
     (undo,) = [r for r in guidance.INTENT_RULES if "outlook_undo" in r]
     for label, loaded in INTENT_SELECTIONS:
-        assert undo not in guidance.build_instructions(loaded), label
-        with_undo = guidance.build_instructions(loaded | {"outlook_undo"})
-        assert undo in with_undo
+        assert "outlook_undo" in loaded, label
+        with_undo = guidance.build_instructions(loaded)
+        assert undo in with_undo, label
         assert len(with_undo) <= 4_000, label
+        assert undo not in guidance.build_instructions(loaded - {"outlook_undo"}), label
 
 
 def test_every_bullet_is_sent_whole_or_not_at_all():

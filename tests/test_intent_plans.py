@@ -678,6 +678,11 @@ def test_act_ceilings():
     tidy_read = make("tidy", ids=[f"AAMkM{n}" for n in range(100)], action="mark_read")
     assert plans.act_ceiling(tidy_read) == 104
     assert plans.act_ceiling(make("clear_time", [clear_item(n=n) for n in range(20)])) == 42
+    # 7a step 4: a schedule plan reads at most 3 and writes once; undo reads each item
+    # (again alone if its batch reply doesn't confirm the id family), an event's calendar,
+    # and writes it, plus Deleted Items' id and the default calendar.
+    assert plans.act_ceiling(make("schedule", [schedule_item()])) == 6
+    assert plans.act_ceiling(make("undo", [reverse_op()] * 3)) == 16
 
 
 # ── §5.12 markers ─────────────────────────────────────────────────────────

@@ -114,8 +114,20 @@ async def resolve_calendar_for_write(
     trimmed = _named(calendar_ref)
     if trimmed is None:
         return None, False
+    found, someone_elses = pick_calendar_for_write(await fetch_all_calendars(graph_client), trimmed)
+    return found.id, someone_elses
 
-    calendars = await fetch_all_calendars(graph_client)
+
+def named_calendar(calendar_ref: str | None) -> str | None:
+    """The calendar ``calendar_ref`` names, trimmed, or ``None`` for the default one
+    (``None``, blank, or "primary" in any case)."""
+    return _named(calendar_ref)
+
+
+def pick_calendar_for_write(calendars: list[Any], trimmed: str) -> tuple[Any, bool]:
+    """From a ``/me/calendars`` listing, the calendar ``trimmed`` names and whether it is
+    someone else's, refusing one Graph lists as read-only: ``resolve_calendar_for_write``'s
+    rules, for a caller that also wants the calendar's name (``outlook_schedule``)."""
     found = _match(calendars, trimmed)
     if getattr(found, "can_edit", None) is False:
         name = sanitize_output((found.name or trimmed)[:50])
@@ -130,7 +142,7 @@ async def resolve_calendar_for_write(
             f"write to: {others or '(none listed)'}."
         )
     default = next((cal for cal in calendars if _is_default(cal)), None)
-    return found.id, _belongs_to_someone_else(found, default)
+    return found, _belongs_to_someone_else(found, default)
 
 
 def _is_default(calendar: Any) -> bool:

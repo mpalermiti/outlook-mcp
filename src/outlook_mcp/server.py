@@ -51,7 +51,9 @@ from outlook_mcp.intents import follow_up as intent_follow_up
 from outlook_mcp.intents import ids as intent_ids
 from outlook_mcp.intents import open_loops as intent_open_loops
 from outlook_mcp.intents import save_contact as intent_save_contact
+from outlook_mcp.intents import schedule as intent_schedule
 from outlook_mcp.intents import tidy as intent_tidy
+from outlook_mcp.intents import undo as intent_undo
 from outlook_mcp.tools import (
     admin,
     batch,
@@ -2602,6 +2604,58 @@ async def outlook_tidy(
         from_now_on=from_now_on,
         config=_get_config(ctx),
         zone=_get_config(ctx).timezone,
+        signed_in=auth.saved_username(),
+        loaded_tools=LOADED_TOOLS,
+    )
+
+
+@mcp.tool()
+@_compact_answer
+@_wrap_tool_errors
+async def outlook_schedule(
+    ctx: Context,
+    title: str,
+    start: str,
+    end: str | None = None,
+    length: str | None = None,
+    place: str | None = None,
+    body: str | None = None,
+    show_as: Literal["free", "tentative", "busy", "oof", "workingElsewhere"] | None = None,
+    key: str | None = None,
+    people: list[str] | None = None,
+    calendar: str | None = None,
+) -> dict:
+    """Plan an event on your own calendar. Changes nothing: returns `says` to approve and
+    a plan_id. start, end: 2026-12-04T15:00 or +2h; or length (45m, 2h). key: a booking
+    reference; the event with it is changed, not doubled. people: review only."""
+    return await intent_schedule.plan_schedule(
+        _get_graph_client(ctx),
+        title=title,
+        start=start,
+        end=end,
+        length=length,
+        place=place,
+        body=body,
+        show_as=show_as,
+        key=key,
+        people=people,
+        calendar=calendar,
+        config=_get_config(ctx),
+        signed_in=auth.saved_username(),
+        loaded_tools=LOADED_TOOLS,
+    )
+
+
+@mcp.tool()
+@_compact_answer
+@_wrap_tool_errors
+async def outlook_undo(ctx: Context, receipt: dict) -> dict:
+    """Plan reversing a `receipt` this server run returned. Changes nothing: returns
+    `says` to approve and a plan_id; what it can't undo is listed with what to do by hand."""
+    return await intent_undo.plan_undo(
+        _get_graph_client(ctx),
+        receipt=receipt,
+        config=_get_config(ctx),
         signed_in=auth.saved_username(),
         loaded_tools=LOADED_TOOLS,
     )
