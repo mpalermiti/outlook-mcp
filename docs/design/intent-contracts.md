@@ -54,7 +54,7 @@ Envelope
   as_of: utc                        "YYYY-MM-DDTHH:MM:SSZ", when Graph was read
   understood: object                every input as resolved (per contract below)
   sections: list[Section]           ordered most important first; [] when unused
-  partial: bool                     true if any section status ≠ "ok", or trimmed
+  partial: bool                     true if any section status ≠ "ok", or trimmed; as built, exactly when `coverage` says Incomplete, Trimmed or Partial (below)
   failed_sections: list[Failure]
   graph_requests: int               counted Graph requests this call made
   next: list[Suggestion][≤5]
@@ -95,6 +95,8 @@ Reason / Warning
 ```
 
 **`coverage`** (added after the step-6 eval, where agents re-read with classic tools what an answer already held). One line from the read tools (`find`, `agenda`, `open_loops`, `catch_up`, `brief`), right after `outcome`: what the call read (folders, calendars, task lists, the window, counts); whether that is complete; and the one call for anything it left out (a section past its cap, full text behind a preview). One function writes the status from the envelope's state, and the safe state is the default: "Complete" only when the tool vouches that it records every bounded read that may have stopped early (a `$top` that came back full or with a nextLink, a page budget, a skip, a failure) and none did, `outcome` is not `incomplete`, every section is `ok`, nothing was trimmed, no section shows fewer items than it counted or counts without listing, no day lists fewer events than it counted, and nothing under `understood` says a check failed, a gap was skipped or a cursor dropped; otherwise it says which (Incomplete, Trimmed, Shown in part, Partial, with the cause named) and the step: call again for a section that failed or ran out of budget or time, narrow for a read that was cut, the loaded tool for the rest of a capped section, or that no loaded tool lists it. The "Read" clause speaks only for sections that finished. It names only loaded tools; and it is built from fixed server words, numbers, UTC times and tool names, never from Graph text (1.3). Bounded at 600 characters and not counted in the size cap (1.5). Built in `intents/coverage.py`.
+
+**`partial` follows the line** (the PR 288 review's nit: the line said "Partial" for shown messages whose sender was not checked while the field stayed false). The same function settles both, from the same facts: `partial` is true exactly when the status says Incomplete, Trimmed or Partial. A section listed only to its cap ("Shown in part", "Counted, not listed") was read whole, so that alone leaves it false. A `partial` with no cause the line has words for still says "Partial: part of it was not read (see understood)".
 
 ### 1.2 `outcome` values
 
@@ -183,12 +185,12 @@ Item fields by kind. All of them also carry `why`, `warnings` and `others_wrote`
 The serialized result (`json.dumps(env, ensure_ascii=False, separators=(",", ":"))`) is capped at **24,000 characters**, about 6,000 proxy tokens. The cap does not apply to `plan`, `receipt` and `cursor`, which have their own limits (§5.9, §6.1, §7.1).
 
 Trimming is deterministic and stops as soon as the result fits:
-1. Remove items from the last section, then the one before it, keeping at least one item per section. `total` stays as it was.
+1. Remove items from the last section, then the one before it, keeping at least one item per section. `total` stays as it was. An item with a follow-up flag reason (`flag_due`, `flag_overdue`, `flagged`) is not removed in this step.
 2. Cut every `others_wrote.preview` and `body_preview` to 80 characters.
 3. Drop `preview` and `body_preview` entirely.
-4. Remove items down to zero per section, again from the last section first.
+4. Remove items down to zero per section, again from the last section first: every item without a follow-up flag, then those with one.
 
-Any trim sets `trimmed: true` and `partial: true`.
+Any trim sets `trimmed: true` and `partial: true`. Flagged items go last because a flag is the owner's own word that something is open (step-6 eval 4, H017: "Which emails are flagged and still open?" lost flagged waits to the cap and the trim).
 
 ### 1.6 Closed vocabularies (`why` / `warnings`)
 
@@ -196,7 +198,7 @@ These lists are exhaustive. A test fails on any other code.
 
 **why:**
 - People: `exact_address`, `exact_name`, `first_name`, `name_prefix`, `name_contains`, `written_to` {count, last, basis: "scan" \| "search"}, `saved_contact`.
-- Mail: `you_are_on_to`, `you_are_on_cc`, `only_recipient`, `sender_written_to`, `sender_saved_contact`, `no_reply_from_you`, `reply_from_them` {at}, `you_replied` {at}, `flag_due` {due}, `flag_overdue` {due}, `high_importance`, `has_attachments`, `search_match`, `filter_match`, `you_wrote_in_thread` {at}.
+- Mail: `you_are_on_to`, `you_are_on_cc`, `only_recipient`, `sender_written_to`, `sender_saved_contact`, `no_reply_from_you`, `reply_from_them` {at}, `you_replied` {at}, `flag_due` {due, message_id?}, `flag_overdue` {due, message_id?}, `flagged` {message_id?} (a flag with no due date), `high_importance`, `has_attachments`, `search_match`, `filter_match`, `you_wrote_in_thread` {at}. On a thread item, `message_id` names the flagged message when it is not the latest one.
 - Events: `organizer_you`, `organizer_written_to`, `not_responded`, `overlaps` {with: id}, `today`, `changed_since_cursor`, `cancelled`, `meeting_with_them`.
 - Tasks: `due_today`, `due_in_window`, `overdue` {due}, `linked_to_message`.
 
@@ -1927,8 +1929,8 @@ The **look-ahead** H = max(end of today, local time, window end), capped at now 
 | L1 | Sent Items in the window: `$filter=sentDateTime ge <start>&$orderby=sentDateTime desc&$select=id,conversationId,from,toRecipients,ccRecipients,bccRecipients,sentDateTime,flag&$top=100` | 3 |
 | L2 | Inbox in the window: `$filter=receivedDateTime ge <start>&$orderby=receivedDateTime desc&$select=id,conversationId,from,toRecipients,ccRecipients,receivedDateTime,inferenceClassification,importance,subject,bodyPreview&$top=100` | 3 |
 | L3 | Archive in the window, the same query | 1 |
-| L4 | F1, flagged mail | 1 |
-| L5 | F2, reply checks for flagged *sent* mail older than the window | 5 |
+| L4 | F1, flagged mail (as built: read for both directions, once per call) | 1 |
+| L5 | F2, reply checks for flagged mail older than the window, sent and received together (as built) | 5 |
 | L6 | headers for waiting_on_me candidates whose sender isn't known | 10 |
 | L7 | person, light path | 5 |
 | L8 | `words`: one `$search` over all mail, `$top=25` | 1 |
@@ -1947,12 +1949,12 @@ The **look-ahead** H = max(end of today, local time, window end), capped at now 
 - not bulk or auto-generated, where headers were read (L6, unknown senders only);
 - now − received ≥ `older_than`.
 
-Rank: To before Cc; then sender known (count, descending); then waiting longest first; then id. Fields: the thread item (§1.4) with `waits_on: "me"` and `waiting_since`. why: `you_are_on_to` or `you_are_on_cc`, `sender_written_to`, `no_reply_from_you`. Cap 25.
+Rank: flagged first (a conversation with a flagged message among those read, due soonest first, no due date last); then To before Cc; then sender known (count, descending); then waiting longest first; then id. Fields: the thread item (§1.4) with `waits_on: "me"` and `waiting_since`. why: `flag_due`, `flag_overdue` or `flagged` when flagged, `you_are_on_to` or `you_are_on_cc`, `sender_written_to`, `no_reply_from_you`. Cap 25.
 
-**waiting_on_them:** L(c) is my letter (not an `eventMessage`), with at least one recipient outside `me`, sent at least `older_than` ago. Flagged sent mail older than the window, where F2 finds no reply, is included too.
+**waiting_on_them:** L(c) is my letter (not an `eventMessage`), with at least one recipient outside `me`, sent at least `older_than` ago. Flagged sent mail older than the window, where F2 finds no reply, is included too. As built, so is received flagged mail older than the window in **waiting_on_me**, where F2 finds no later letter of the owner's (below).
 - The thread item adds `waits_on: "them"` and `waiting_for: list[address]`: To recipients first, then Cc, `me` excluded.
-- why includes `flag_due` or `flag_overdue` when flagged.
-- Oldest first; cap 25.
+- why includes `flag_due`, `flag_overdue` or `flagged` when a message in the conversation is flagged.
+- Flagged first, then oldest first; cap 25.
 
 **Filters:**
 - `person` keeps conversations where the address appears in any message of the conversation in the data.
@@ -1970,7 +1972,15 @@ Rank: To before Cc; then sender known (count, descending); then waiting longest 
 - Worst case 36 requests (L7 3-5, L8 1, L1 3, L2 3, L3 1, L9 4, L4 1, L5 5, the two folder ids, 5 confirmations, L6 8); 38 with both P-SI1 fallbacks.
 - A conversation whose latest message is a meeting message is skipped, not read by its message before.
 - L1 also selects `parentFolderId`, `subject`, `bodyPreview` and the eventMessage cast (P-SI1, read again without the cast on a 400). F1 also selects the recipients and the subject, so a flagged letter says whom it waits on.
-- P-D3a's fallback scans Sent Items only (open_loops reads flags only for sent letters), and the section's `total_exact` is false.
+- Flagged mail (step-6 eval 4, H017: "Which emails are flagged and still open?" got 1 of 4, because flagged conversations with a recent latest message ranked past the cap, and no item said it was flagged). L2 and L3 also select `flag`. A conversation is flagged when any message read in it is (the owner flags the message that asked, and the thread moves on), and its item carries `flag_due`/`flag_overdue` {due} or `flagged`, with `message_id` when the flag is on an earlier message. Flagged conversations rank first in both sections, and the size trim takes them last (1.5). A flag also keeps a wait that would be left out as filed as Other, as list or machine mail, or as not addressed to the owner: those filters drop mail nobody waits on, and the flag says the owner does.
+- Flags older than the window (review of #294, S4). "Not read: older conversations (unless flagged)" was true only of the owner's flagged letters: a received message flagged weeks ago and never answered was absent under a line that said Complete. As built:
+  - F1 is read once for both sections (`_older_flags`), and its rows mark any conversation in the window whose flagged message is older than the window.
+  - The flags in conversations outside the window share L5's five reply checks, soonest due first, one per conversation. A sent letter stays while no checked reply from someone it went to came (B1). A received message stays while the owner has not written later in its conversation; it needs no confirmed reply, so it costs no confirmation reads. It lists in `waiting_on_me` with its conversation's newest message read as the latest. More flags than checks add `flagged_letters_beyond_5`.
+  - With `direction=on_me`, F1 and the checks are read too. If F1 fails, `waiting_on_me` still answers from the window and adds `flagged_mail_unread` ("flagged mail could not be read", call again); `waiting_on_them` fails, as before.
+  - A flagged message in Junk or Deleted Items is no open loop (review round 2, R1): dealt with and deleted, or never wanted. When F1 holds any received flag, the two folders' ids are read once (one batch), the flags there are dropped before the checks, so they take no check, and the same ids serve the confirmations and keep a later message there from being a conversation's latest. If those ids can't be read, `junk_not_told_apart` is named.
+  - The worst case does not change, since the checks are shared and the folder ids are the ones the confirmations already read: 36, or 38 with both P-SI1 fallbacks. P-D3a's fallback costs the refused F1 and two scans (Sent Items, and the Inbox when received flags are wanted, not the Archive), two more than F1: 40 at most, the ceiling. Past it the budget skips a section (`skipped_budget`, the line Incomplete); the tests pin both.
+- An account with no Archive is named under "Not read" ("Archive (there is none)"), and that alone no longer sets `partial`: nothing there went unread.
+- P-D3a's fallback scans Sent Items, and the Inbox too when `waiting_on_me` is asked for (received flags; not the Archive, to stay within the ceiling), and the sections' `total_exact` is false.
 - A failed reply check keeps the flagged letter and lists its id in `understood.reply_checks_failed`; a failed header read reads `not_checked` and the item stays.
 - An account without an Archive folder (404) adds `archive` to `not_covered`. Caps that cut a read add `sent_beyond_300`, `inbox_beyond_300`, `archive_beyond_100`, `flags_beyond_first_page`, `flagged_letters_beyond_5` or `searched_conversations_beyond_9`, and set `partial`.
 - The window must start in the past and reach now. `older_than` is an offset (units m, h, d, w), at most 365 days.

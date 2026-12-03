@@ -288,8 +288,11 @@ async def test_a_direction_reads_only_its_own_section(fake, direction, names):
     assert [s["name"] for s in env["sections"]] == names
     reads = {s.path for s in fake.operations}
     if direction == "on_me":
-        # No flags are read for a question about what waits on the owner.
-        assert not [s for s in fake.operations if "flag/flagStatus" in (s.filter or "")]
+        # Flags are read (a received flag older than the window waits on the owner,
+        # review of #294, S4), but no letter's reply is confirmed: only whether the
+        # owner answered matters, so no sender check is read for it.
+        assert [s for s in fake.operations if "flag/flagStatus" in (s.filter or "")]
+        assert not [s for s in fake.operations if s.path == "/me/mailFolders/junkemail"]
     else:
         # No sender checks on what waits on the owner; only Kim's reply to a flagged
         # letter is read, to confirm it (review B1).
@@ -432,6 +435,14 @@ async def test_p_d3a_a_refused_flag_filter_falls_back_to_a_sent_items_scan(fake)
     assert ids_in(env, "waiting_on_them") == ["conv-lee", "conv-pat"]
     assert section(env, "waiting_on_them")["total_exact"] is False
     assert env["outcome"] == "answered"
+    # With both directions it scans the Inbox too, for received flags; not the Archive,
+    # so the fallback costs two more requests than F1, not three (round 2, R2).
+    scanned = {
+        s.path
+        for s in fake.operations
+        if s.params.get("$filter", "").startswith("receivedDateTime ge 2026-08-28")
+    }
+    assert scanned == {"/me/mailFolders/sentitems/messages", "/me/mailFolders/inbox/messages"}
 
 
 async def test_a_failed_reply_check_keeps_the_letter_and_says_so(fake):
@@ -538,6 +549,20 @@ async def test_an_account_without_an_archive_folder_says_so(fake):
     assert "archive" in env["understood"]["not_covered"]
     assert "conv-arch" not in ids_in(env, "waiting_on_me")
     assert env["outcome"] == "answered"
+
+
+async def test_no_archive_folder_is_said_once_and_is_not_partial(fake):
+    """An account without an Archive has nothing there to read: the line names it under
+    "Not read", and that alone is no reason for `partial` (review of #294, a nit)."""
+    box = Mailbox(received=[received("p1", BOB, "Lunch", conversation="conv-lunch", when=LATE)])
+    box.install(fake)
+    fake.on(r"/me/mailFolders/archive/messages", lambda s, m: error(404, "ErrorItemNotFound"))
+    env = await read_open_loops(
+        fake.graph_client(), zone="UTC", signed_in=ME, loaded_tools=frozenset(), now=NOW
+    )
+    assert "Archive (there is none)" in env["coverage"]
+    assert "part of it was not read" not in env["coverage"]
+    assert env["partial"] is False
 
 
 async def test_a_spent_budget_is_incomplete_not_empty(fake, monkeypatch):
@@ -659,6 +684,8 @@ async def test_the_worst_case_stays_within_thirty_eight_requests(fake):
     box.cast_select_supported = False
     env = await run(fake, box, person=P, words="word")
     assert fake.counted == 38 <= 40
+    # P-D3a's fallback on top is pinned below, on a fixture whose scan finds the flags
+    # (test_the_worst_case_with_every_fallback_answers_every_section).
 
 
 # ── Text, vocabularies and next ───────────────────────────────────────────
@@ -727,3 +754,371 @@ async def test_the_window_queries_are_the_contracts(fake):
     assert inbox.params["$select"] == open_loops.RECEIVED_SELECT
     archive = next(s for s in fake.operations if s.path == "/me/mailFolders/archive/messages")
     assert archive.filter == inbox.filter
+
+
+# ── Flagged mail first (eval-4, H017) ─────────────────────────────────────
+# "Which emails are flagged and still open?" got 1 of 4: the window held 37 waits on
+# the owner, ranked waiting-longest-first and capped at 25, so flagged conversations
+# whose newest message was recent fell past the cap, and the size cap then trimmed
+# more. Three of the four flags were on an earlier message in the conversation, and
+# no item said it was flagged at all.
+
+
+def flagged_mailbox(waits: int = 30) -> Mailbox:
+    """``waits`` old unflagged waits on the owner, and three flagged conversations whose
+    newest message is the most recent of all: one flag on an earlier message (due
+    soon), one on the latest (no due date), one filed as Other and from a list."""
+    received_rows = [
+        received(
+            f"w{n}",
+            f"sender{n}@example.net",
+            f"Wait {n}",
+            conversation=f"conv-w{n}",
+            when=f"2026-11-{13 + n % 10:02d}T{n % 24:02d}:00:00Z",
+        )
+        for n in range(waits)
+    ]
+    received_rows += [
+        {
+            **received(
+                "f1", "billing@roof.example", "Invoice", conversation="conv-roof", when=EARLY
+            ),
+            "flag": flagged("2026-11-25"),
+        },
+        received("f2", "chris@roof.example", "Re: Invoice", conversation="conv-roof", when=LATE),
+        {
+            **received("g1", "kenji@tax.example", "Organizer", conversation="conv-tax", when=LATE),
+            "flag": flagged(None),
+        },
+        {
+            **received("h1", "news@list.example", "Renewal", conversation="conv-list", when=LATE),
+            "flag": flagged("2026-12-10"),
+            "inferenceClassification": "other",
+            "internetMessageHeaders": [
+                {"name": "List-Unsubscribe", "value": "<mailto:stop@list.example>"}
+            ],
+        },
+    ]
+    return Mailbox(sent=[], received=received_rows)
+
+
+EARLY = "2026-11-20T09:00:00Z"
+LATE = "2026-11-26T10:00:00Z"
+FLAGGED_CONVERSATIONS = ["conv-roof", "conv-list", "conv-tax"]
+
+
+async def test_flagged_conversations_rank_first_and_survive_the_cap(fake):
+    env = await run(fake, flagged_mailbox(), direction="on_me")
+    on_me = section(env, "waiting_on_me")
+    assert on_me["total"] == 33 and len(on_me["items"]) == 25
+    # Due soonest first (overdue roof, then the list's renewal), then the flag with no
+    # due date; the unflagged waits after them, as ranked before.
+    assert ids_in(env, "waiting_on_me")[:3] == FLAGGED_CONVERSATIONS
+    assert all("flag" not in r["code"] for i in on_me["items"][3:] for r in i["why"])
+
+
+async def test_a_flagged_item_says_so_and_names_an_earlier_flagged_message(fake):
+    env = await run(fake, flagged_mailbox(), direction="on_me")
+    items = {i["id"]: i for i in section(env, "waiting_on_me")["items"]}
+    # The flag is on an earlier message than the latest: its id comes with the reason.
+    assert items["conv-roof"]["last_message_id"] == "f2"
+    assert {"code": "flag_overdue", "due": "2026-11-25T00:00:00Z", "message_id": "f1"} in items[
+        "conv-roof"
+    ]["why"]
+    # On the latest message itself, with no due date.
+    assert {"code": "flagged"} in items["conv-tax"]["why"]
+    assert {"code": "flag_due", "due": "2026-12-10T00:00:00Z"} in items["conv-list"]["why"]
+
+
+async def test_the_owners_flag_keeps_mail_filed_as_other_or_sent_by_a_list(fake):
+    """Focused Inbox's "other" and list or machine mail are left out because nobody waits
+    on them; a flag is the owner's own word that something does."""
+    env = await run(fake, flagged_mailbox(waits=0), direction="on_me")
+    assert "conv-list" in ids_in(env, "waiting_on_me")
+    assert "filed_as_other" not in env["understood"]
+
+
+async def test_the_window_reads_select_the_flag(fake):
+    await run(fake, flagged_mailbox(waits=0), direction="on_me")
+    for path in ("/me/mailFolders/inbox/messages", "/me/mailFolders/archive/messages"):
+        read = next(s for s in fake.operations if s.path == path)
+        assert "flag" in read.params["$select"].split(","), path
+
+
+async def test_flagged_waiting_on_them_comes_first(fake):
+    """A conversation whose latest letter is the owner's, flagged, before older ones."""
+    box = mailbox()
+    box.sent.append(
+        sent("s9", [BOB], "2026-11-25T10:00:00Z", conversation="conv-ask", flag=flagged(None))
+    )
+    env = await run(fake, box, direction="on_them")
+    assert ids_in(env, "waiting_on_them")[:2] == ["conv-lee", "conv-ask"]
+    ask = next(i for i in section(env, "waiting_on_them")["items"] if i["id"] == "conv-ask")
+    assert {"code": "flagged"} in ask["why"]
+
+
+async def test_size_trimming_drops_unflagged_items_before_flagged_ones(fake):
+    from outlook_mcp.intents.envelope import size_of, trim_to_cap
+
+    box = flagged_mailbox()
+    box.sent.append(
+        sent("s9", [BOB], "2026-11-25T10:00:00Z", conversation="conv-ask", flag=flagged(None))
+    )
+    box.sent.append(sent("s8", [PAT], "2026-11-24T10:00:00Z", conversation="conv-pat2"))
+    env = await run(fake, box)
+    # A cap that holds about a third of the answer: both sections lose items.
+    trimmed = trim_to_cap(env, cap=size_of(env) // 3)
+    assert trimmed["trimmed"] is True and trimmed["partial"] is True
+    shown = {i["id"] for s in trimmed["sections"] for i in s["items"]}
+    assert set(FLAGGED_CONVERSATIONS) | {"conv-ask"} <= shown
+    assert "conv-pat2" not in shown
+
+
+# ── Flags older than the window (review of #294, S4) ──────────────────────
+# "Not read: older conversations (unless flagged)" was true only of the owner's own
+# flagged letters: a received message flagged three weeks ago and never answered was
+# absent, and a conversation whose flag sat on a message before the window was listed
+# unflagged, under a line that said Complete. F1 reads every flag, received ones too.
+
+OLD_FLAG = "2026-11-03T09:00:00Z"  # before the 14-day window (from 2026-11-12)
+
+
+def older_flags_box() -> Mailbox:
+    """An old flagged message nobody answered; a thread flagged before the window and
+    answered by them inside it; an old flag the owner answered; a plain wait."""
+    old = {
+        **received("old1", SAM, "Sign the lease", conversation="conv-old", when=OLD_FLAG),
+        "flag": flagged("2026-11-20"),
+    }
+    early = {
+        **received("e1", DANA, "Roof quote", conversation="conv-roof", when="2026-11-05T09:00:00Z"),
+        "flag": flagged(None),
+    }
+    late = received("e2", DANA, "Re: Roof quote", conversation="conv-roof", when=LATE)
+    done = {
+        **received("d1", PAT, "Invoice", conversation="conv-done", when="2026-11-02T09:00:00Z"),
+        "flag": flagged("2026-11-10"),
+    }
+    answer = sent("s-d", [PAT], "2026-11-04T09:00:00Z", conversation="conv-done")
+    plain = received("p1", BOB, "Lunch", conversation="conv-lunch", when="2026-11-23T09:00:00Z")
+    return Mailbox(sent=[answer], received=[old, early, late, done, plain])
+
+
+async def test_a_received_flag_older_than_the_window_is_found(fake):
+    env = await run(fake, older_flags_box(), direction="on_me")
+    shown = ids_in(env, "waiting_on_me")
+    assert shown[:2] == ["conv-old", "conv-roof"]  # flagged first, due soonest first
+    old = next(i for i in section(env, "waiting_on_me")["items"] if i["id"] == "conv-old")
+    assert {"code": "flag_overdue", "due": "2026-11-20T00:00:00Z"} in old["why"]
+    assert old["last_message_id"] == "old1" and old["waiting_since"] == OLD_FLAG
+    assert "conv-lunch" in shown
+
+
+async def test_a_flag_before_the_window_marks_its_conversation(fake):
+    env = await run(fake, older_flags_box(), direction="on_me")
+    roof = next(i for i in section(env, "waiting_on_me")["items"] if i["id"] == "conv-roof")
+    assert roof["last_message_id"] == "e2"
+    assert {"code": "flagged", "message_id": "e1"} in roof["why"]
+
+
+async def test_an_older_flag_the_owner_answered_is_not_waiting_on_them(fake):
+    env = await run(fake, older_flags_box(), direction="on_me")
+    assert "conv-done" not in ids_in(env, "waiting_on_me")
+
+
+async def test_older_flags_past_the_checks_are_named_never_complete(fake):
+    box = older_flags_box()
+    for n in range(open_loops.FLAG_CHECKS + 2):
+        box.received.append(
+            {
+                **received(
+                    f"o{n}",
+                    f"p{n}@example.net",
+                    "Old",
+                    conversation=f"conv-o{n}",
+                    when=f"2026-10-{10 + n:02d}T09:00:00Z",
+                ),
+                "flag": flagged("2026-11-30"),
+            }
+        )
+    env = await run(fake, box, direction="on_me")
+    assert f"flagged_letters_beyond_{open_loops.FLAG_CHECKS}" in env["understood"]["not_covered"]
+    assert "older flagged messages were checked" in env["coverage"]
+    assert env["partial"] is True and "Complete" not in env["coverage"]
+
+
+async def test_a_failed_flag_read_keeps_the_waits_on_the_owner_and_says_so(fake):
+    box = older_flags_box()
+    box.install(fake)
+    real = fake.routes[:]
+
+    def refuse(seen, match):
+        if "flag/flagStatus" in (seen.filter or ""):
+            return error(500, "InternalServerError", "something went wrong")
+        return next(r for r in real if r.pattern.fullmatch("/me/messages")).handler(seen, match)
+
+    fake.on("/me/messages", refuse)
+    env = await read_open_loops(
+        fake.graph_client(),
+        zone="UTC",
+        signed_in=ME,
+        loaded_tools=frozenset(),
+        now=NOW,
+        direction="on_me",
+    )
+    on_me = section(env, "waiting_on_me")
+    assert on_me["status"] == "ok" and "conv-lunch" in ids_in(env, "waiting_on_me")
+    assert "flagged_mail_unread" in env["understood"]["not_covered"]
+    assert "flagged mail could not be read" in env["coverage"]
+    assert env["partial"] is True
+
+
+# ── Round 2 of the #294 review ────────────────────────────────────────────
+
+
+def _old_flag(msg_id: str, folder: str, when: str = OLD_FLAG, sender: str = SAM) -> dict:
+    return {
+        **received(
+            msg_id,
+            sender,
+            "Sign the lease",
+            conversation=f"conv-{msg_id}",
+            when=when,
+            folder=folder,
+        ),
+        "flag": flagged("2026-11-20"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("folder", "listed"),
+    [("deleted-id", False), ("junk-id", False), ("inbox-id", True), ("receipts-id", True)],
+)
+async def test_an_older_flag_in_junk_or_deleted_items_is_no_open_loop(fake, folder, listed):
+    """R1: a message flagged, dealt with and deleted (or one in Junk) is not waiting on
+    the owner. Mail in a folder a rule files into still is."""
+    env = await run(fake, Mailbox(received=[_old_flag("o1", folder)]), direction="on_me")
+    assert ("conv-o1" in ids_in(env, "waiting_on_me")) is listed
+
+
+async def test_junk_and_deleted_flags_take_no_reply_check(fake):
+    """R1: they are dropped before the five reply checks, so they can't push a real
+    older flag past them."""
+    rows = [_old_flag(f"d{n}", "deleted-id", when=f"2026-10-0{n + 1}T09:00:00Z") for n in range(6)]
+    rows.append(_old_flag("real", "inbox-id", when="2026-11-05T09:00:00Z"))
+    env = await run(fake, Mailbox(received=rows), direction="on_me")
+    assert ids_in(env, "waiting_on_me") == ["conv-real"]
+    assert not any(c.startswith("flagged_letters_beyond") for c in env["understood"]["not_covered"])
+    checks = [s for s in fake.operations if s.in_batch and "conversationId eq" in (s.filter or "")]
+    assert len(checks) == 1
+
+
+async def test_a_later_message_in_junk_is_not_an_older_flags_latest(fake):
+    """R1, related: the newest message read in the flag's conversation is its latest,
+    but one in Junk or Deleted Items is not counted."""
+    box = Mailbox(
+        received=[
+            _old_flag("o1", "inbox-id"),
+            received(
+                "j1",
+                "spam@example.net",
+                "Re: Sign the lease",
+                conversation="conv-o1",
+                when="2026-11-04T09:00:00Z",
+                folder="junk-id",
+            ),
+        ]
+    )
+    env = await run(fake, box, direction="on_me")
+    (item,) = section(env, "waiting_on_me")["items"]
+    assert item["last_message_id"] == "o1"
+
+
+def fallback_worst_case() -> Mailbox:
+    """``worst_case`` with Sent Items small enough (one page in the window) for P-D3a's
+    scan to find the six older flagged letters. Sent Items past one page and a scan
+    that finds anything older can't both happen: the scan reads the newest 100 of 90
+    days, which a window past its cap fills."""
+    box = worst_case()
+    filler = [r for r in box.sent if r["subject"] == "filler"]
+    box.sent = [r for r in box.sent if r["subject"] != "filler"] + filler[:90]
+    return box
+
+
+async def _with_every_fallback(fake, box: Mailbox) -> dict:
+    """open_loops with both P-SI1 fallbacks and P-D3a's (F1 refused)."""
+    box.cast_select_supported = False
+    box.install(fake)
+
+    def refuse_f1(seen, match):
+        if seen.filter == flags.F1_FILTER:
+            return error(400, "BadRequest", "The query filter contains one or more invalid nodes")
+        return box._messages(seen, match)
+
+    fake.on("/me/messages", refuse_f1)
+    return await read_open_loops(
+        fake.graph_client(),
+        zone="UTC",
+        signed_in=ME,
+        loaded_tools=frozenset(),
+        now=NOW,
+        person=P,
+        words="word",
+    )
+
+
+async def test_the_worst_case_with_every_fallback_answers_every_section(fake):
+    """R2: both P-SI1 fallbacks and P-D3a's together, on a fixture whose scan finds
+    the six older flagged letters, so every reply check and confirmation is spent.
+    The stated worst case is 38 with both P-SI1 fallbacks, plus 2 for P-D3a's (the
+    refused F1 and two scans for one F1): 40, the ceiling. Here Sent Items holds one
+    page, so the sent table (Q1) and L1 read one page each where the worst case reads
+    three: four fewer, so 36. A read added on this path makes the count fail; no
+    section may be skipped for budget."""
+    env = await _with_every_fallback(fake, fallback_worst_case())
+    assert [s["status"] for s in env["sections"]] == ["ok", "ok"], env["failed_sections"]
+    checks = [
+        s
+        for s in fake.operations
+        if s.in_batch and (s.filter or "").startswith("receivedDateTime gt")
+    ]
+    assert len(checks) == open_loops.FLAG_CHECKS  # the scan found them: every check spent
+    confirmations = [s for s in fake.operations if s.path.startswith("/me/messages/zr")]
+    assert len(confirmations) == open_loops.FLAG_CHECKS
+    assert fake.counted == env["graph_requests"] == 36
+
+
+async def test_past_the_ceiling_a_section_is_skipped_and_the_line_says_incomplete(
+    fake, monkeypatch
+):
+    """R2: the budget, not luck, holds the ceiling. With one request less than this
+    call needs, a section is skipped for budget, the answer is incomplete and says so,
+    and no request goes over."""
+    monkeypatch.setitem(budget.CEILINGS, "outlook_open_loops", 35)
+    env = await _with_every_fallback(fake, fallback_worst_case())
+    assert "skipped_budget" in [s["status"] for s in env["sections"]]
+    assert env["outcome"] == "incomplete" and env["partial"] is True
+    assert "Incomplete" in env["coverage"]
+    assert fake.counted == env["graph_requests"] <= 35
+
+
+async def test_the_flag_fallback_costs_at_most_two_more_requests(fake):
+    """R2: the refused F1 and its scans cost at most two more than F1 alone, so the
+    38 of both P-SI1 fallbacks stays within the ceiling of 40."""
+    plain = await run(fake, mailbox())
+    fake.routes.clear()
+    fake.seen.clear()
+    box = mailbox()
+    box.install(fake)
+
+    def refuse_f1(seen, match):
+        if seen.filter == flags.F1_FILTER:
+            return error(400, "BadRequest", "The query filter contains one or more invalid nodes")
+        return box._messages(seen, match)
+
+    fake.on("/me/messages", refuse_f1)
+    fell_back = await read_open_loops(
+        fake.graph_client(), zone="UTC", signed_in=ME, loaded_tools=frozenset(), now=NOW
+    )
+    assert ids_in(fell_back, "waiting_on_them") == ids_in(plain, "waiting_on_them")
+    assert fell_back["graph_requests"] - plain["graph_requests"] <= 2

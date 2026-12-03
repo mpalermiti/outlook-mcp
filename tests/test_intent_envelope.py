@@ -275,6 +275,31 @@ def test_trim_order_is_items_then_previews_then_everything():
     assert [s["total"] for s in tiny["sections"]] == [3, 3]
 
 
+def test_flagged_items_are_trimmed_last():
+    """Eval-4, H017: a flagged item is the clearest open loop there is. Step 1 passes
+    over it, and step 4 takes it only after every unflagged item, in any section."""
+    flag = [{"code": "flag_overdue", "due": "2026-11-20T00:00:00Z"}]
+    a = [_item(n, preview="z" * 160) for n in range(4)]
+    b = [_item(n, preview="z" * 160) for n in range(10, 14)]
+    b[3]["why"] = flag  # the last item of the last section: the first one step 1 meets
+    env = _envelope([section("a", a, cap=10), section("b", b, cap=10)])
+    full = _size(env)
+
+    def ids_after(cap: int) -> list[list[str]]:
+        trimmed = envelope.trim_to_cap(env, cap=cap)
+        return [[i["id"][-2:] for i in s["items"]] for s in trimmed["sections"]]
+
+    # Step 1: section b loses its last unflagged item, not the flagged one after it.
+    assert ids_after(full - 300) == [["x0", "x1", "x2", "x3"], ["10", "11", "13"]]
+    # Further in, b keeps only its flagged item: it is the one item step 1 leaves.
+    assert ids_after(full - 1000)[1] == ["13"]
+    # Step 4: every unflagged item goes, section a's too, before the flagged one.
+    bare = {**b[3], "others_wrote": {"subject": b[3]["others_wrote"]["subject"]}}
+    only_flagged = _size(_envelope([section("a", [], cap=10), section("b", [bare], cap=10)]))
+    assert ids_after(only_flagged) == [[], ["13"]]
+    assert ids_after(400) == [[], []]
+
+
 # ── The budget ────────────────────────────────────────────────────────────
 
 
