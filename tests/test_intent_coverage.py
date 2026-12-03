@@ -582,7 +582,13 @@ async def test_coverage_carries_no_text_from_graph(fake, call):
 def test_descriptions_claim_no_more_than_the_answer_holds():
     """S4: "It answers in full" with no condition, and agenda's "all your calendars"
     while it reads at most five."""
-    intent = [n for n, g in toolsets.TOOL_GROUPS.items() if g == toolsets.INTENTS]
+    # The read tools: the private tools write, and answer with a receipt, not coverage.
+    intent = [
+        n
+        for n, g in toolsets.TOOL_GROUPS.items()
+        if g == toolsets.INTENTS and n in toolsets.READ_ONLY
+    ]
+    assert len(intent) == 5
     for name in intent:
         doc = getattr(server, name).__doc__ or ""
         flat = " ".join(doc.split())

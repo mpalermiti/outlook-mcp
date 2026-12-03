@@ -510,13 +510,31 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # five read and find tools are 958, against the design's ~264 each; default + intents
 # is 76 / 12,164; `intents` alone 7 / 1,063; all groups 83 / 13,318. Raised from 800
 # and 12,120.
-INTENT_TOOLS_CEILING = 970
-INTENTS_SELECTION_CEILING = 12_290
+#
+# The four private tools (7a step 2: §12.6, §9.1), against the owner's budget of about
+# 200 each: `outlook_compose` 213 (a 313-character description and seven arguments,
+# `mode` an enum of four; no `is_markdown`, its body is always read as Markdown, so
+# the Markdown bullet stays out of an intents-only process's instructions),
+# `outlook_capture_task` 159, `outlook_follow_up` 116, `outlook_save_contact` 156:
+# 644 together, 161 each. The nine are 1,617 (970 before, on Python 3.13); default +
+# intents is 80 / 12,822; `intents` alone 18 / 2,821; all groups 87 / 13,977. Raised
+# from 970, 12,290 and 2,190, by these four, with ~1% headroom. The instructions are
+# unchanged: 2,030 / 3,796 / 3,999 characters.
+# After the review of #298, follow_up's and capture_task's descriptions say what `thread`
+# and `reminder` do (+7, +4) and save_contact's drops "never a duplicate" (+1): the four
+# are 656 (164 each), the nine 1,629; default + intents 80 / 12,835; `intents` alone
+# 18 / 2,833; all groups 87 / 13,990. No raise.
+# Round 2 of that review: follow_up's says clearing a thread clears all its flags (+4):
+# the four are 660, the nine 1,633; default + intents 80 / 12,839; `intents` alone
+# 18 / 2,837; all groups 87 / 13,994. No raise.
+INTENT_TOOLS_CEILING = 1_635
+INTENTS_SELECTION_CEILING = 12_950
 
 # `intents` on its own (the contracts' template selection, §10.7): the intent tools,
 # the follow-up core of seven classic tools their suggestions point to (§10.5) and
-# the two account tools. Measured 14 / 2,162 with the core; 7 / 1,063 before it.
-INTENTS_ALONE_CEILING = 2_190
+# the two account tools. Measured 14 / 2,162 with the core; 7 / 1,063 before it;
+# 18 / 2,821 with the four private tools (raised with the intent tools' ceiling above).
+INTENTS_ALONE_CEILING = 2_850
 
 
 def test_the_intent_tools_fit_their_own_ceiling_and_leave_the_default_alone():
@@ -528,7 +546,11 @@ def test_the_intent_tools_fit_their_own_ceiling_and_leave_the_default_alone():
     assert {e["name"] for e in intent_tools} == intent_names
     assert [e for e in enabled if e["name"] not in intent_names] == default
     assert _proxy_tokens(default) <= DEFAULT_SURFACE_CEILING
-    assert all(e["annotations"]["readOnlyHint"] is True for e in intent_tools)
+    # The read tools are read-only; the private ones additive writes (§9.1).
+    for e in intent_tools:
+        reads = e["name"] in toolsets.READ_ONLY
+        assert e["annotations"]["readOnlyHint"] is reads, e["name"]
+        assert reads or e["annotations"]["destructiveHint"] is False, e["name"]
     assert _proxy_tokens(intent_tools) <= INTENT_TOOLS_CEILING, (
         f"The intent tools cost {_proxy_tokens(intent_tools)} proxy tokens, over their "
         f"{INTENT_TOOLS_CEILING} ceiling."

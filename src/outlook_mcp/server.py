@@ -41,11 +41,15 @@ from outlook_mcp.errors import (
 from outlook_mcp.graph import GraphClient
 from outlook_mcp.intents import agenda as intent_agenda
 from outlook_mcp.intents import brief as intent_brief
+from outlook_mcp.intents import capture_task as intent_capture_task
 from outlook_mcp.intents import catch_up as intent_catch_up
+from outlook_mcp.intents import compose as intent_compose
 from outlook_mcp.intents import envelope as intent_envelope
 from outlook_mcp.intents import find as intent_find
+from outlook_mcp.intents import follow_up as intent_follow_up
 from outlook_mcp.intents import ids as intent_ids
 from outlook_mcp.intents import open_loops as intent_open_loops
+from outlook_mcp.intents import save_contact as intent_save_contact
 from outlook_mcp.tools import (
     admin,
     batch,
@@ -2273,6 +2277,8 @@ async def outlook_get_mail_tips(ctx: Context, emails: list[str]) -> dict:
 
 
 # ── Intent Tools (opt-in `intents` group, preview) ─────────────────────
+# The read tools, then the four private tools: one call each, in the user's own
+# mailbox, reaching no one (contracts §9.1).
 
 
 def _compact_answer(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -2449,6 +2455,114 @@ async def outlook_brief(
         topic=topic,
         window=window,
         zone=_get_config(ctx).timezone,
+        signed_in=auth.saved_username(),
+        loaded_tools=LOADED_TOOLS,
+    )
+
+
+@mcp.tool()
+@_compact_answer
+@_wrap_tool_errors
+async def outlook_compose(
+    ctx: Context,
+    body: str,
+    to: list[str] | None = None,
+    cc: list[str] | None = None,
+    bcc: list[str] | None = None,
+    subject: str | None = None,
+    mode: Literal["new", "reply", "reply_all", "forward"] = "new",
+    message_id: str | None = None,
+) -> dict:
+    """Write a draft for the user to review; it never sends. body: text or Markdown.
+    new: to and subject. reply, reply_all: message_id; Graph picks who and the subject
+    unless passed. forward: message_id and to. to, cc, bcc: addresses, or names of
+    people written to; an unclear name returns candidates and writes nothing."""
+    return await intent_compose.compose(
+        _get_graph_client(ctx),
+        body=body,
+        to=to,
+        cc=cc,
+        bcc=bcc,
+        subject=subject,
+        mode=mode,
+        message_id=message_id,
+        config=_get_config(ctx),
+        signed_in=auth.saved_username(),
+        loaded_tools=LOADED_TOOLS,
+    )
+
+
+@mcp.tool()
+@_compact_answer
+@_wrap_tool_errors
+async def outlook_capture_task(
+    ctx: Context,
+    titles: list[str],
+    task_list: str | None = None,
+    due: str | None = None,
+    reminder: bool = False,
+    from_message_id: str | None = None,
+    from_event_id: str | None = None,
+) -> dict:
+    """Add 1-10 tasks to one of your own To Do lists: the default, or task_list (a name).
+    due: a date or time (2026-12-04, +2d); reminder rings then, so give a time.
+    from_message_id or from_event_id links each task to it."""
+    return await intent_capture_task.capture_task(
+        _get_graph_client(ctx),
+        titles=titles,
+        task_list=task_list,
+        due=due,
+        reminder=reminder,
+        from_message_id=from_message_id,
+        from_event_id=from_event_id,
+        config=_get_config(ctx),
+        signed_in=auth.saved_username(),
+    )
+
+
+@mcp.tool()
+@_compact_answer
+@_wrap_tool_errors
+async def outlook_follow_up(
+    ctx: Context,
+    message_id: str | None = None,
+    thread: str | None = None,
+    by: str | None = None,
+    clear: bool = False,
+) -> dict:
+    """Flag a message (message_id, or thread: a conversation's open flag, else its newest
+    message) to follow up by a date or time (2026-12-04, +3d); clear=True completes it,
+    or all of a thread's. Only you see it."""
+    return await intent_follow_up.follow_up(
+        _get_graph_client(ctx),
+        message_id=message_id,
+        thread=thread,
+        by=by,
+        clear=clear,
+        config=_get_config(ctx),
+        signed_in=auth.saved_username(),
+    )
+
+
+@mcp.tool()
+@_compact_answer
+@_wrap_tool_errors
+async def outlook_save_contact(
+    ctx: Context,
+    person: str | None = None,
+    from_message_id: str | None = None,
+    fields: dict[str, str] | None = None,
+) -> dict:
+    """Add a contact, or update the one with that address rather than add a second. person:
+    an address or contact id; or from_message_id, its sender. fields: given_name, surname,
+    company, job_title, mobile_phone, business_phone, home_phone, birthday (YYYY-MM-DD),
+    notes. An update changes only those, shown before and after."""
+    return await intent_save_contact.save_contact(
+        _get_graph_client(ctx),
+        person=person,
+        from_message_id=from_message_id,
+        fields=fields,
+        config=_get_config(ctx),
         signed_in=auth.saved_username(),
         loaded_tools=LOADED_TOOLS,
     )

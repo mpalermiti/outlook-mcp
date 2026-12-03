@@ -1,4 +1,4 @@
-"""The intent tools' counted path to Graph: raw reads with budget, limiter and id family.
+"""The intent tools' counted path to Graph: raw requests with budget, limiter and id family.
 
 ``IntentGraph`` is how an intent call reads anything that carries an Outlook id
 (messages, events, contacts, attachments). Raw httpx rather than the SDK, for
@@ -142,14 +142,18 @@ class IntentGraph:
         units: int,
         content: str | None = None,
         prefer: str | None = None,
+        retry_on: tuple[int, ...] | None = None,
+        extra: Mapping[str, str] | None = None,
     ):
         assert self._client is not None, "IntentGraph is used inside `async with`"
         headers = self._headers(prefer)
         if content is not None:
             headers["Content-Type"] = "application/json"
+        headers.update(extra or {})
+        retry = {} if retry_on is None else {"retry_on": retry_on}
         async with self.limiter.hold(units):
             response = await send_with_retry(
-                self._client, method, url, headers=headers, content=content
+                self._client, method, url, headers=headers, content=content, **retry
             )
         try:
             response.raise_for_status()
@@ -189,6 +193,40 @@ class IntentGraph:
             # Preference-Applied says immutable, so the resolver translates its ids.
             self.id_family.observe(response.headers.get("Preference-Applied"))
         return graph_json(response)
+
+    async def write(
+        self,
+        method: str,
+        path: str,
+        body: dict | None,
+        *,
+        ids: bool = True,
+        if_match: str | None = None,
+    ) -> dict:
+        """One counted write, a POST or a PATCH of a JSON body to ``path`` (``/me/...``).
+
+        For the private intent tools (``outlook_compose`` and the rest), which write
+        in the user's own mailbox. Re-sent only after a 429, which says the request
+        was not taken: never after a 5xx, whose write may have happened, so a retry
+        could leave a second draft, task or contact (#131's rule). ``ids`` says
+        whether the reply carries Outlook ids, and so speaks for the id family;
+        ``if_match`` is the etag the write expects to find. A reply with no body
+        answers ``{}``.
+        """
+        if method not in ("POST", "PATCH"):
+            raise ValueError(f"IntentGraph.write sends POST or PATCH, not {method!r}")
+        self.budget.spend(1)
+        response = await self._send(
+            method,
+            GRAPH_BASE + path,
+            units=1,
+            content=None if body is None else json.dumps(body),
+            retry_on=(429,),
+            extra={"If-Match": if_match} if if_match else None,
+        )
+        if ids:
+            self.id_family.observe(response.headers.get("Preference-Applied"))
+        return graph_json(response) if response.content else {}
 
     async def post(self, path: str, body: dict) -> dict:
         """One counted POST of a JSON body to ``path``, for the one call find makes
