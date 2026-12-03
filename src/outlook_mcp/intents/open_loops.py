@@ -48,6 +48,7 @@ from outlook_mcp.intents.flags import (
     flag_due,
     flagged_mail,
     is_flagged,
+    not_reply_folders,
     reply_checks,
 )
 from outlook_mcp.intents.people import (
@@ -757,6 +758,11 @@ def _due_key(row: dict) -> float:
     return due.timestamp() if due else float("inf")
 
 
+def _is_sent(row: dict, sent_folder: str | None) -> bool:
+    """Whether a flagged row is the owner's own letter, in Sent Items."""
+    return sent_folder is not None and row.get("parentFolderId") == sent_folder
+
+
 def _conversation_flag(mails: list[_Mail], older: dict | None = None) -> dict | None:
     """The conversation's open follow-up: of its messages read, and ``older`` (F1's
     flagged message in it, which may be from before the window), the flagged one due
@@ -789,19 +795,33 @@ async def _older_flags(
     received together, get one reply check each (``FLAG_CHECKS``: the ceiling stays as
     it was), and more are named in ``not_covered``. Received flags need no confirmed
     reply from anyone, so theirs cost no confirmation reads."""
-    folders = ("sentitems",) + (("inbox", "archive") if received_wanted else ())
+    # P-D3a's fallback scans the Inbox too for received flags, not the Archive: two
+    # scans for the refused F1 keep the worst case at the ceiling (review round 2, R2).
+    folders = ("sentitems",) + (("inbox",) if received_wanted else ())
     flags: Flags = await flagged_mail(lookup, fallback_folders=folders)
     sent_folder = core.sent_folder or await _sent_folder_id(lookup, core.table)
     me = core.table.me
+    notes: dict = {"not_covered": []}
+    rows = list(flags.rows)
+    not_replies: set[str] | None = None
+    if any(not _is_sent(row, sent_folder) for row in rows):
+        # A flagged message in Junk or Deleted Items is no open loop: dealt with and
+        # deleted, or never wanted (review round 2, R1). Their ids, read once, also
+        # serve the reply checks' confirmations.
+        not_replies = await not_reply_folders(lookup)
+        if not_replies is None:
+            notes["not_covered"].append("junk_not_told_apart")
+        else:
+            rows = [r for r in rows if r.get("parentFolderId") not in not_replies]
     by_conversation: dict[str, dict] = {}
-    for row in flags.rows:
+    for row in rows:
         conversation = _conversation_of(row)
         best = by_conversation.get(conversation)
         if best is None or _due_key(row) < _due_key(best):
             by_conversation[conversation] = row
     candidates: dict[str, tuple[dict, datetime, bool]] = {}
-    for row in sorted(flags.rows, key=_due_key):
-        mine = sent_folder is not None and row.get("parentFolderId") == sent_folder
+    for row in sorted(rows, key=_due_key):
+        mine = _is_sent(row, sent_folder)
         at = parse_time(row.get("sentDateTime" if mine else "receivedDateTime"))
         conversation = _conversation_of(row)
         if (
@@ -821,7 +841,6 @@ async def _older_flags(
             continue  # one that only claims the owner's address is no one's (find's B1)
         candidates[conversation] = (row, at, mine)
     older = sorted(candidates.values(), key=lambda c: (_due_key(c[0]), c[1]))
-    notes: dict = {"not_covered": []}
     if not flags.exact:
         # The fallback scan found them, not a filter: name it (PR 288 re-review N4).
         notes["not_covered"].append("flags_fallback_scan")
@@ -836,6 +855,7 @@ async def _older_flags(
         sent_folder=sent_folder,
         me=me,
         confirm={str(row.get("id")) for row, _, mine in checked if mine},
+        not_replies=not_replies,
     )
     sent_open: list[tuple[dict, datetime]] = []
     received_open: list[tuple[dict, datetime, dict]] = []

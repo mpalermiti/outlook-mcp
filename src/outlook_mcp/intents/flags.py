@@ -186,12 +186,15 @@ async def reply_checks(
     sent_folder: str | None,
     me: frozenset[str],
     confirm: Collection[str] | None = None,
+    not_replies: Collection[str] | None = None,
 ) -> dict[str, ReplyCheck]:
     """F2 for each ``(flagged row, the time it was sent or received)``, by message id.
 
     ``confirm``: the flags whose candidate replies are confirmed (all when ``None``).
     A caller that only needs to know whether the owner answered passes the others
-    over, and spends nothing on confirming theirs.
+    over, and spends nothing on confirming theirs. ``not_replies``: the Junk and
+    Deleted Items ids when the caller has read them, so they are not read again, and
+    no message there is a conversation's latest.
 
     A later message counts as their reply only when it is from one of the people the
     flagged message waits on, outside Junk and Deleted Items, and its headers say
@@ -221,32 +224,44 @@ async def reply_checks(
                 if at is not None and (check.you_replied is None or at > check.you_replied):
                     check.you_replied = at
                 continue
-            check.latest_other = later  # oldest first, so the newest is kept
+            if not_replies is None or later.get("parentFolderId") not in not_replies:
+                check.latest_other = later  # oldest first, so the newest is kept
             if confirm is not None and str(row.get("id")) not in confirm:
                 continue
             if sender_of(later)[0] in waited_on and isinstance(later.get("id"), str):
                 candidates.setdefault(str(row.get("id")), []).append(later)
         results[str(row.get("id"))] = check
     if candidates:
-        await _confirm(lookup, candidates, results)
+        await _confirm(lookup, candidates, results, not_replies)
     return results
 
 
-async def _confirm(
-    lookup: Lookup, candidates: dict[str, list[dict]], results: dict[str, ReplyCheck]
-) -> None:
-    """Confirm the first candidate reply of each flag: where it is, and its headers."""
+async def not_reply_folders(lookup: Lookup) -> set[str] | None:
+    """The Junk and Deleted Items ids, in one batch; ``None`` when either read failed,
+    so Junk can't be told apart."""
     folders = await lookup.graph.batch(
         [f"/me/mailFolders/{name}?$select=id" for name in _NOT_REPLIES], ids=False
     )
-    excluded: set[str] = set()
-    known_folders = True
+    found: set[str] = set()
     for reply in folders:
         folder_id = (reply.get("body") or {}).get("id")
-        if 200 <= (reply.get("status") or 0) < 300 and isinstance(folder_id, str):
-            excluded.add(folder_id)
-        else:
-            known_folders = False  # can't tell Junk apart: confirm nothing
+        if not (200 <= (reply.get("status") or 0) < 300 and isinstance(folder_id, str)):
+            return None
+        found.add(folder_id)
+    return found
+
+
+async def _confirm(
+    lookup: Lookup,
+    candidates: dict[str, list[dict]],
+    results: dict[str, ReplyCheck],
+    not_replies: Collection[str] | None = None,
+) -> None:
+    """Confirm the first candidate reply of each flag: where it is, and its headers.
+    The Junk and Deleted Items ids are read here unless the caller already has them."""
+    known = set(not_replies) if not_replies is not None else await not_reply_folders(lookup)
+    known_folders = known is not None  # can't tell Junk apart: confirm nothing
+    excluded: set[str] = known or set()
     chosen: dict[str, dict] = {}
     for flag_id, rows in candidates.items():
         usable = [r for r in rows if r.get("parentFolderId") not in excluded]

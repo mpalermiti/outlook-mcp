@@ -435,17 +435,14 @@ async def test_p_d3a_a_refused_flag_filter_falls_back_to_a_sent_items_scan(fake)
     assert ids_in(env, "waiting_on_them") == ["conv-lee", "conv-pat"]
     assert section(env, "waiting_on_them")["total_exact"] is False
     assert env["outcome"] == "answered"
-    # With both directions it scans the Inbox and Archive too, for received flags.
+    # With both directions it scans the Inbox too, for received flags; not the Archive,
+    # so the fallback costs two more requests than F1, not three (round 2, R2).
     scanned = {
         s.path
         for s in fake.operations
         if s.params.get("$filter", "").startswith("receivedDateTime ge 2026-08-28")
     }
-    assert scanned == {
-        "/me/mailFolders/sentitems/messages",
-        "/me/mailFolders/inbox/messages",
-        "/me/mailFolders/archive/messages",
-    }
+    assert scanned == {"/me/mailFolders/sentitems/messages", "/me/mailFolders/inbox/messages"}
 
 
 async def test_a_failed_reply_check_keeps_the_letter_and_says_so(fake):
@@ -687,29 +684,8 @@ async def test_the_worst_case_stays_within_thirty_eight_requests(fake):
     box.cast_select_supported = False
     env = await run(fake, box, person=P, words="word")
     assert fake.counted == 38 <= 40
-    # And P-D3a's fallback on top: three folder scans for the one F1 read.
-    fake.routes.clear()
-    fake.seen.clear()
-    box = worst_case()
-    box.cast_select_supported = False
-    box.install(fake)
-
-    def refuse_f1(seen, match):
-        if seen.filter == flags.F1_FILTER:
-            return error(400, "BadRequest", "The query filter contains one or more invalid nodes")
-        return box._messages(seen, match)
-
-    fake.on("/me/messages", refuse_f1)
-    env = await read_open_loops(
-        fake.graph_client(),
-        zone="UTC",
-        signed_in=ME,
-        loaded_tools=frozenset(),
-        now=NOW,
-        person=P,
-        words="word",
-    )
-    assert fake.counted <= 40 and env["graph_requests"] == fake.counted, fake.counted
+    # P-D3a's fallback on top is pinned below, on a fixture whose scan finds the flags
+    # (test_the_worst_case_with_every_fallback_answers_every_section).
 
 
 # ── Text, vocabularies and next ───────────────────────────────────────────
@@ -995,3 +971,154 @@ async def test_a_failed_flag_read_keeps_the_waits_on_the_owner_and_says_so(fake)
     assert "flagged_mail_unread" in env["understood"]["not_covered"]
     assert "flagged mail could not be read" in env["coverage"]
     assert env["partial"] is True
+
+
+# ── Round 2 of the #294 review ────────────────────────────────────────────
+
+
+def _old_flag(msg_id: str, folder: str, when: str = OLD_FLAG, sender: str = SAM) -> dict:
+    return {
+        **received(
+            msg_id,
+            sender,
+            "Sign the lease",
+            conversation=f"conv-{msg_id}",
+            when=when,
+            folder=folder,
+        ),
+        "flag": flagged("2026-11-20"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("folder", "listed"),
+    [("deleted-id", False), ("junk-id", False), ("inbox-id", True), ("receipts-id", True)],
+)
+async def test_an_older_flag_in_junk_or_deleted_items_is_no_open_loop(fake, folder, listed):
+    """R1: a message flagged, dealt with and deleted (or one in Junk) is not waiting on
+    the owner. Mail in a folder a rule files into still is."""
+    env = await run(fake, Mailbox(received=[_old_flag("o1", folder)]), direction="on_me")
+    assert ("conv-o1" in ids_in(env, "waiting_on_me")) is listed
+
+
+async def test_junk_and_deleted_flags_take_no_reply_check(fake):
+    """R1: they are dropped before the five reply checks, so they can't push a real
+    older flag past them."""
+    rows = [_old_flag(f"d{n}", "deleted-id", when=f"2026-10-0{n + 1}T09:00:00Z") for n in range(6)]
+    rows.append(_old_flag("real", "inbox-id", when="2026-11-05T09:00:00Z"))
+    env = await run(fake, Mailbox(received=rows), direction="on_me")
+    assert ids_in(env, "waiting_on_me") == ["conv-real"]
+    assert not any(c.startswith("flagged_letters_beyond") for c in env["understood"]["not_covered"])
+    checks = [s for s in fake.operations if s.in_batch and "conversationId eq" in (s.filter or "")]
+    assert len(checks) == 1
+
+
+async def test_a_later_message_in_junk_is_not_an_older_flags_latest(fake):
+    """R1, related: the newest message read in the flag's conversation is its latest,
+    but one in Junk or Deleted Items is not counted."""
+    box = Mailbox(
+        received=[
+            _old_flag("o1", "inbox-id"),
+            received(
+                "j1",
+                "spam@example.net",
+                "Re: Sign the lease",
+                conversation="conv-o1",
+                when="2026-11-04T09:00:00Z",
+                folder="junk-id",
+            ),
+        ]
+    )
+    env = await run(fake, box, direction="on_me")
+    (item,) = section(env, "waiting_on_me")["items"]
+    assert item["last_message_id"] == "o1"
+
+
+def fallback_worst_case() -> Mailbox:
+    """``worst_case`` with Sent Items small enough (one page in the window) for P-D3a's
+    scan to find the six older flagged letters. Sent Items past one page and a scan
+    that finds anything older can't both happen: the scan reads the newest 100 of 90
+    days, which a window past its cap fills."""
+    box = worst_case()
+    filler = [r for r in box.sent if r["subject"] == "filler"]
+    box.sent = [r for r in box.sent if r["subject"] != "filler"] + filler[:90]
+    return box
+
+
+async def _with_every_fallback(fake, box: Mailbox) -> dict:
+    """open_loops with both P-SI1 fallbacks and P-D3a's (F1 refused)."""
+    box.cast_select_supported = False
+    box.install(fake)
+
+    def refuse_f1(seen, match):
+        if seen.filter == flags.F1_FILTER:
+            return error(400, "BadRequest", "The query filter contains one or more invalid nodes")
+        return box._messages(seen, match)
+
+    fake.on("/me/messages", refuse_f1)
+    return await read_open_loops(
+        fake.graph_client(),
+        zone="UTC",
+        signed_in=ME,
+        loaded_tools=frozenset(),
+        now=NOW,
+        person=P,
+        words="word",
+    )
+
+
+async def test_the_worst_case_with_every_fallback_answers_every_section(fake):
+    """R2: both P-SI1 fallbacks and P-D3a's together, on a fixture whose scan finds
+    the six older flagged letters, so every reply check and confirmation is spent.
+    The stated worst case is 38 with both P-SI1 fallbacks, plus 2 for P-D3a's (the
+    refused F1 and two scans for one F1): 40, the ceiling. Here Sent Items holds one
+    page, so the sent table (Q1) and L1 read one page each where the worst case reads
+    three: four fewer, so 36. A read added on this path makes the count fail; no
+    section may be skipped for budget."""
+    env = await _with_every_fallback(fake, fallback_worst_case())
+    assert [s["status"] for s in env["sections"]] == ["ok", "ok"], env["failed_sections"]
+    checks = [
+        s
+        for s in fake.operations
+        if s.in_batch and (s.filter or "").startswith("receivedDateTime gt")
+    ]
+    assert len(checks) == open_loops.FLAG_CHECKS  # the scan found them: every check spent
+    confirmations = [s for s in fake.operations if s.path.startswith("/me/messages/zr")]
+    assert len(confirmations) == open_loops.FLAG_CHECKS
+    assert fake.counted == env["graph_requests"] == 36
+
+
+async def test_past_the_ceiling_a_section_is_skipped_and_the_line_says_incomplete(
+    fake, monkeypatch
+):
+    """R2: the budget, not luck, holds the ceiling. With one request less than this
+    call needs, a section is skipped for budget, the answer is incomplete and says so,
+    and no request goes over."""
+    monkeypatch.setitem(budget.CEILINGS, "outlook_open_loops", 35)
+    env = await _with_every_fallback(fake, fallback_worst_case())
+    assert "skipped_budget" in [s["status"] for s in env["sections"]]
+    assert env["outcome"] == "incomplete" and env["partial"] is True
+    assert "Incomplete" in env["coverage"]
+    assert fake.counted == env["graph_requests"] <= 35
+
+
+async def test_the_flag_fallback_costs_at_most_two_more_requests(fake):
+    """R2: the refused F1 and its scans cost at most two more than F1 alone, so the
+    38 of both P-SI1 fallbacks stays within the ceiling of 40."""
+    plain = await run(fake, mailbox())
+    fake.routes.clear()
+    fake.seen.clear()
+    box = mailbox()
+    box.install(fake)
+
+    def refuse_f1(seen, match):
+        if seen.filter == flags.F1_FILTER:
+            return error(400, "BadRequest", "The query filter contains one or more invalid nodes")
+        return box._messages(seen, match)
+
+    fake.on("/me/messages", refuse_f1)
+    fell_back = await read_open_loops(
+        fake.graph_client(), zone="UTC", signed_in=ME, loaded_tools=frozenset(), now=NOW
+    )
+    assert ids_in(fell_back, "waiting_on_them") == ids_in(plain, "waiting_on_them")
+    assert fell_back["graph_requests"] - plain["graph_requests"] <= 2
