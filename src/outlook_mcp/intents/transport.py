@@ -32,7 +32,12 @@ from urllib.parse import parse_qsl, quote, urlsplit
 
 import httpx
 
-from outlook_mcp.errors import GraphAPIError, graph_json, wrap_http_status_error
+from outlook_mcp.errors import (
+    GraphAPIError,
+    graph_json,
+    inner_error_code,
+    wrap_http_status_error,
+)
 from outlook_mcp.intents import budget as _budget
 from outlook_mcp.intents import ids as _ids
 from outlook_mcp.intents.budget import RequestBudget, WeightedLimiter, batch_units
@@ -72,7 +77,22 @@ def sub_error(reply: dict) -> GraphAPIError:
         status,
         str(err.get("code") or "UnknownError"),
         str(err.get("message") or f"Graph API error (status {status})"),
+        inner_code=inner_error_code(err),
     )
+
+
+# What To Do answers a GET of a task its list doesn't hold, a deleted task included:
+# a 400 `invalidRequest` with this inner code, never a 404 (live, 7a step 5, P-B4).
+TASK_NOT_IN_LIST = "ParentFolderDoesNotContainTaskWithGivenId"
+
+
+def not_found(error: GraphAPIError, *, task: bool = False) -> bool:
+    """Whether a failed read says the item doesn't exist: a 404, or, on a To Do task
+    read (``task``), To Do's 400 whose inner code is exactly ``TASK_NOT_IN_LIST``.
+    Any other 400, and that code on any other read, is a real failure."""
+    if error.status_code == 404:
+        return True
+    return task and error.status_code == 400 and error.inner_code == TASK_NOT_IN_LIST
 
 
 def _is_search(url: str) -> bool:
