@@ -20,8 +20,9 @@ Graph and read the result back:
 - ``patch_contact``: a contact ``outlook_save_contact`` updated gets its fields back,
   with ``If-Match``. No birthday: Outlook.com makes a read-only event on its Birthdays
   calendar from one, and in this file's first run (7a step 5) that event outlived the
-  contact's delete, where Graph can't remove it ("Read-only calendars can't be
-  modified"). The birthday's own restore passed in that run.
+  contact's delete (which only moves it to Deleted Items) and Graph won't delete it
+  ("Read-only calendars can't be modified"); purging the contact removed it. The
+  birthday's own restore passed in that run.
 
 Nothing is sent: no test calls a send, drafts are addressed to
 ``live.write.guard@example.com``, and every request is held to the tier's guard
