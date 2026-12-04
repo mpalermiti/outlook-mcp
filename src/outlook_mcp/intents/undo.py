@@ -24,7 +24,11 @@ or a ``$ref``. All of that happens before any request.
 - anything **changed since** the receipt: an etag that moved on, a message filed
   elsewhere, a state someone set again. Reversing it would undo the person's own
   change. The same check runs again at carry-out, and an item that changed in between
-  is reported (``failed``, ``changed_since``) and left as it is;
+  is reported (``failed``, ``changed_since``) and left as it is. For an event change
+  alone, a moved etag on its own is not a change (live fix of #299): Outlook.com saves an
+  event again by itself shortly after its note changes, so one whose etag moved while
+  everything a person can change is as the change left it (``only_resaved``) is still
+  reversed;
 - an item Graph gave no version for (no etag to check): ``no_version``;
 - an **event that would email anyone**: one that now has attendees, or sits on someone
   else's calendar, decided from a live read, never from the receipt (``would_notify``).
@@ -79,9 +83,11 @@ from outlook_mcp.intents.envelope import (
 from outlook_mcp.intents.says import PROMPT_WIDTH, display_width, slot_line
 from outlook_mcp.intents.schedule import (
     CALENDAR_SELECT,
+    CONTENT_FIELDS,
     EVENT_SELECT,
     SHOW_AS,
     attendee_addresses,
+    event_content,
     graph_time,
     note_of,
     owns,
@@ -228,8 +234,11 @@ def _read_request(rev: Mapping[str, Any]) -> tuple[str, dict, bool]:
         return f"/me/contacts/{_q(item_id)}", {"$select": _contact_select(rev)}, True
     if kind == "task":
         return f"/me/todo/lists/{_q(rev['parent'])}/tasks/{_q(item_id)}", {}, False
-    select = EVENT_SELECT + (",body" if "body" in _text(rev) else "")
-    return f"/me/events/{_q(item_id)}", {"$select": select}, True
+    fields = EVENT_SELECT.split(",") + (["body"] if "body" in _text(rev) else [])
+    if (rev.get("expect") or {}).get("content"):
+        # Everything the change's digest covers, for when only the etag moved (`classify`).
+        fields += CONTENT_FIELDS
+    return f"/me/events/{_q(item_id)}", {"$select": ",".join(dict.fromkeys(fields))}, True
 
 
 def _text(rev: Mapping[str, Any]) -> dict:
@@ -370,9 +379,28 @@ def classify(rev: Mapping[str, Any], live: Live, known: Mapping[str, str]) -> st
     if rev["kind"] == "event":
         if live.own is not True or attendee_addresses(body):
             return "would_notify"
-    if private.etag(body.get("@odata.etag")) != expect.get("etag"):
+    if private.etag(body.get("@odata.etag")) != expect.get("etag") and not only_resaved(rev, body):
         return "changed_since"
     return "proceed"
+
+
+def only_resaved(rev: Mapping[str, Any], body: Mapping[str, Any]) -> bool:
+    """Whether an event whose etag moved on since a change made here was only saved
+    again by Outlook (live fix of #299: Outlook.com does so by itself shortly after a
+    note changes, so the change's own etag is gone before undo reads it).
+
+    True only for a ``patch_event`` whose receipt kept what the change left
+    (``expect.content``, the digest of its reply), read with a version to write against
+    (undo's PATCH sends ``If-Match`` with it), and with everything a person can change
+    (``schedule.CONTENT_FIELDS``) as the change left it. Any edit of those is
+    ``changed_since``, and so is a moved etag on anything else, a created event included."""
+    content = (rev.get("expect") or {}).get("content")
+    return (
+        rev["op"] == "patch_event"
+        and isinstance(content, str)
+        and private.etag(body.get("@odata.etag")) is not None
+        and event_content(body) == content
+    )
 
 
 # Where a message goes back to, as read: tidy's target shape, or why it can't be used.
@@ -1148,7 +1176,12 @@ async def _write_single(
 
     def after(reply: Mapping[str, Any]) -> list[dict]:
         new = private.etag(reply.get("@odata.etag"))
-        return [{**before, "etag_after": new}] if new else []
+        if not new:
+            return []
+        redo = {**before, "etag_after": new}
+        if item["kind"] == "event":  # so the redo survives Outlook's own save too
+            redo["content_after"] = event_content(reply)
+        return [redo]
 
     call = lambda: graph.write("PATCH", path, body, if_match=etag)  # noqa: E731
     return await act.send_one(claim, index, call, after=after)

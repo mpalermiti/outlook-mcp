@@ -19,7 +19,9 @@ tools *send*. These assert what Graph *does* with it:
     calendar (it goes to Deleted Items, so the ``finally`` purges it);
   - the same booking key planned again changes that event (a PATCH with ``If-Match``)
     rather than adding a second; undoing the change puts the time, place and note back,
-    the note in the format Graph held it in (review of #299, R4); after that, undoing
+    the note in the format Graph held it in (review of #299, R4), though Outlook.com
+    has saved the event again by itself since (its etag moved on, nothing else: the
+    live fix of #299, whose observation the run's warnings give); after that, undoing
     the create is left out as changed since;
   - a tidy move of messages the test made, undone: the folder they go back to is read
     again (review of #299, R1) and they go back to it;
@@ -35,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+import warnings
 from datetime import datetime, timezone
 from urllib.parse import quote
 
@@ -84,6 +87,8 @@ async def _get(client, path: str, params: dict | None = None) -> dict:
 
 
 async def _carry(client, plan_store, env, me) -> dict:
+    # A plan tool's whole answer when it made nothing to carry out (live fix of #299).
+    assert env.get("plan") is not None and env.get("plan_id"), env
     return await act.carry_out(
         client,
         tool="outlook_carry_out",
@@ -140,7 +145,7 @@ class TestReads:
             length="30m",
             key=f"livecheck:{secrets.token_hex(4)}",
         )
-        assert env["outcome"] == "planned" and env["plan"]["items"][0]["op"] == "create"
+        assert env["outcome"] == "planned" and env["plan"]["items"][0]["op"] == "create", env
         assert any("EventKey" in q for q in env["understood"]["queries"])
         assert env["graph_requests"] <= 10
         assert plan_store.state_of(env["plan_id"]) == "issued"
@@ -173,12 +178,12 @@ class TestReads:
         )[0]
         plan_store = store.PlanStore()
         env = await _plan_undo(client, plan_store, me, receipt)
-        assert env["outcome"] in ("planned", "nothing_to_do")
+        assert env["outcome"] in ("planned", "nothing_to_do"), env
         if env["outcome"] == "planned":
-            assert env["plan"]["says"][0].startswith("Move 1 message back to «")
+            assert env["plan"]["says"][0].startswith("Move 1 message back to «"), env
         if event_ids:
             left = {i["ref"]: i["reason"] for i in env["sections"][-1]["items"]}
-            assert left[event_ids[0]] in ("changed_since", "would_notify")
+            assert left.get(event_ids[0]) in ("changed_since", "would_notify"), env
 
 
 # ── live_write ────────────────────────────────────────────────────────────
@@ -201,6 +206,18 @@ async def _note(client, event_id: str) -> str:
     """An event's note as Graph holds it (no text rendering asked for)."""
     row = await _get(client, f"/me/events/{quote(event_id, safe='')}", {"$select": "body"})
     return (row.get("body") or {}).get("content") or ""
+
+
+def _observe_resave(event: dict | None, update: dict) -> None:
+    """Say in the run's warnings whether Outlook.com had saved the changed event again
+    by itself before undo read it (its etag moved on from the change's reply): the
+    evidence for the live fix of #299, which a pass alone doesn't show."""
+    moved = (event or {}).get("@odata.etag") != update["etag_after"]
+    warnings.warn(
+        "live observation (#299 live fix): the changed event's etag "
+        f"{'had moved on' if moved else 'had not moved'} when undo read it",
+        stacklevel=2,
+    )
 
 
 async def _purge_event(client, event_id: str) -> None:
@@ -255,9 +272,9 @@ async def test_an_event_is_scheduled_read_back_and_undone(client, live_write_con
             place="Guard room",
             key=key,
         )
-        assert env["outcome"] == "planned" and env["plan"]["route"] == "mailbox"
+        assert env["outcome"] == "planned" and env["plan"]["route"] == "mailbox", env
         result = await _carry(client, plan_store, env, me)
-        assert result["outcome"] == "carried_out", result["items"]
+        assert result["outcome"] == "carried_out", result
         (op,) = _ops(result["receipt"], me)
         made.add(op["id"])
         assert op["op"] == "created" and op["kind"] == "event" and op["etag_after"]
@@ -286,10 +303,10 @@ async def test_an_event_is_scheduled_read_back_and_undone(client, live_write_con
 
         # Undo it: a hard delete, said first, with If-Match.
         undone = await _plan_undo(client, plan_store, me, result["receipt"])
-        assert undone["outcome"] == "planned"
-        assert undone["plan"]["says"][0].startswith("Can't be undone: delete your event «")
+        assert undone["outcome"] == "planned", undone
+        assert undone["plan"]["says"][0].startswith("Can't be undone: delete your event «"), undone
         gone = await _carry(client, plan_store, undone, me)
-        assert [i["status"] for i in gone["items"]] == ["done"], gone["items"]
+        assert [i["status"] for i in gone["items"]] == ["done"], gone
         for _ in range(5):
             if await _event_or_none(client, op["id"]) is None:
                 break
@@ -312,7 +329,9 @@ async def test_a_keyed_event_is_changed_not_doubled_and_the_change_undone(
         first = await _plan_event(
             client, plan_store, me, title=title, start="+50h", length="30m", key=key
         )
+        assert first["outcome"] == "planned", first
         created = await _carry(client, plan_store, first, me)
+        assert created["outcome"] == "carried_out", created
         (op,) = _ops(created["receipt"], me)
         made.add(op["id"])
         # A key just written can take a moment to be filterable.
@@ -328,19 +347,25 @@ async def test_a_keyed_event_is_changed_not_doubled_and_the_change_undone(
                 body="Live note",
                 key=key,
             )
+            assert second["outcome"] == "planned", second
             if second["plan"]["items"][0]["op"] == "update_by_key":
                 break
             await asyncio.sleep(2)
-        assert second["plan"]["items"][0]["op"] == "update_by_key", "the key was not found"
-        assert second["plan"]["items"][0]["existing"]["id"] == op["id"]
+        assert second["plan"]["items"][0]["op"] == "update_by_key", (
+            "the key was not found",
+            second,
+        )
+        assert second["plan"]["items"][0]["existing"]["id"] == op["id"], second
         changed = await _carry(client, plan_store, second, me)
-        assert changed["outcome"] == "carried_out", changed["items"]
+        assert changed["outcome"] == "carried_out", changed
         (update,) = _ops(changed["receipt"], me)
-        assert update["op"] == "updated" and update["id"] == op["id"]
-        # The note it replaced is kept in the format Graph holds it in (review of #299, R4).
-        assert update["was"]["bodyType"] in ("text", "html")
+        assert update["op"] == "updated" and update["id"] == op["id"], update
+        # The note it replaced is kept in the format Graph holds it in (review of #299, R4),
+        # and what the change left as a digest of the PATCH's reply (live fix of #299).
+        assert update["was"]["bodyType"] in ("text", "html"), update
+        assert len(update.get("content_after") or "") == 43, update
         event = await _event_or_none(client, op["id"])
-        assert event["location"]["displayName"] == "Moved room"
+        assert event["location"]["displayName"] == "Moved room", event
         assert "Live note" in await _note(client, op["id"])
         keyed = await _get(
             client,
@@ -349,24 +374,28 @@ async def test_a_keyed_event_is_changed_not_doubled_and_the_change_undone(
         )
         assert len(keyed.get("value") or []) == 1, "the change made a second event"
 
-        # Undo the change: the time and place go back.
+        # Undo the change: the time, place and note go back. Live, Outlook.com saves an
+        # event again by itself shortly after its note changes: the etag the change's
+        # reply gave is gone, with nothing a person can see changed (live fix of #299).
         undone = await _plan_undo(client, plan_store, me, changed["receipt"])
+        _observe_resave(await _event_or_none(client, op["id"]), update)
+        assert undone["outcome"] == "planned", undone
         assert undone["plan"]["says"] == [
             undo.slot_line("Put back your event ", title, " as it was", width=undo.PROMPT_WIDTH)
-        ]
+        ], undone
         back = await _carry(client, plan_store, undone, me)
-        assert [i["status"] for i in back["items"]] == ["done"], back["items"]
+        assert [i["status"] for i in back["items"]] == ["done"], back
         event = await _event_or_none(client, op["id"])
-        assert event["location"]["displayName"] == ""
+        assert event["location"]["displayName"] == "", event
         assert "Live note" not in await _note(client, op["id"])
         assert event["start"]["dateTime"].startswith(
             first["plan"]["items"][0]["fields"]["start"]["utc"][:16]
-        )
+        ), event
 
         # The create's receipt is now out of date: undo leaves the event alone.
         stale = await _plan_undo(client, plan_store, me, created["receipt"])
-        assert stale["outcome"] == "nothing_to_do"
-        assert stale["sections"][-1]["items"][0]["reason"] == "changed_since"
+        assert stale["outcome"] == "nothing_to_do", stale
+        assert stale["sections"][-1]["items"][0]["reason"] == "changed_since", stale
         assert await _event_or_none(client, op["id"]) is not None
     finally:
         await _remove_events(client, made, key)
@@ -396,16 +425,17 @@ async def test_a_tidy_move_is_undone(real_graph_client, live_write_config, me):
             signed_in=me,
             plan_store=plan_store,
         )
+        assert env["outcome"] == "planned", env
         moved = await _carry(real_graph_client, plan_store, env, me)
-        assert moved["outcome"] == "carried_out"
+        assert moved["outcome"] == "carried_out", moved
         new_ids = [o["id"] for o in _ops(moved["receipt"], me)]
         made.messages += [i for i in new_ids if i not in made.messages]
 
         undone = await _plan_undo(real_graph_client, plan_store, me, moved["receipt"])
-        assert undone["outcome"] == "planned"
-        assert undone["plan"]["says"][0].startswith("Move 2 messages back to «")
+        assert undone["outcome"] == "planned", undone
+        assert undone["plan"]["says"][0].startswith("Move 2 messages back to «"), undone
         back = await _carry(real_graph_client, plan_store, undone, me)
-        assert [i["status"] for i in back["items"]] == ["done", "done"], back["items"]
+        assert [i["status"] for i in back["items"]] == ["done", "done"], back
         redo = _ops(back["receipt"], me)
         made.messages += [o["id"] for o in redo if o["id"] not in made.messages]
         for o in redo:
@@ -433,10 +463,10 @@ async def test_a_saved_contact_is_undone(client, live_write_config, me):
         made.add(op["id"])
         assert op["op"] == "created" and op["kind"] == "contact" and op["etag_after"]
         undone = await _plan_undo(client, plan_store, me, saved["receipt"])
-        assert undone["outcome"] == "planned", undone["sections"]
-        assert undone["plan"]["says"][0].startswith("Can't be undone: delete the contact «")
+        assert undone["outcome"] == "planned", undone
+        assert undone["plan"]["says"][0].startswith("Can't be undone: delete the contact «"), undone
         gone = await _carry(client, plan_store, undone, me)
-        assert [i["status"] for i in gone["items"]] == ["done"], gone["items"]
+        assert [i["status"] for i in gone["items"]] == ["done"], gone
         # A deleted contact goes to Deleted Items (it stays readable by its immutable
         # id): it is no longer among the contacts.
         listed = await _get(

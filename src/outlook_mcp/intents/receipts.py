@@ -245,8 +245,20 @@ def created(
     return op
 
 
-def updated(kind: str, item_id: str, *, was: Mapping[str, Any], etag_after: str) -> dict:
+def updated(
+    kind: str,
+    item_id: str,
+    *,
+    was: Mapping[str, Any],
+    etag_after: str,
+    content_after: str | None = None,
+) -> dict:
     """Something changed in place; ``was`` holds only the restorable fields (§6.2.1).
+
+    ``content_after``, an event's alone: the digest of what a person can change on it as
+    the change left it (``schedule.event_content`` of the write's reply), which tells
+    Outlook.com's own later save of the event from an edit (live fix of #299). It comes
+    with the reply, so the op is sized here with room for it.
 
     Refused (``ValueError``) when no receipt could hold it: ``build_receipts`` splits
     ops across receipts but never one op, so an op it can't hold would fail the call
@@ -259,8 +271,11 @@ def updated(kind: str, item_id: str, *, was: Mapping[str, Any], etag_after: str)
         "was": dict(was),
         "etag_after": etag_after,
     }
+    if content_after is not None:
+        op["content_after"] = content_after
     check_op(op)
-    if len(shapes.canonical(_receipt(_LARGEST_HEADER, [op], []))) > RECEIPT_MAX_BYTES:
+    sized = {**op, "content_after": "A" * 43} if kind == "event" else op
+    if len(shapes.canonical(_receipt(_LARGEST_HEADER, [sized], []))) > RECEIPT_MAX_BYTES:
         raise ValueError("it is larger than a whole receipt")
     return op
 
@@ -468,12 +483,21 @@ def _check_op_body(op: Mapping[str, Any], where: str) -> None:
     elif name == "updated":
         _check_was(kind, op["was"], f"{where}.was")
         shapes.check_etag(op["etag_after"], f"{where}.etag_after")
+        if "content_after" in op:
+            if kind != "event":
+                raise ValueError(f"{where}.content_after: only an event change keeps one")
+            shapes.check_digest(op["content_after"], f"{where}.content_after")
+
+
+# Fields an op may hold beyond its own: a created item's snapshot, and an event
+# change's digest of what it left (live fix of #299).
+_OPTIONAL_KEYS = {"created": "snapshot", "updated": "content_after"}
 
 
 def _check_keys(op: Mapping[str, Any], fields: set[str], where: str) -> None:
     have = set(op)
-    if op.get("op") == "created":
-        have.discard("snapshot")
+    if op.get("op") in _OPTIONAL_KEYS:
+        have.discard(_OPTIONAL_KEYS[op["op"]])
     if have != fields:
         raise ValueError(f"{where} has the wrong fields for its op")
 
@@ -680,6 +704,8 @@ def reverse_op(op: Mapping[str, Any]) -> dict:
             out["expect"] = {"etag": op["etag_after"]}
     elif name == "updated":
         out.update(set=dict(op["was"]), expect={"etag": op["etag_after"]})
+        if "content_after" in op:
+            out["expect"]["content"] = op["content_after"]
     return out
 
 

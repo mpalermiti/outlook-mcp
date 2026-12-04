@@ -43,7 +43,7 @@ from outlook_mcp.permissions import (
     CATEGORY_MAIL_TRIAGE,
     CATEGORY_TODO_WRITE,
 )
-from tests.intent_schedule_fakes import TASK_LIST, OwnBox
+from tests.intent_schedule_fakes import TASK_LIST, OutlookComBox, OwnBox, utc
 from tests.intent_tidy_fakes import ACCOUNT, ARCHIVE, DELETED, INBOX, NOW, ZONE, message
 
 CARRY_OUT = "outlook_carry_out"
@@ -343,6 +343,192 @@ async def test_a_changed_event_is_patched_back_in_its_own_zone(box, plan_store):
     # And that patch can be undone again.
     redo = await plan(box, plan_store, result["receipt"])
     assert redo["plan"]["says"] == ["Put back your event «Dentist (old)» as it was"]
+
+
+# ── Outlook.com saves a changed event again by itself (live fix of #299) ─────
+#
+# Live, undoing a keyed change of time, place and note came back with no plan: the
+# event's etag had moved on from the one the change's reply gave, with nobody editing
+# it, after Outlook.com saved the event again by itself once its note changed. The
+# fake that mirrors it is ``OutlookComBox``.
+
+
+@pytest.fixture
+def outlook(monkeypatch):
+    mailbox = OutlookComBox()
+    fake = mailbox.fake()
+    monkeypatch.setattr(transport, "make_client", fake.http_client)
+    monkeypatch.setattr(ids, "ID_FAMILY", IdFamily())
+    mailbox.graph = fake
+    return mailbox
+
+
+async def keyed_change(box, plan_store) -> tuple[dict, dict, dict]:
+    """The live test's steps: an event booked by key, then changed by key (its time,
+    place and note); the change's receipt, its one op, and the event."""
+    box.event(1, subject="Dentist", start=24 * 60, key="bk:1")
+    receipt = await scheduled(box, plan_store, key="bk:1", place="Moved room", body="Live note")
+    (op,) = receipts.expand(receipts.validate_receipt(receipt, account=ACCOUNT))
+    return receipt, op, box.events["AAMkEvent001"]
+
+
+async def test_live_a_change_outlook_saved_again_by_itself_is_still_undone(outlook, plan_store):
+    receipt, op, event = await keyed_change(outlook, plan_store)
+    assert "Live note" in event["body"]["content"] and event["body"]["contentType"] == "html"
+    env = await plan(outlook, plan_store, receipt)
+    # Outlook saved it again before undo read it: a new etag, the same event.
+    assert event["@odata.etag"] != op["etag_after"]
+    assert env["outcome"] == "planned", env
+    assert env["plan"]["says"] == ["Put back your event «Dentist» as it was"]
+    read = event["@odata.etag"]
+    result = await carry(outlook, plan_store, env)
+    assert [i["status"] for i in result["items"]] == ["done"], result
+    (patch,) = writes(outlook)
+    # Written over nothing but what it read: If-Match is the etag undo just read.
+    assert patch.headers["if-match"] == read
+    assert event["location"]["displayName"] == ""
+    assert "Live note" not in event["body"]["content"]
+    assert patch.body["start"] == {"dateTime": "2026-12-04T09:00:00", "timeZone": ZONE}
+    # Undoing the undo works the same way, after Outlook saves it again too.
+    redo = await plan(outlook, plan_store, result["receipt"])
+    assert redo["outcome"] == "planned", redo
+    assert redo["plan"]["says"] == ["Put back your event «Dentist» as it was"]
+
+
+def _note(event: dict, old: str, new: str) -> None:
+    event["body"] = {**event["body"], "content": event["body"]["content"].replace(old, new)}
+
+
+# Edits a person can make in Outlook, after Outlook's own save: each is an edit.
+EDITS = {
+    "subject": lambda e: e.update(subject="Dentist (moved by hand)"),
+    "note text": lambda e: _note(e, "Live note", "Live note, and the forms"),
+    "note markup": lambda e: _note(e, "Live note", "<b>Live</b> note"),
+    "place": lambda e: e.update(location={"displayName": "Room 4"}),
+    "start": lambda e: e.update(start={"dateTime": utc(30), "timeZone": "UTC"}),
+    "all day": lambda e: e.update(isAllDay=True),
+    "free/busy": lambda e: e.update(showAs="free"),
+    "categories": lambda e: e.update(categories=["Red category"]),
+    "reminder": lambda e: e.update(isReminderOn=False),
+    "importance": lambda e: e.update(importance="high"),
+    "private": lambda e: e.update(sensitivity="private"),
+    "a file": lambda e: e.update(hasAttachments=True),
+}
+
+
+@pytest.mark.parametrize("edit", list(EDITS))
+async def test_live_an_edit_after_outlooks_own_save_is_still_left_out(outlook, plan_store, edit):
+    receipt, _, event = await keyed_change(outlook, plan_store)
+    outlook._settle()
+    EDITS[edit](event)
+    event["@odata.etag"] = outlook.etag()
+    env = await plan(outlook, plan_store, receipt)
+    assert env["outcome"] == "nothing_to_do", env
+    assert by_hand(env)[event["id"]]["reason"] == "changed_since"
+    assert writes(outlook) == []
+
+
+async def test_live_an_edit_between_the_plan_and_the_carry_out_is_reported(outlook, plan_store):
+    receipt, _, event = await keyed_change(outlook, plan_store)
+    env = await plan(outlook, plan_store, receipt)
+    assert env["outcome"] == "planned", env
+    EDITS["note text"](event)
+    event["@odata.etag"] = outlook.etag()
+    result = await carry(outlook, plan_store, env)
+    assert [(i["status"], i["code"]) for i in result["items"]] == [("failed", "changed_since")]
+    assert writes(outlook) == []
+
+
+async def test_live_an_event_read_without_its_version_is_left_out(outlook, plan_store):
+    """Undo writes with If-Match the etag it read: none read, nothing written."""
+    receipt, _, event = await keyed_change(outlook, plan_store)
+    outlook._settle()
+    del event["@odata.etag"]
+    env = await plan(outlook, plan_store, receipt)
+    assert env["outcome"] == "nothing_to_do", env
+    assert by_hand(env)[event["id"]]["reason"] == "changed_since"
+
+
+async def test_live_the_receipt_keeps_the_event_as_the_change_left_it(outlook, plan_store):
+    _, op, event = await keyed_change(outlook, plan_store)
+    # The digest of the PATCH's own reply, before Outlook's own save: what a person can
+    # change, as the change left it. Nothing else of the event is kept.
+    replied = event["body"]["content"]
+    assert op["content_after"] == schedule.event_content(event)
+    outlook._settle()
+    assert event["body"]["content"] != replied  # wrapped again, the same note
+    assert schedule.event_content(event) == op["content_after"]
+
+
+async def test_live_undo_reads_every_field_it_compares(outlook, plan_store):
+    receipt, _, event = await keyed_change(outlook, plan_store)
+    await plan(outlook, plan_store, receipt)
+    (read,) = [
+        s for s in outlook.graph.operations if s.method == "GET" and s.path.endswith(event["id"])
+    ]
+    assert set(schedule.CONTENT_FIELDS) <= set(read.params["$select"].split(","))
+
+
+def test_live_the_content_compared_ignores_only_how_graph_wraps_a_note():
+    row = {
+        "subject": "Dentist",
+        "location": {"displayName": "Room 1", "locationType": "default"},
+        "body": {
+            "contentType": "html",
+            "content": (
+                '<html><head><meta charset="utf-8"></head><body>\r\n'
+                "<p>Hi <b>there</b></p>\r\n</body></html>"
+            ),
+        },
+    }
+    same = {
+        **row,
+        "location": {"displayName": "Room 1", "uniqueId": "Room 1"},
+        "body": {
+            "contentType": "HTML",
+            "content": (
+                "<!-- c --><html>\n<head>\n<style>p {}</style></head>\n"
+                '<body dir="ltr"><p>Hi  <b>there</b></p></body>\n</html>\n'
+            ),
+        },
+        "lastModifiedDateTime": "2026-12-03T16:00:05Z",
+        "changeKey": "CQAAABYAAA0099",
+        "@odata.etag": 'W/"CQAAABYAAA0099"',
+    }
+    assert schedule.event_content(row) == schedule.event_content(same)
+    for other in (
+        {**row, "body": {"contentType": "html", "content": "<p>Hi there</p>"}},
+        {**row, "body": {"contentType": "html", "content": "<p>Hi <i>there</i></p>"}},
+        {**row, "body": {"contentType": "text", "content": "<p>Hi <b>there</b></p>"}},
+        {**row, "location": {"displayName": "Room 2"}},
+        {**row, "subject": "dentist"},
+        {**row, "categories": []},
+    ):
+        assert schedule.event_content(other) != schedule.event_content(row)
+    digest = schedule.event_content(row)
+    assert len(digest) == 43 and digest.replace("-", "").replace("_", "").isalnum()
+
+
+def test_live_only_an_event_change_keeps_its_content_and_only_as_a_digest():
+    when = {"utc": "2026-12-04T17:00:00Z", "local": "2026-12-04T09:00:00", "zone": ZONE}
+    etag = 'W/"CQAAABYAAA0001"'
+    digest = schedule.event_content({"subject": "Dentist"})
+    op = receipts.updated(
+        "event", "AAMkEvent001", was={"start": when}, etag_after=etag, content_after=digest
+    )
+    assert receipts.reverse_op(op)["expect"] == {"etag": etag, "content": digest}
+    with pytest.raises(ValueError):
+        receipts.updated(
+            "event", "AAMkEvent001", was={"start": when}, etag_after=etag, content_after="Dentist"
+        )
+    with pytest.raises(ValueError):
+        receipts.updated(
+            "contact",
+            "AAMkContact001",
+            was={"others_wrote": {"companyName": "Acme"}},
+            etag_after=etag,
+            content_after=digest,
+        )
 
 
 # ── The private tools' receipts ───────────────────────────────────────────

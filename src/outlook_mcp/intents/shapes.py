@@ -199,6 +199,9 @@ _LOCAL_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}")
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _ETAG_RE = re.compile(r'W/"[A-Za-z0-9+/=_-]{1,512}"')
 _MARKER_RE = re.compile(r"[A-Za-z0-9_-]{22}:[0-9]{1,3}")
+# What a person can change on an event, as a change left it: base64url SHA-256, unpadded
+# (`schedule.event_content`; live fix of #299).
+_DIGEST_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
 def is_plan_id(value: object) -> bool:
@@ -265,6 +268,12 @@ def check_address(value: object, where: str = "address") -> str:
 def check_etag(value: object, where: str = "etag") -> str:
     if not isinstance(value, str) or not _ETAG_RE.fullmatch(value):
         raise _fail(where, 'must be an etag, W/"…"')
+    return value
+
+
+def check_digest(value: object, where: str = "digest") -> str:
+    if not isinstance(value, str) or not _DIGEST_RE.fullmatch(value):
+        raise _fail(where, "must be a digest, 43 base64url characters")
     return value
 
 
@@ -680,6 +689,8 @@ EXPECT_FIELDS = {
     "flag": Field(_flag_or_none),
     "is_draft": Field(check_bool),
     "etag": Field(_etag_or_none),
+    # An event change's `content_after`: what it left, for when only the etag moved.
+    "content": Field(check_digest),
     "attendees": _ADDRESSES,
     "snapshot": Field(_object, SNAPSHOT_FIELDS),
     "classify_as": Field(_enum("classify_as", optional=True)),

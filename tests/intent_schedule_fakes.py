@@ -351,3 +351,135 @@ def _parse(value: str) -> datetime:
     if "." in text:
         text = text.split(".")[0]
     return datetime.strptime(text, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+
+
+# ── What Outlook.com does that OwnBox doesn't (live fix of #299) ─────────────
+
+# Outlook.com gives an event's note back as an HTML document whatever format it was
+# written in. The first form is how a reply renders it; the second how a read gives it
+# once Outlook has saved the event again by itself: the same note, wrapped differently.
+_REPLY_HTML = (
+    '<html>\r\n<head>\r\n<meta http-equiv="Content-Type" content="text/html; charset=utf-8">'
+    "\r\n</head>\r\n<body>\r\n{inner}\r\n</body>\r\n</html>\r\n"
+)
+_RESAVED_HTML = (
+    '<html><head>\r\n<meta http-equiv="Content-Type" content="text/html; charset=utf-8">'
+    '<meta name="Generator" content="Microsoft Exchange Server">\r\n'
+    '<style type="text/css" style="display:none">\r\n<!--\r\np {{margin-top:0}}\r\n-->\r\n'
+    '</style></head>\r\n<body dir="ltr">\r\n{inner}\r\n</body></html>'
+)
+# The fields Graph's full event has that OwnBox's rows don't, as Graph gives them.
+_GRAPH_DEFAULTS = {
+    "categories": [],
+    "importance": "normal",
+    "sensitivity": "normal",
+    "isReminderOn": True,
+    "reminderMinutesBeforeStart": 15,
+    "hasAttachments": False,
+    "isOnlineMeeting": False,
+    "onlineMeetingProvider": "unknown",
+    "responseRequested": True,
+    "allowNewTimeProposals": True,
+    "recurrence": None,
+}
+
+
+def _inner(note: dict) -> str:
+    """A note's body as Outlook.com renders it inside its HTML document."""
+    content = note.get("content") or ""
+    if (note.get("contentType") or "").lower() == "html":
+        found = re.search(r"(?is)<body[^>]*>(.*)</body>", content)
+        return (found.group(1) if found else content).strip()
+    if not content:
+        return ""
+    escaped = content.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return '<div class="PlainText">' + escaped.replace("\n", "<br>\r\n") + "</div>"
+
+
+@dataclass
+class OutlookComBox(OwnBox):
+    """OwnBox with three things Outlook.com does, found live (#299):
+
+    - a note is kept as an HTML document, whatever format it was written in, and a
+      reply or a read gives it as one;
+    - a write that changes the note is followed by a save of Outlook's own: before the
+      next read, the event's etag (and ``lastModifiedDateTime``) moves and its note is
+      wrapped differently, and nothing a person can see changes (``resaves``);
+    - a read answers its ``$select`` alone (with ``id`` and ``@odata.etag``), as Graph
+      does, while a write's reply is the whole event.
+    """
+
+    resaves: bool = True
+    _pending: set[str] = field(default_factory=set)
+
+    def event(self, n: int, **kwargs) -> dict:
+        row = super().event(n, **kwargs)
+        row.update({k: (list(v) if isinstance(v, list) else v) for k, v in _GRAPH_DEFAULTS.items()})
+        row["body"] = {"contentType": "html", "content": _REPLY_HTML.format(inner="")}
+        row["lastModifiedDateTime"] = "2026-12-03T16:00:00Z"
+        return row
+
+    def resave(self, event_id: str) -> None:
+        """Outlook's own save: a new etag, the note wrapped again, nothing else."""
+        row = self.events[event_id]
+        row["@odata.etag"] = self.etag()
+        row["lastModifiedDateTime"] = "2026-12-03T16:00:05Z"
+        row["body"] = {
+            "contentType": "html",
+            "content": _RESAVED_HTML.format(inner=_inner(row["body"])),
+        }
+
+    def _settle(self) -> None:
+        for event_id in sorted(self._pending):
+            if event_id in self.events:
+                self.resave(event_id)
+        self._pending.clear()
+
+    def _selected(self, row: dict, seen) -> dict:
+        shown = self._shown(row)
+        wanted = [f for f in (seen.params.get("$select") or "").split(",") if f]
+        if not wanted:
+            return shown
+        return {k: v for k, v in shown.items() if k in {"id", "@odata.etag", *wanted}}
+
+    def _written(self, row: dict, seen) -> None:
+        if "body" in (seen.body or {}):
+            row["body"] = {
+                "contentType": "html",
+                "content": _REPLY_HTML.format(inner=_inner(row["body"])),
+            }
+            if self.resaves:
+                self._pending.add(row["id"])
+
+    def _create(self, seen, match):
+        answer = super()._create(seen, match)
+        if isinstance(answer, tuple) and answer[0] == 201:
+            row = self.events[answer[1]["id"]]
+            row["body"] = dict((seen.body or {}).get("body") or row["body"])
+            self._written(row, seen)
+            return 201, self._shown(row)
+        return answer
+
+    def _patch_event(self, seen, match):
+        self._settle()
+        answer = super()._patch_event(seen, match)
+        row = self.events.get(match.group(1))
+        if isinstance(answer, dict) and row is not None:
+            self._written(row, seen)
+            return self._shown(row)
+        return answer
+
+    def _delete_event(self, seen, match):
+        self._settle()
+        return super()._delete_event(seen, match)
+
+    def _get_event(self, seen, match):
+        self._settle()
+        row = self.events.get(match.group(1))
+        return self._selected(row, seen) if row else error(404, "ErrorItemNotFound")
+
+    def _list_events(self, seen, match):
+        self._settle()
+        listed = super()._list_events(seen, match)
+        by_id = {e["id"]: e for e in self.events.values()}
+        return page([self._selected(by_id[e["id"]], seen) for e in listed["value"]])

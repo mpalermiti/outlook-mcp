@@ -41,11 +41,16 @@ once, carrying the marker and ``transactionId`` and no attendees. An update read
 event again: gone, edited since (its etag), or attendees added (or not given) refuses
 the plan; one already as planned is ``already_so``; otherwise one PATCH with
 ``If-Match``. The receipt records what undo needs: the created event and its etag, or the
-fields changed as they were, in the event's own zone, the note in its own format.
+fields changed as they were, in the event's own zone, the note in its own format, and a
+digest of what a person can change as the PATCH left it (``event_content``), so undo
+can tell Outlook.com's own later save of the event from an edit (live fix of #299).
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
 import re
 import unicodedata
 from collections.abc import Mapping
@@ -992,6 +997,77 @@ def note_of(live: Mapping[str, Any]) -> tuple[str, str]:
 
 NOTE_TYPES = ("text", "html")
 
+# Everything a person can change on an event of their own with no attendees, as Graph
+# names it: what undo compares when an event's etag has moved on from the one a change
+# left (live fix of #299). Outlook.com saves an event again by itself shortly after its
+# note changes, which moves the etag and changes nothing here. Every field undo writes
+# back is in it. Server-kept fields (`lastModifiedDateTime`, `changeKey`, `bodyPreview`,
+# a resolved place's address) are not: they move without anyone editing.
+CONTENT_FIELDS = (
+    "subject",
+    "body",
+    "start",
+    "end",
+    "originalStartTimeZone",
+    "originalEndTimeZone",
+    "isAllDay",
+    "location",
+    "showAs",
+    "categories",
+    "importance",
+    "sensitivity",
+    "isReminderOn",
+    "reminderMinutesBeforeStart",
+    "recurrence",
+    "type",
+    "seriesMasterId",
+    "isCancelled",
+    "attendees",
+    "hasAttachments",
+    "isOnlineMeeting",
+    "responseRequested",
+    "allowNewTimeProposals",
+)
+# The parts of an HTML note that say how Graph wrapped it, not what it says: the
+# document's doctype, <head> (its meta and style), the <html> and <body> tags with
+# their attributes, and comments.
+_NOTE_WRAPPER = re.compile(
+    r"<!--.*?-->|<!doctype[^>]*>|<head\b.*?</head\s*>|</?(?:html|head|body)\b[^>]*>|<meta\b[^>]*>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _note_compared(value: object) -> list:
+    """A note as undo compares it: its format, and its content without the wrapper Graph
+    puts round an HTML note (``_NOTE_WRAPPER``), every run of whitespace taken as one
+    space. Every word and every tag inside the body still counts: a word, a link or a
+    bold changed is an edit."""
+    note = value if isinstance(value, Mapping) else {}
+    kind = note.get("contentType")
+    kind = kind.lower() if isinstance(kind, str) else None
+    content = note.get("content") if isinstance(note.get("content"), str) else ""
+    if kind == "html":
+        content = _NOTE_WRAPPER.sub(" ", content)
+    return [kind, " ".join(content.split())]
+
+
+def event_content(row: Mapping[str, Any]) -> str:
+    """A digest of what a person can change on an event (``CONTENT_FIELDS``), as Graph
+    gave it: base64url SHA-256, 43 characters. A place counts by its name, and a note as
+    ``_note_compared`` takes it; the rest as given. A field Graph left out counts as
+    null, so a read that didn't ask for one never matches a reply that held it."""
+    seen: dict[str, Any] = {}
+    for name in CONTENT_FIELDS:
+        value = row.get(name)
+        if name == "body":
+            value = _note_compared(value)
+        elif name == "location" and isinstance(value, Mapping):
+            value = value.get("displayName")
+        seen[name] = value
+    text = json.dumps(seen, sort_keys=True, ensure_ascii=False, default=repr)
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
 
 def was_of(live: Mapping[str, Any], item: Mapping[str, Any]) -> dict:
     """An update's ``was`` (§6.2.1): the fields the PATCH changes, as they are now, the
@@ -1117,8 +1193,12 @@ async def _update(
         return act.item_result_for(claim, 0, "not_attempted", "deadline")
 
     def after(reply: Mapping[str, Any]) -> list[dict]:
+        # The reply is the whole event as the PATCH left it: its etag, and the digest
+        # of what a person can change, for when Outlook saves it again (live fix).
         etag = private.etag(reply.get("@odata.etag"))
-        return [{**before, "etag_after": etag}] if etag else []
+        if not etag:
+            return []
+        return [{**before, "etag_after": etag, "content_after": event_content(reply)}]
 
     done, _ = await act.send_one(
         claim,
