@@ -109,8 +109,26 @@ RECEIPT_KINDS = (
     "linked_resource",
     "attachment",
 )
+# Why undo leaves a reversal out of its plan (7a step 4, §6.2): the item changed since
+# the receipt (or Graph gave no version to check that by), it is gone, reversing it
+# would email someone or keep acting, or this version doesn't reverse its kind. After
+# the review of #299: it could answer a read receipt (tidy's rule), or the folder a
+# message goes back to is gone, now in a bin, or can't be used (Outbox, or its place
+# can't be told). `already_so` (already as it was) is shared with the other types.
+UNDO_LEFT_OUT = (
+    "changed_since",
+    "no_version",
+    "gone",
+    "would_notify",
+    "keeps_acting",
+    "not_built",
+    "read_receipt",
+    "folder_gone",
+    "folder_in_bin",
+    "folder_unusable",
+)
 # Why an item was left out of a plan (§5.1).
-SKIPPED_REASONS = WARNING_CODES | {"over_cap", "clash", "already_so"}
+SKIPPED_REASONS = WARNING_CODES | {"over_cap", "clash", "already_so"} | set(UNDO_LEFT_OUT)
 FLAG_STATUSES = ("notFlagged", "flagged", "complete")
 _ENUMS: dict[str, frozenset[str]] = {
     "role": frozenset(ROLES),
@@ -125,6 +143,8 @@ _ENUMS: dict[str, frozenset[str]] = {
     "show_as": frozenset({"free", "tentative", "busy", "oof", "workingElsewhere"}),
     "classify_as": frozenset({"focused", "other"}),
     "showAs": frozenset({"free", "tentative", "busy", "oof", "workingElsewhere", "unknown"}),
+    # An event note's format, kept so undo puts an HTML note back as HTML (#299 R4).
+    "bodyType": frozenset({"text", "html"}),
     "importance": frozenset({"low", "normal", "high"}),
     "status": frozenset({"notStarted", "inProgress", "completed", "waitingOnOthers", "deferred"}),
     "category": frozenset(VALID_CATEGORIES),
@@ -179,6 +199,9 @@ _LOCAL_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}")
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _ETAG_RE = re.compile(r'W/"[A-Za-z0-9+/=_-]{1,512}"')
 _MARKER_RE = re.compile(r"[A-Za-z0-9_-]{22}:[0-9]{1,3}")
+# What undo compares of an event, as a change left it: base64url SHA-256, unpadded
+# (`schedule.event_content`; live fix of #299).
+_DIGEST_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
 def is_plan_id(value: object) -> bool:
@@ -245,6 +268,12 @@ def check_address(value: object, where: str = "address") -> str:
 def check_etag(value: object, where: str = "etag") -> str:
     if not isinstance(value, str) or not _ETAG_RE.fullmatch(value):
         raise _fail(where, 'must be an etag, W/"…"')
+    return value
+
+
+def check_digest(value: object, where: str = "digest") -> str:
+    if not isinstance(value, str) or not _DIGEST_RE.fullmatch(value):
+        raise _fail(where, "must be a digest, 43 base64url characters")
     return value
 
 
@@ -648,6 +677,7 @@ RESTORED_FIELDS = {
     "start": Field(_when_or_none),
     "end": Field(_when_or_none),
     "showAs": Field(_enum("showAs")),
+    "bodyType": Field(_enum("bodyType")),
     "importance": Field(_enum("importance")),
     "status": Field(_enum("status")),
     "dueDateTime": Field(_when_or_none),
@@ -659,6 +689,8 @@ EXPECT_FIELDS = {
     "flag": Field(_flag_or_none),
     "is_draft": Field(check_bool),
     "etag": Field(_etag_or_none),
+    # An event change's `content_after`: what it left, for when only the etag moved.
+    "content": Field(check_digest),
     "attendees": _ADDRESSES,
     "snapshot": Field(_object, SNAPSHOT_FIELDS),
     "classify_as": Field(_enum("classify_as", optional=True)),

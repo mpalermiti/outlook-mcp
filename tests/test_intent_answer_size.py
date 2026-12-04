@@ -111,3 +111,63 @@ async def test_an_answer_stays_within_its_size_and_request_budget(fake, name):
     assert sent <= chars, f"{name}: {sent} characters, budget {chars}"
     assert requests <= http, f"{name}: {requests} requests, budget {http}"
     assert counted <= operations, f"{name}: {counted} operations, budget {operations}"
+
+
+# ── The plan tools that came after (7a step 4; review of #299, R3) ────────
+#
+# Measured on the schedule and undo fakes: characters sent and counted operations for the
+# plan call alone. Before the review's fix the 100-message undo answer was 54,232
+# characters (the plan's items, then the same items numbered again): over the 24,000
+# cap of §1.5. It now sends the plan without its items and lists each once.
+PLAN_SCENARIOS = {
+    "schedule create": (1723, 1),
+    "schedule update by key": (2366, 2),
+    "undo 100 moves": (20012, 106),
+    "undo 100 already undone": (20940, 105),
+}
+
+
+@pytest.fixture
+def own_box(monkeypatch):
+    from outlook_mcp.intents import ids, transport
+    from outlook_mcp.intents.ids import IdFamily
+    from tests.intent_schedule_fakes import OwnBox
+
+    mailbox = OwnBox()
+    fake_graph = mailbox.fake()
+    monkeypatch.setattr(transport, "make_client", fake_graph.http_client)
+    monkeypatch.setattr(ids, "ID_FAMILY", IdFamily())
+    mailbox.graph = fake_graph
+    return mailbox
+
+
+async def _plan_scenario(box, name: str) -> dict:
+    from outlook_mcp.intents import store
+    from tests import test_intent_schedule_undo_review as review
+    from tests.intent_tidy_fakes import NOW, message
+
+    plan_store = store.PlanStore(clock=lambda: NOW)
+    if name == "schedule create":
+        return await review.plan_schedule(box, plan_store, place="Main St 4", body="Bring it")
+    if name == "schedule update by key":
+        box.event(1, subject="Dentist (old)", start=24 * 60, key="bk:1", location="Old St")
+        return await review.plan_schedule(box, plan_store, key="bk:1", place="Suite 2")
+    box.messages = [message(i) for i in range(100)]
+    review._long_ids(box)  # about as long as real immutable ids
+    receipt = await review.tidied(box, plan_store)  # clears what the fake saw
+    env = await review.plan_undo(box, plan_store, receipt)
+    if name == "undo 100 moves":
+        return env
+    await review.carry(box, plan_store, env)
+    box.graph.seen.clear()
+    return await review.plan_undo(box, plan_store, receipt)
+
+
+@pytest.mark.parametrize("name", list(PLAN_SCENARIOS))
+async def test_a_plan_answer_stays_within_its_size_and_request_budget(own_box, name):
+    chars, operations = PLAN_SCENARIOS[name]
+    env = await _plan_scenario(own_box, name)
+    sent = len(envelope.wire(env))
+    assert sent <= chars, f"{name}: {sent} characters, budget {chars}"
+    assert sent <= envelope.SIZE_CAP and env["trimmed"] is False
+    assert own_box.graph.counted <= operations, f"{name}: {own_box.graph.counted} operations"

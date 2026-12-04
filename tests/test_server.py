@@ -121,6 +121,8 @@ EXPECTED_TOOLS = [
     "outlook_follow_up",
     "outlook_save_contact",
     "outlook_tidy",
+    "outlook_schedule",
+    "outlook_undo",
     "outlook_carry_out",
 ]
 
@@ -172,7 +174,7 @@ def _expected_tool_names() -> set[str]:
 
 
 def test_tool_count():
-    """71 tools by default, up to 89 with all opt-in groups loaded."""
+    """71 tools by default, up to 91 with all opt-in groups loaded."""
     registered = set(mcp._tool_manager._tools.keys())
     assert len(registered) == len(_expected_tool_names())
 

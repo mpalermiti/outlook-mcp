@@ -438,9 +438,9 @@ _READ_RECEIPTS = "Left out: {n} asking for a read receipt, which could tell the 
 SAYS_LINES = 10
 
 
-def _room(before: str, after: str = "") -> int:
+def _room(before: str, after: str = "", width: int = SAYS_MAX_WIDTH) -> int:
     """Columns the «…» slot has in a line, as ``says.slot_line`` reckons them."""
-    return min(SLOT_MAX_WIDTH, SAYS_MAX_WIDTH - display_width(before + after) - 2)
+    return min(SLOT_MAX_WIDTH, width - display_width(before + after) - 2)
 
 
 def category_room() -> int:
@@ -467,7 +467,12 @@ def _from_left(text: str, room: int) -> str:
     return "…" + text
 
 
-def _path(path: str, before: str, after: str = "") -> str:
+def fit_path(path: str, before: str, after: str = "", *, width: int = SAYS_MAX_WIDTH) -> str:
+    """``_path`` for a line of ``width`` columns (undo's, at ``says.PROMPT_WIDTH``)."""
+    return _path(path, before, after, width=width)
+
+
+def _path(path: str, before: str, after: str = "", *, width: int = SAYS_MAX_WIDTH) -> str:
     """A folder path that fits its line's slot.
 
     It always keeps its **top** folder, which says where the folder lives (Deleted
@@ -475,7 +480,7 @@ def _path(path: str, before: str, after: str = "") -> str:
     folder itself first, so two folders that differ only at the end never read the
     same ("Inbox/…/Reviews/Q1", "Inbox/…/Reviews/Q2"). The plan keeps the whole path.
     """
-    room = _room(before, after)
+    room = _room(before, after, width)
     if display_width(path) <= room:
         return path
     parts = _PATH_PART.split(path)

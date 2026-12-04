@@ -89,7 +89,7 @@ _RECEIPT_KEYS = frozenset(
 # `was.others_wrote` (§1.3); the rest at the top level. Anything else is refused.
 _TOP_FIELDS = {
     "contact": frozenset({"categories"}),
-    "event": frozenset({"start", "end", "showAs", "categories"}),
+    "event": frozenset({"start", "end", "showAs", "categories", "bodyType"}),
     "task": frozenset({"dueDateTime", "importance", "status", "categories"}),
 }
 _TEXT_FIELDS = {
@@ -245,8 +245,25 @@ def created(
     return op
 
 
-def updated(kind: str, item_id: str, *, was: Mapping[str, Any], etag_after: str) -> dict:
-    """Something changed in place; ``was`` holds only the restorable fields (§6.2.1)."""
+def updated(
+    kind: str,
+    item_id: str,
+    *,
+    was: Mapping[str, Any],
+    etag_after: str,
+    content_after: str | None = None,
+) -> dict:
+    """Something changed in place; ``was`` holds only the restorable fields (§6.2.1).
+
+    ``content_after``, an event's alone: the digest of what undo compares of it as
+    the change left it (``schedule.event_content`` of the write's reply), which tells
+    Outlook.com's own later save of the event from an edit (live fix of #299). It comes
+    with the reply, so the op is sized here with room for it.
+
+    Refused (``ValueError``) when no receipt could hold it: ``build_receipts`` splits
+    ops across receipts but never one op, so an op it can't hold would fail the call
+    after its write. A 20,000-character note in four-byte characters is 80 KB (review
+    of #299, round 2, N3)."""
     op = {
         "op": "updated",
         "kind": kind,
@@ -254,7 +271,12 @@ def updated(kind: str, item_id: str, *, was: Mapping[str, Any], etag_after: str)
         "was": dict(was),
         "etag_after": etag_after,
     }
+    if content_after is not None:
+        op["content_after"] = content_after
     check_op(op)
+    sized = {**op, "content_after": "A" * 43} if kind == "event" else op
+    if len(shapes.canonical(_receipt(_LARGEST_HEADER, [sized], []))) > RECEIPT_MAX_BYTES:
+        raise ValueError("it is larger than a whole receipt")
     return op
 
 
@@ -298,6 +320,18 @@ def _seal(receipt: Mapping[str, Any]) -> str:
     body = {k: v for k, v in receipt.items() if k != "seal"}
     tag = keys.PROCESS_KEY.mac(keys.RECEIPT_SEAL, shapes.canonical(body))
     return base64.urlsafe_b64encode(tag).decode("ascii").rstrip("=")
+
+
+# The longest header a receipt carries, for sizing one op before its write (`updated`).
+_LARGEST_HEADER = {
+    "v": RECEIPT_VERSION,
+    "type": "receipt",
+    "from_tool": "outlook_carry_out_far_reaching",
+    "run": "p" * 64,
+    "made": "2026-12-03T17:00:00Z",
+    "account": "a" * 320,
+    "id_family": "immutable",
+}
 
 
 def _receipt(header: dict, ops: list[dict], undoable: list[dict]) -> dict:
@@ -404,6 +438,9 @@ def _check_was(kind: str, was: object, where: str) -> None:
             raise ValueError(f"{where}: holds a field undo may not restore")
     fields = {key: shapes.RESTORED_FIELDS[key] for key in top}
     shapes.check_fields(dict(was), fields, path=where, restore=True)
+    # A note's format goes with a note: on its own it would restore nothing.
+    if "bodyType" in was and "body" not in (was.get("others_wrote") or {}):
+        raise ValueError(f"{where}.bodyType: is the format of a note it doesn't hold")
 
 
 _EXPANDED_KEYS = {
@@ -446,12 +483,21 @@ def _check_op_body(op: Mapping[str, Any], where: str) -> None:
     elif name == "updated":
         _check_was(kind, op["was"], f"{where}.was")
         shapes.check_etag(op["etag_after"], f"{where}.etag_after")
+        if "content_after" in op:
+            if kind != "event":
+                raise ValueError(f"{where}.content_after: only an event change keeps one")
+            shapes.check_digest(op["content_after"], f"{where}.content_after")
+
+
+# Fields an op may hold beyond its own: a created item's snapshot, and an event
+# change's digest of what it left (live fix of #299).
+_OPTIONAL_KEYS = {"created": "snapshot", "updated": "content_after"}
 
 
 def _check_keys(op: Mapping[str, Any], fields: set[str], where: str) -> None:
     have = set(op)
-    if op.get("op") == "created":
-        have.discard("snapshot")
+    if op.get("op") in _OPTIONAL_KEYS:
+        have.discard(_OPTIONAL_KEYS[op["op"]])
     if have != fields:
         raise ValueError(f"{where} has the wrong fields for its op")
 
@@ -658,6 +704,8 @@ def reverse_op(op: Mapping[str, Any]) -> dict:
             out["expect"] = {"etag": op["etag_after"]}
     elif name == "updated":
         out.update(set=dict(op["was"]), expect={"etag": op["etag_after"]})
+        if "content_after" in op:
+            out["expect"]["content"] = op["content_after"]
     return out
 
 

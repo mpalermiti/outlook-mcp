@@ -50,6 +50,10 @@ OUTCOMES = {
     "outlook_brief": frozenset({"answered", "incomplete", "candidates"}),
     # Plan and act tools (§1.2). tidy names no person, so it never has `candidates`.
     "outlook_tidy": frozenset({"planned", "blocked", "nothing_to_do"}),
+    # schedule's people are addresses (a plan with them is review-only in 7a), so it
+    # has no `candidates` yet; a keyed event already as planned is `nothing_to_do`.
+    "outlook_schedule": frozenset({"planned", "blocked", "nothing_to_do"}),
+    "outlook_undo": frozenset({"planned", "blocked", "nothing_to_do"}),
     "outlook_carry_out": frozenset({"carried_out", "partly_carried_out"}),
     # The private tools (§1.2): written, or a name was unclear and nothing was.
     "outlook_compose": frozenset({"done", "candidates"}),

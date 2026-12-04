@@ -583,11 +583,12 @@ def test_descriptions_claim_no_more_than_the_answer_holds():
     """S4: "It answers in full" with no condition, and agenda's "all your calendars"
     while it reads at most five."""
     # The read tools: the private tools write, and answer with a receipt, not coverage;
-    # the plan tool (read-only too) answers with a plan, and the act tool with its items.
+    # the plan tools (read-only too) answer with a plan, and the act tool with its items.
+    plan_tools = {"outlook_tidy", "outlook_schedule", "outlook_undo"}
     intent = [
         n
         for n, g in toolsets.TOOL_GROUPS.items()
-        if g == toolsets.INTENTS and n in toolsets.READ_ONLY and n != "outlook_tidy"
+        if g == toolsets.INTENTS and n in toolsets.READ_ONLY and n not in plan_tools
     ]
     assert len(intent) == 5
     for name in intent:

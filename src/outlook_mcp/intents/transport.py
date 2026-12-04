@@ -230,6 +230,22 @@ class IntentGraph:
             self.id_family.observe(response.headers.get("Preference-Applied"))
         return graph_json(response) if response.content else {}
 
+    async def delete(self, path: str, *, if_match: str | None = None) -> None:
+        """One counted DELETE: undo's hard delete of an event, contact or To Do task the
+        server created (contracts §6.2), and nothing else (a message is only ever moved
+        to Deleted Items, the house rule). Sent once, and again only after a 429, as
+        ``write`` is; ``if_match`` is the etag the item must still have."""
+        if not _DELETE_URL.fullmatch(path):
+            raise ValueError("IntentGraph.delete removes only an event, a contact or a task")
+        self.budget.spend(1)
+        await self._send(
+            "DELETE",
+            GRAPH_BASE + path,
+            units=1,
+            retry_on=(429,),
+            extra={"If-Match": if_match} if if_match else None,
+        )
+
     async def post(self, path: str, body: dict) -> dict:
         """One counted POST of a JSON body to ``path``, for the one call find makes
         that way: ``translateExchangeIds``, which reads and changes nothing."""
@@ -444,6 +460,7 @@ _WRITE_BACKOFF = 2.0
 _sleep = asyncio.sleep
 _MOVE_URL = re.compile(r"/me/messages/[^/?#]+/move")
 _PATCH_URL = re.compile(r"/me/messages/[^/?#]+")
+_DELETE_URL = re.compile(r"/me/(?:events|contacts)/[^/?#]+|/me/todo/lists/[^/?#]+/tasks/[^/?#]+")
 _NO_ANSWER = {
     "status": 0,
     "headers": {},
