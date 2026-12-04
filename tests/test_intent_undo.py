@@ -413,6 +413,27 @@ EDITS = {
     "importance": lambda e: e.update(importance="high"),
     "private": lambda e: e.update(sensitivity="private"),
     "a file": lambda e: e.update(hasAttachments=True),
+    # The two the first digest didn't see (the live fix's security review, S1 and S2): the
+    # real place of the same name picked, or its address corrected; spacing made of
+    # no-break spaces.
+    "place: same name, other address": lambda e: e.update(
+        location={
+            "displayName": "Moved room",
+            "address": {"street": "1 Other St", "city": "Elsewhere"},
+            "coordinates": {"latitude": 1.0, "longitude": 2.0},
+            "uniqueId": "other",
+            "locationType": "default",
+        }
+    ),
+    "note: no-break spaces": lambda e: _note(e, "Live note", "Live\u00a0\u00a0\u00a0\u00a0note"),
+    # More of the same two kinds.
+    "place: an address added": lambda e: e.update(
+        location={**e["location"], "address": {"street": "1 Main St"}}
+    ),
+    "places: a second one": lambda e: e.update(
+        locations=[*e["locations"], {"displayName": "Room 9"}]
+    ),
+    "note: an ideographic space": lambda e: _note(e, "Live note", "Live\u3000note"),
 }
 
 
@@ -467,6 +488,144 @@ async def test_live_undo_reads_every_field_it_compares(outlook, plan_store):
         s for s in outlook.graph.operations if s.method == "GET" and s.path.endswith(event["id"])
     ]
     assert set(schedule.CONTENT_FIELDS) <= set(read.params["$select"].split(","))
+    # The whole place, the list of them too (the live fix's security review, S1).
+    assert {"location", "locations"} <= set(schedule.CONTENT_FIELDS)
+
+
+async def test_live_a_pre_block_reindented_after_an_undo_is_left_out_of_the_redo(
+    outlook, plan_store
+):
+    """A note's ``<pre>`` block keeps its whitespace (the live fix's security review, S2).
+    Undo puts back the HTML note the change replaced, one with a ``<pre>``: Outlook's save
+    after it still isn't an edit, and a person re-indenting the block is one."""
+    event = outlook.event(1, subject="Dentist", start=24 * 60, key="bk:1")
+    event["body"] = {
+        "contentType": "html",
+        "content": "<html><body><pre>if x:\n    y</pre></body></html>",
+    }
+    receipt = await scheduled(outlook, plan_store, key="bk:1", place="Moved room", body="Live note")
+    result = await carry(outlook, plan_store, await plan(outlook, plan_store, receipt))
+    assert [i["status"] for i in result["items"]] == ["done"], result
+    assert "<pre>if x:\n    y</pre>" in event["body"]["content"]
+    redo = await plan(outlook, plan_store, result["receipt"])
+    assert event["@odata.etag"] != result["receipt"]["ops"][0]["etag_after"]
+    assert redo["outcome"] == "planned", redo
+    outlook.graph.seen.clear()
+    _note(event, "if x:\n    y", "if x:\ny")
+    event["@odata.etag"] = outlook.etag()
+    redo = await plan(outlook, plan_store, result["receipt"])
+    assert redo["outcome"] == "nothing_to_do", redo
+    assert by_hand(redo)[event["id"]]["reason"] == "changed_since"
+    assert writes(outlook) == []
+
+
+def _html(inner: str) -> dict:
+    """An event whose note is HTML, ``inner`` its body."""
+    return {"body": {"contentType": "html", "content": f"<html><body>{inner}</body></html>"}}
+
+
+def _text(content: str) -> dict:
+    """An event whose note is text."""
+    return {"body": {"contentType": "text", "content": content}}
+
+
+# Pairs a person can tell apart, each of which the first digest took as the same (the
+# live fix's security review, S1 and S2): each must change the digest.
+TOLD_APART = {
+    "place: address": (
+        {"location": {"displayName": "Room 1", "address": {"street": "A"}}},
+        {"location": {"displayName": "Room 1", "address": {"street": "B"}}},
+    ),
+    "place: coordinates": (
+        {"location": {"displayName": "Room 1", "coordinates": {"latitude": 1.0}}},
+        {"location": {"displayName": "Room 1", "coordinates": {"latitude": 2.0}}},
+    ),
+    "place: picked from suggestions": (
+        {"location": {"displayName": "Room 1", "uniqueId": "Room 1", "uniqueIdType": "private"}},
+        {
+            "location": {
+                "displayName": "Room 1",
+                "uniqueId": "b6f0",
+                "uniqueIdType": "locationStore",
+            }
+        },
+    ),
+    "places: one more": (
+        {"locations": [{"displayName": "Room 1"}]},
+        {"locations": [{"displayName": "Room 1"}, {"displayName": "Room 9"}]},
+    ),
+    "places: another order": (
+        {"locations": [{"displayName": "Room 1"}, {"displayName": "Room 9"}]},
+        {"locations": [{"displayName": "Room 9"}, {"displayName": "Room 1"}]},
+    ),
+    "html note: no-break spaces": (_html("a\u00a0\u00a0\u00a0b"), _html("a b")),
+    "html note: a no-break space for a space": (_html("a\u00a0b"), _html("a b")),
+    "html note: an ideographic space": (_html("a\u3000b"), _html("a b")),
+    "html note: an em space": (_html("a\u2003b"), _html("a b")),
+    "html note: pre indentation": (_html("<pre>if x:\n    y</pre>"), _html("<pre>if x:\ny</pre>")),
+    "html note: pre line breaks": (_html("<pre>a\n\nb</pre>"), _html("<pre>a\nb</pre>")),
+    "html note: pre with attributes": (
+        _html('<PRE class="c">a  b</PRE>'),
+        _html('<PRE class="c">a b</PRE>'),
+    ),
+    "html note: pre left open": (_html("<pre>a\n    b"), _html("<pre>a\nb")),
+    "text note: line breaks": (_text("Call Bob\n\nBring forms"), _text("Call Bob Bring forms")),
+    "text note: spaces": (_text("a  b"), _text("a b")),
+    "text note: line endings": (_text("a\r\nb"), _text("a\nb")),
+    "text note: at its ends": (_text(" a\n"), _text("a")),
+}
+# Pairs only Graph's wrapping, HTML's own whitespace outside a <pre>, or JSON key order
+# tell apart: each must keep the digest, or Outlook's own save would count as an edit.
+KEPT = {
+    "html note: whitespace runs": (
+        _html("<p>Hi \t <b>there</b></p>\r\n\r\n<p>x</p>\f"),
+        _html("<p>Hi <b>there</b></p> <p>x</p>"),
+    ),
+    "html note: whitespace round a pre": (
+        _html("\r\n  <pre>a\n  b</pre>\r\n"),
+        _html("<pre>a\n  b</pre>"),
+    ),
+    "html note: the wrapper": (
+        {
+            "body": {
+                "contentType": "html",
+                "content": (
+                    '<html>\r\n<head>\r\n<meta http-equiv="Content-Type" content="text/html">'
+                    "\r\n</head>\r\n<body>\r\n<div>a</div>\r\n</body>\r\n</html>\r\n"
+                ),
+            }
+        },
+        {
+            "body": {
+                "contentType": "HTML",
+                "content": (
+                    '<html><head>\r\n<style type="text/css" style="display:none">\r\n<!--\r\n'
+                    'p {margin-top:0}\r\n-->\r\n</style></head>\r\n<body dir="ltr">\r\n'
+                    "<div>a</div>\r\n</body></html>"
+                ),
+            }
+        },
+    ),
+    "place: the order of its keys": (
+        {"location": {"displayName": "Room 1", "uniqueId": "Room 1"}},
+        {"location": {"uniqueId": "Room 1", "displayName": "Room 1"}},
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(TOLD_APART))
+def test_live_what_a_person_can_tell_apart_changes_the_digest(name):
+    before, after = TOLD_APART[name]
+    assert before.keys() == after.keys() <= set(schedule.CONTENT_FIELDS)
+    assert schedule.event_content(before) != schedule.event_content(after)
+
+
+@pytest.mark.parametrize("name", list(KEPT))
+def test_live_what_only_graph_or_html_tells_apart_keeps_the_digest(name):
+    before, after = KEPT[name]
+    assert before.keys() == after.keys() <= set(schedule.CONTENT_FIELDS)
+    assert json.dumps(before) != json.dumps(after)  # a real difference, key order included
+    assert schedule.event_content(before) == schedule.event_content(after)
 
 
 def test_live_the_content_compared_ignores_only_how_graph_wraps_a_note():
@@ -483,7 +642,7 @@ def test_live_the_content_compared_ignores_only_how_graph_wraps_a_note():
     }
     same = {
         **row,
-        "location": {"displayName": "Room 1", "uniqueId": "Room 1"},
+        "location": {"locationType": "default", "displayName": "Room 1"},
         "body": {
             "contentType": "HTML",
             "content": (
@@ -501,6 +660,7 @@ def test_live_the_content_compared_ignores_only_how_graph_wraps_a_note():
         {**row, "body": {"contentType": "html", "content": "<p>Hi <i>there</i></p>"}},
         {**row, "body": {"contentType": "text", "content": "<p>Hi <b>there</b></p>"}},
         {**row, "location": {"displayName": "Room 2"}},
+        {**row, "location": {"displayName": "Room 1", "uniqueId": "Room 1"}},
         {**row, "subject": "dentist"},
         {**row, "categories": []},
     ):

@@ -42,7 +42,7 @@ event again: gone, edited since (its etag), or attendees added (or not given) re
 the plan; one already as planned is ``already_so``; otherwise one PATCH with
 ``If-Match``. The receipt records what undo needs: the created event and its etag, or the
 fields changed as they were, in the event's own zone, the note in its own format, and a
-digest of what a person can change as the PATCH left it (``event_content``), so undo
+digest of what undo compares, as the PATCH left it (``event_content``), so undo
 can tell Outlook.com's own later save of the event from an edit (live fix of #299).
 """
 
@@ -997,12 +997,16 @@ def note_of(live: Mapping[str, Any]) -> tuple[str, str]:
 
 NOTE_TYPES = ("text", "html")
 
-# Everything a person can change on an event of their own with no attendees, as Graph
-# names it: what undo compares when an event's etag has moved on from the one a change
-# left (live fix of #299). Outlook.com saves an event again by itself shortly after its
-# note changes, which moves the etag and changes nothing here. Every field undo writes
-# back is in it. Server-kept fields (`lastModifiedDateTime`, `changeKey`, `bodyPreview`,
-# a resolved place's address) are not: they move without anyone editing.
+# What undo compares of an event of their own with no attendees, as Graph names it,
+# when its etag has moved on from the one a change left (live fix of #299). Outlook.com
+# saves an event again by itself shortly after its note changes, which moves the etag
+# and changes nothing here. In it: every field undo writes back, the place whole
+# (`location` and `locations`: its address, coordinates and ids too, so a place picked
+# or corrected under the same name is an edit), and more a person can change
+# (importance, reminder, recurrence and the rest). Not in it: what the server keeps
+# (`lastModifiedDateTime`, `changeKey`, `bodyPreview`), and what undo never writes, so
+# never writes over (a second file while `hasAttachments` stays true, the online
+# meeting's link, `hideAttendees`, the calendar, extended properties).
 CONTENT_FIELDS = (
     "subject",
     "body",
@@ -1012,6 +1016,7 @@ CONTENT_FIELDS = (
     "originalEndTimeZone",
     "isAllDay",
     "location",
+    "locations",
     "showAs",
     "categories",
     "importance",
@@ -1035,36 +1040,56 @@ _NOTE_WRAPPER = re.compile(
     r"<!--.*?-->|<!doctype[^>]*>|<head\b.*?</head\s*>|</?(?:html|head|body)\b[^>]*>|<meta\b[^>]*>",
     re.IGNORECASE | re.DOTALL,
 )
+# HTML's own whitespace (space, tab, line feed, form feed, carriage return), which a
+# browser shows as one space outside a <pre>. Not str.split()'s: a no-break space, an
+# ideographic space and the other Unicode spaces are text, shown as they are.
+_HTML_SPACE = re.compile(r"[ \t\n\f\r]+")
+# A <pre> block, whose whitespace is shown as it is: up to its end tag, or to the end of
+# the note when it has none, as a browser reads it.
+_PRE = re.compile(r"(<pre\b.*?(?:</pre\s*>|\Z))", re.IGNORECASE | re.DOTALL)
 
 
 def _note_compared(value: object) -> list:
-    """A note as undo compares it: its format, and its content without the wrapper Graph
-    puts round an HTML note (``_NOTE_WRAPPER``), every run of whitespace taken as one
-    space. Every word and every tag inside the body still counts: a word, a link or a
-    bold changed is an edit."""
+    """A note as undo compares it: its format, and its content as a person sees it.
+
+    - an HTML note without the wrapper Graph puts round it (``_NOTE_WRAPPER``), and
+      outside a ``<pre>`` each run of HTML's own whitespace taken as one space
+      (``_HTML_SPACE``). Every word, tag and other character still counts, a no-break
+      space included, and so does every character inside a ``<pre>``;
+    - a text note exactly as given: its line breaks and spaces are what it shows.
+
+    Review of the live fix of #299 (S2): the first form took every Unicode space as
+    whitespace, in text notes and ``<pre>`` blocks too, so those edits went unseen."""
     note = value if isinstance(value, Mapping) else {}
     kind = note.get("contentType")
     kind = kind.lower() if isinstance(kind, str) else None
     content = note.get("content") if isinstance(note.get("content"), str) else ""
     if kind == "html":
-        content = _NOTE_WRAPPER.sub(" ", content)
-    return [kind, " ".join(content.split())]
+        parts = _PRE.split(_NOTE_WRAPPER.sub(" ", content))
+        # split() with one group: the <pre> blocks are the odd parts, kept as they are.
+        content = "".join(
+            part if n % 2 else _HTML_SPACE.sub(" ", part) for n, part in enumerate(parts)
+        ).strip(" ")
+    return [kind, content]
+
+
+def compared_content(row: Mapping[str, Any]) -> dict[str, Any]:
+    """What ``event_content`` digests: each of ``CONTENT_FIELDS`` as Graph gave it, the
+    note as ``_note_compared`` takes it. A field Graph left out counts as null, so a read
+    that didn't ask for one never matches a reply that held it. The place is compared
+    whole, ``locations`` in Graph's order; its keys' order doesn't count, as JSON's
+    doesn't (``sort_keys``), and nothing else of it is normalised."""
+    return {
+        name: _note_compared(row.get(name)) if name == "body" else row.get(name)
+        for name in CONTENT_FIELDS
+    }
 
 
 def event_content(row: Mapping[str, Any]) -> str:
-    """A digest of what a person can change on an event (``CONTENT_FIELDS``), as Graph
-    gave it: base64url SHA-256, 43 characters. A place counts by its name, and a note as
-    ``_note_compared`` takes it; the rest as given. A field Graph left out counts as
-    null, so a read that didn't ask for one never matches a reply that held it."""
-    seen: dict[str, Any] = {}
-    for name in CONTENT_FIELDS:
-        value = row.get(name)
-        if name == "body":
-            value = _note_compared(value)
-        elif name == "location" and isinstance(value, Mapping):
-            value = value.get("displayName")
-        seen[name] = value
-    text = json.dumps(seen, sort_keys=True, ensure_ascii=False, default=repr)
+    """A digest of what undo compares of an event (``compared_content``): base64url
+    SHA-256, 43 characters."""
+    text = json.dumps(compared_content(row), sort_keys=True, ensure_ascii=False, default=repr)
+    # Unkeyed: the receipt's seal covers it, and whoever holds the receipt can read the event.
     digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
     return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
@@ -1194,7 +1219,7 @@ async def _update(
 
     def after(reply: Mapping[str, Any]) -> list[dict]:
         # The reply is the whole event as the PATCH left it: its etag, and the digest
-        # of what a person can change, for when Outlook saves it again (live fix).
+        # of what undo compares, for when Outlook saves it again (live fix).
         etag = private.etag(reply.get("@odata.etag"))
         if not etag:
             return []

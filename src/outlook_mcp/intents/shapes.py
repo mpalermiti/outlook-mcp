@@ -199,7 +199,7 @@ _LOCAL_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}")
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _ETAG_RE = re.compile(r'W/"[A-Za-z0-9+/=_-]{1,512}"')
 _MARKER_RE = re.compile(r"[A-Za-z0-9_-]{22}:[0-9]{1,3}")
-# What a person can change on an event, as a change left it: base64url SHA-256, unpadded
+# What undo compares of an event, as a change left it: base64url SHA-256, unpadded
 # (`schedule.event_content`; live fix of #299).
 _DIGEST_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 

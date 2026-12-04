@@ -255,7 +255,7 @@ def updated(
 ) -> dict:
     """Something changed in place; ``was`` holds only the restorable fields (§6.2.1).
 
-    ``content_after``, an event's alone: the digest of what a person can change on it as
+    ``content_after``, an event's alone: the digest of what undo compares of it as
     the change left it (``schedule.event_content`` of the write's reply), which tells
     Outlook.com's own later save of the event from an edit (live fix of #299). It comes
     with the reply, so the op is sized here with room for it.

@@ -27,8 +27,8 @@ or a ``$ref``. All of that happens before any request.
   is reported (``failed``, ``changed_since``) and left as it is. For an event change
   alone, a moved etag on its own is not a change (live fix of #299): Outlook.com saves an
   event again by itself shortly after its note changes, so one whose etag moved while
-  everything a person can change is as the change left it (``only_resaved``) is still
-  reversed;
+  everything undo compares (``schedule.CONTENT_FIELDS``) is as the change left it
+  (``only_resaved``) is still reversed;
 - an item Graph gave no version for (no etag to check): ``no_version``;
 - an **event that would email anyone**: one that now has attendees, or sits on someone
   else's calendar, decided from a live read, never from the receipt (``would_notify``).
@@ -391,9 +391,10 @@ def only_resaved(rev: Mapping[str, Any], body: Mapping[str, Any]) -> bool:
 
     True only for a ``patch_event`` whose receipt kept what the change left
     (``expect.content``, the digest of its reply), read with a version to write against
-    (undo's PATCH sends ``If-Match`` with it), and with everything a person can change
-    (``schedule.CONTENT_FIELDS``) as the change left it. Any edit of those is
-    ``changed_since``, and so is a moved etag on anything else, a created event included."""
+    (undo's PATCH sends ``If-Match`` with it), and with everything undo compares
+    (``schedule.CONTENT_FIELDS``: each field it writes back, the place whole, the note as
+    a person sees it) as the change left it. Any edit of those is ``changed_since``, and
+    so is a moved etag on anything else, a created event included."""
     content = (rev.get("expect") or {}).get("content")
     return (
         rev["op"] == "patch_event"

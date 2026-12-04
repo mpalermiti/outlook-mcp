@@ -396,6 +396,30 @@ def _inner(note: dict) -> str:
     return '<div class="PlainText">' + escaped.replace("\n", "<br>\r\n") + "</div>"
 
 
+def _place(row: dict) -> None:
+    """A place written by its name alone, as Graph gives it back: free text in
+    ``location`` and the same one in ``locations``, as Graph's own examples show; no
+    place is an empty one and no ``locations``."""
+    name = (row.get("location") or {}).get("displayName") or ""
+    if not name:
+        row["location"] = {
+            "displayName": "",
+            "locationType": "default",
+            "uniqueIdType": "unknown",
+            "address": {},
+            "coordinates": {},
+        }
+        row["locations"] = []
+        return
+    place = {
+        "displayName": name,
+        "locationType": "default",
+        "uniqueId": name,
+        "uniqueIdType": "private",
+    }
+    row["location"], row["locations"] = place, [dict(place)]
+
+
 @dataclass
 class OutlookComBox(OwnBox):
     """OwnBox with three things Outlook.com does, found live (#299):
@@ -407,6 +431,8 @@ class OutlookComBox(OwnBox):
       wrapped differently, and nothing a person can see changes (``resaves``);
     - a read answers its ``$select`` alone (with ``id`` and ``@odata.etag``), as Graph
       does, while a write's reply is the whole event.
+
+    A place comes back as Graph's whole place, ``locations`` too (``_place``).
     """
 
     resaves: bool = True
@@ -417,6 +443,7 @@ class OutlookComBox(OwnBox):
         row.update({k: (list(v) if isinstance(v, list) else v) for k, v in _GRAPH_DEFAULTS.items()})
         row["body"] = {"contentType": "html", "content": _REPLY_HTML.format(inner="")}
         row["lastModifiedDateTime"] = "2026-12-03T16:00:00Z"
+        _place(row)
         return row
 
     def resave(self, event_id: str) -> None:
@@ -443,6 +470,8 @@ class OutlookComBox(OwnBox):
         return {k: v for k, v in shown.items() if k in {"id", "@odata.etag", *wanted}}
 
     def _written(self, row: dict, seen) -> None:
+        if "location" in (seen.body or {}):
+            _place(row)
         if "body" in (seen.body or {}):
             row["body"] = {
                 "contentType": "html",

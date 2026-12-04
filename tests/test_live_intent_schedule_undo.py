@@ -21,7 +21,8 @@ tools *send*. These assert what Graph *does* with it:
     rather than adding a second; undoing the change puts the time, place and note back,
     the note in the format Graph held it in (review of #299, R4), though Outlook.com
     has saved the event again by itself since (its etag moved on, nothing else: the
-    live fix of #299, whose observation the run's warnings give); after that, undoing
+    live fix of #299, whose observation the run's warnings give, with what of the note
+    and place differed between the change's reply and undo's read); after that, undoing
     the create is left out as changed since;
   - a tidy move of messages the test made, undone: the folder they go back to is read
     again (review of #299, R1) and they go back to it;
@@ -36,6 +37,7 @@ removed in a ``finally``.
 from __future__ import annotations
 
 import asyncio
+import copy
 import secrets
 import warnings
 from datetime import datetime, timezone
@@ -208,16 +210,52 @@ async def _note(client, event_id: str) -> str:
     return (row.get("body") or {}).get("content") or ""
 
 
-def _observe_resave(event: dict | None, update: dict) -> None:
+@pytest.fixture
+def compared(monkeypatch) -> list[tuple[dict, dict]]:
+    """Each event ``schedule.event_content`` digests, as (the row Graph gave, what was
+    compared of it): the change's PATCH reply, then undo's read when the etag had moved
+    (live fix of #299). What the two held is the evidence for the comparison."""
+    seen: list[tuple[dict, dict]] = []
+    real = schedule.compared_content
+
+    def recording(row):
+        out = real(row)
+        seen.append((copy.deepcopy(dict(row)), copy.deepcopy(out)))
+        return out
+
+    monkeypatch.setattr(schedule, "compared_content", recording)
+    return seen
+
+
+def _differences(reply: tuple[dict, dict] | None, read: tuple[dict, dict] | None) -> dict:
+    """What undo compared and found different between the change's reply and its read,
+    each as (reply, read)."""
+    if reply is None or read is None:
+        return {}
+    return {k: (reply[1][k], read[1][k]) for k in reply[1] if reply[1][k] != read[1].get(k)}
+
+
+def _observe_resave(
+    event: dict | None,
+    update: dict,
+    reply: tuple[dict, dict] | None,
+    read: tuple[dict, dict] | None,
+) -> None:
     """Say in the run's warnings whether Outlook.com had saved the changed event again
-    by itself before undo read it (its etag moved on from the change's reply): the
-    evidence for the live fix of #299, which a pass alone doesn't show."""
+    by itself before undo read it (its etag moved on from the change's reply), what of
+    the note and place it changed as Graph gave them, and what of it undo's comparison
+    saw: the evidence for the live fix of #299 and its review (S1, S2), which a pass
+    alone doesn't show."""
     moved = (event or {}).get("@odata.etag") != update["etag_after"]
-    warnings.warn(
-        "live observation (#299 live fix): the changed event's etag "
-        f"{'had moved on' if moved else 'had not moved'} when undo read it",
-        stacklevel=2,
-    )
+    said = f"the changed event's etag {'had moved on' if moved else 'had not moved'}"
+    if reply is not None and read is not None:
+        raw = [f for f in ("body", "location", "locations") if reply[0].get(f) != read[0].get(f)]
+        said += (
+            "; between the change's reply and undo's read, as Graph gave them, of body, "
+            f"location and locations: {', '.join(raw) or 'none'} differed; as undo "
+            f"compares them: {', '.join(_differences(reply, read)) or 'nothing'} differed"
+        )
+    warnings.warn(f"live observation (#299 live fix): {said}", stacklevel=2)
 
 
 async def _purge_event(client, event_id: str) -> None:
@@ -319,7 +357,7 @@ async def test_an_event_is_scheduled_read_back_and_undone(client, live_write_con
 @pytest.mark.live_write
 @pytest.mark.asyncio
 async def test_a_keyed_event_is_changed_not_doubled_and_the_change_undone(
-    client, live_write_config, me
+    client, live_write_config, me, compared
 ):
     key = f"livewrite:{secrets.token_hex(4)}"
     made: set[str] = set()
@@ -356,7 +394,9 @@ async def test_a_keyed_event_is_changed_not_doubled_and_the_change_undone(
             second,
         )
         assert second["plan"]["items"][0]["existing"]["id"] == op["id"], second
+        compared.clear()
         changed = await _carry(client, plan_store, second, me)
+        reply = compared[0] if compared else None
         assert changed["outcome"] == "carried_out", changed
         (update,) = _ops(changed["receipt"], me)
         assert update["op"] == "updated" and update["id"] == op["id"], update
@@ -377,9 +417,12 @@ async def test_a_keyed_event_is_changed_not_doubled_and_the_change_undone(
         # Undo the change: the time, place and note go back. Live, Outlook.com saves an
         # event again by itself shortly after its note changes: the etag the change's
         # reply gave is gone, with nothing a person can see changed (live fix of #299).
+        compared.clear()
         undone = await _plan_undo(client, plan_store, me, changed["receipt"])
-        _observe_resave(await _event_or_none(client, op["id"]), update)
-        assert undone["outcome"] == "planned", undone
+        read = compared[0] if compared else None
+        _observe_resave(await _event_or_none(client, op["id"]), update, reply, read)
+        # Failing, it shows what undo compared and found different (review of the live fix).
+        assert undone["outcome"] == "planned", (undone, _differences(reply, read))
         assert undone["plan"]["says"] == [
             undo.slot_line("Put back your event ", title, " as it was", width=undo.PROMPT_WIDTH)
         ], undone
