@@ -138,6 +138,10 @@ class GraphAPIError(OutlookMCPError):
     sites). Pass ``action=<string>`` (or ``action=None`` explicitly to
     suppress) when constructing from ``wrap_graph_error`` — the wrapper
     selects a richer hint from a (status_code, error_code) table.
+
+    ``inner_code`` is the error body's inner error code, when the raw paths
+    read one (``wrap_http_status_error``, the intents' ``sub_error``): To Do
+    names a task its list doesn't hold only there, under a plain 400.
     """
 
     _SENTINEL = object()
@@ -148,6 +152,8 @@ class GraphAPIError(OutlookMCPError):
         error_code: str,
         message: str,
         action: str | None | object = _SENTINEL,
+        *,
+        inner_code: str | None = None,
     ):
         if action is GraphAPIError._SENTINEL:
             # Legacy behavior: derive action from status_code only.
@@ -163,6 +169,21 @@ class GraphAPIError(OutlookMCPError):
         )
         self.status_code = status_code
         self.error_code = error_code
+        self.inner_code = inner_code
+
+
+def inner_error_code(error: Any) -> str | None:
+    """The inner error code in a Graph error body's ``error`` object, or ``None``.
+
+    To Do spells the key ``innerError``, Exchange ``innererror``; both are read.
+    """
+    if not isinstance(error, dict):
+        return None
+    for key in ("innerError", "innererror"):
+        inner = error.get(key)
+        if isinstance(inner, dict) and isinstance(inner.get("code"), str) and inner["code"]:
+            return inner["code"]
+    return None
 
 
 class UnencryptedTokenCacheError(OutlookMCPError):
@@ -800,7 +821,11 @@ def wrap_http_status_error(exc: Exception) -> GraphAPIError:
     error_code = error_code or "UnknownError"
     message = message or f"Graph API error (status {status_code})"
     return GraphAPIError(
-        status_code, error_code, message, action=_lookup_hint(status_code, error_code)
+        status_code,
+        error_code,
+        message,
+        action=_lookup_hint(status_code, error_code),
+        inner_code=inner_error_code(error),
     )
 
 

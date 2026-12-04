@@ -27,6 +27,19 @@ TASK_LIST = "AAMkListTasks"
 _PROPERTY = re.compile(r"ep/id eq '([^']+)' and ep/value eq '((?:[^']|'')*)'")
 
 
+def task_not_in_list() -> tuple[int, dict]:
+    """What To Do answers a GET of a task its list doesn't hold, a deleted one included:
+    a 400 that names it in the inner code, not a 404 (live, 7a step 5, P-B4; evals
+    ``probes/p41_if_match_a.results.md``)."""
+    return 400, {
+        "error": {
+            "code": "invalidRequest",
+            "message": "Parent folder specified does not contain a Task with given Id",
+            "innerError": {"code": "ParentFolderDoesNotContainTaskWithGivenId"},
+        }
+    }
+
+
 def utc(minutes: float) -> str:
     """A Graph UTC wall time, ``minutes`` after NOW."""
     return (NOW + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%S.0000000")
@@ -309,6 +322,8 @@ class OwnBox(TidyMailbox):
     # Contacts and tasks
 
     def _get_contact(self, seen, match):
+        if failed := self._failing(seen):
+            return failed
         row = self.contacts.get(match.group(1))
         return dict(row) if row else error(404, "ErrorItemNotFound")
 
@@ -334,8 +349,10 @@ class OwnBox(TidyMailbox):
         return 204, None
 
     def _get_task(self, seen, match):
+        if failed := self._failing(seen):
+            return failed
         row = self.tasks.get(match.group(2))
-        return dict(row) if row and match.group(1) == TASK_LIST else error(404, "ErrorItemNotFound")
+        return dict(row) if row and match.group(1) == TASK_LIST else task_not_in_list()
 
     def _delete_task(self, seen, match):
         self.writes.append(seen)

@@ -18,10 +18,16 @@ from __future__ import annotations
 
 import json
 
+import httpx
 import pytest
 
 from outlook_mcp.config import Config
-from outlook_mcp.errors import PlanRefusedError, ReceiptError
+from outlook_mcp.errors import (
+    GraphAPIError,
+    PlanRefusedError,
+    ReceiptError,
+    wrap_http_status_error,
+)
 from outlook_mcp.intents import (
     act,
     ids,
@@ -43,7 +49,13 @@ from outlook_mcp.permissions import (
     CATEGORY_MAIL_TRIAGE,
     CATEGORY_TODO_WRITE,
 )
-from tests.intent_schedule_fakes import TASK_LIST, OutlookComBox, OwnBox, utc
+from tests.intent_schedule_fakes import (
+    TASK_LIST,
+    OutlookComBox,
+    OwnBox,
+    task_not_in_list,
+    utc,
+)
 from tests.intent_tidy_fakes import ACCOUNT, ARCHIVE, DELETED, INBOX, NOW, ZONE, message
 
 CARRY_OUT = "outlook_carry_out"
@@ -998,3 +1010,128 @@ async def test_the_delete_path_removes_only_an_event_contact_or_task(box):
     (sent,) = writes(box)
     assert sent.method == "DELETE" and sent.headers["if-match"] == contact["@odata.etag"]
     assert budget.spent == 1 and box.contacts == {}
+
+
+# ── A task deleted since (7a step 5, P-B4) ────────────────────────────────
+# To Do answers a GET of a deleted task with a 400 whose inner code names it, not a 404
+# (evals `probes/p41_if_match_a.results.md`). On a task read, that code and only that
+# code is gone, as a 404 is; any other 400 still raises, and so does that code elsewhere.
+
+TASK_GONE = "ParentFolderDoesNotContainTaskWithGivenId"
+
+
+def task_rev(task: dict) -> dict:
+    return {"id": task["id"], "kind": "task", "parent": TASK_LIST}
+
+
+async def read(box, revs: list[dict]) -> list[undo.Live]:
+    budget = transport.RequestBudget(10)
+    async with transport.IntentGraph(box.graph.graph_client().credential, budget) as graph:
+        return await undo.read_items(graph, revs)
+
+
+def test_a_graph_error_keeps_to_dos_inner_code_on_both_read_paths():
+    """A lone GET's reply and a ``$batch`` sub-response both carry the inner code."""
+    status, body = task_not_in_list()
+    request = httpx.Request("GET", "https://graph.microsoft.com/v1.0/me/todo/lists/L/tasks/T")
+    response = httpx.Response(status, json=body, request=request)
+    lone = wrap_http_status_error(httpx.HTTPStatusError("400", request=request, response=response))
+    batched = transport.sub_error({"id": "1", "status": status, "body": body})
+    for error in (lone, batched):
+        assert (error.status_code, error.error_code, error.inner_code) == (
+            400,
+            "invalidRequest",
+            TASK_GONE,
+        )
+    # Exchange spells the key `innererror`; read the same.
+    other = {"error": {"code": "x", "message": "m", "innererror": {"code": "Inner"}}}
+    assert transport.sub_error({"status": 400, "body": other}).inner_code == "Inner"
+    bare = transport.sub_error({"status": 400, "body": {"error": {"code": "invalidRequest"}}})
+    assert bare.inner_code is None
+
+
+@pytest.mark.parametrize(
+    ("status", "inner", "task", "gone"),
+    [
+        (404, None, False, True),
+        (404, None, True, True),
+        (400, TASK_GONE, True, True),
+        (400, TASK_GONE, False, False),  # only on a task read
+        (400, None, True, False),  # a bare 400
+        (400, "InvalidTaskId", True, False),
+        (400, TASK_GONE.lower(), True, False),  # that exact code
+        (403, TASK_GONE, True, False),
+        (500, TASK_GONE, True, False),
+    ],
+)
+def test_only_a_404_or_to_dos_own_400_on_a_task_read_is_not_found(status, inner, task, gone):
+    error = GraphAPIError(status, "invalidRequest", "refused", inner_code=inner)
+    assert transport.not_found(error, task=task) is gone
+
+
+async def test_a_task_deleted_since_reads_as_gone_alone_and_in_a_batch(box):
+    kept, deleted = box.task(1), box.task(2, title="Call Sam")
+    del box.tasks[deleted["id"]]
+    (alone,) = await read(box, [task_rev(deleted)])
+    assert alone.body is None
+    both = await read(box, [task_rev(kept), task_rev(deleted)])
+    assert both[0].body["id"] == kept["id"] and both[1].body is None
+    assert [s.in_batch for s in box.graph.operations][-2:] == [True, True]
+
+
+@pytest.mark.parametrize("inner", [None, "InvalidTaskId"])
+async def test_any_other_400_on_a_task_read_still_raises(box, inner):
+    task = box.task(1)
+    refusal = {"code": "invalidRequest", "message": "refused"}
+    if inner:
+        refusal["innerError"] = {"code": inner}
+    box.fail[("GET", f"/me/todo/lists/{TASK_LIST}/tasks/{task['id']}")] = (400, {"error": refusal})
+    with pytest.raises(GraphAPIError) as info:
+        await read(box, [task_rev(task)])
+    assert info.value.status_code == 400 and info.value.inner_code == inner
+
+
+async def test_to_dos_inner_code_on_a_contact_read_still_raises(box):
+    contact = box.contact(1)
+    box.fail[("GET", f"/me/contacts/{contact['id']}")] = task_not_in_list()
+    with pytest.raises(GraphAPIError):
+        await read(box, [{"id": contact["id"], "kind": "contact", "set": {}}])
+
+
+async def test_an_undo_plan_leaves_out_a_task_deleted_since_as_gone(box, plan_store):
+    deleted, kept = box.task(1, title="Send the invoice"), box.task(2, title="Call Sam")
+    receipt = sealed(
+        "outlook_capture_task",
+        [
+            receipts.created("task", t["id"], parent=TASK_LIST, etag_after=t["@odata.etag"])
+            for t in (deleted, kept)
+        ],
+    )
+    del box.tasks[deleted["id"]]  # deleted in To Do since the capture
+    env = await plan(box, plan_store, receipt)
+    assert env["plan"]["says"] == [
+        "Can't be undone: delete the task «Call Sam»",
+        "Left out: 1 gone",
+    ]
+    assert by_hand(env)[deleted["id"]]["reason"] == "gone"
+    assert env["understood"]["left_out"] == {"gone": 1}
+    assert env["understood"]["by_hand"] == {"gone": "It no longer exists."}
+    assert [i["id"] for i in stored_plan(plan_store, env)["items"]] == [kept["id"]]
+
+
+async def test_a_task_deleted_after_the_plan_is_gone_at_carry_out(box, plan_store):
+    first, second = box.task(1, title="Send the invoice"), box.task(2, title="Call Sam")
+    receipt = sealed(
+        "outlook_capture_task",
+        [
+            receipts.created("task", t["id"], parent=TASK_LIST, etag_after=t["@odata.etag"])
+            for t in (first, second)
+        ],
+    )
+    env = await plan(box, plan_store, receipt)
+    del box.tasks[second["id"]]  # deleted between the plan and its carry-out
+    result = await carry(box, plan_store, env)
+    statuses = {i["ref"]: (i["status"], i["code"]) for i in result["items"]}
+    assert statuses == {first["id"]: ("done", None), second["id"]: ("gone", "not_found")}
+    (delete,) = writes(box)
+    assert delete.path == f"/me/todo/lists/{TASK_LIST}/tasks/{first['id']}"
