@@ -17,7 +17,7 @@ import json
 import pytest
 
 from outlook_mcp.config import Config
-from outlook_mcp.errors import AuthRequiredError, PlanRefusedError
+from outlook_mcp.errors import AuthRequiredError, GraphAPIError, PlanRefusedError
 from outlook_mcp.intents import act, ids, plans, receipts, schedule, store, transport
 from outlook_mcp.intents.ids import IdFamily
 from outlook_mcp.intents.says import PROMPT_WIDTH, display_width
@@ -296,6 +296,128 @@ async def test_a_key_on_two_events_or_a_series_is_refused(box, plan_store):
     with pytest.raises(ValueError, match="organize"):
         await plan(box, plan_store, key="booking:THEIRS")
     assert len(plan_store) == 0
+
+
+SLOT = 24 * 60 + 6 * 60  # 2026-12-04T23:00Z, the plan's default 15:00 to 16:00 local
+
+
+@pytest.mark.parametrize("start", [SLOT + 15, SLOT - 60], ids=["overlapping", "ends_at_start"])
+async def test_a_key_that_is_the_id_of_an_event_the_view_gave_is_refused(box, plan_store, start):
+    """7a eval, B032: the agent found the dentist with outlook_find, then passed its id as
+    key to move it. No event carries that key, so the plan added a second dentist. The id
+    of an event the calendar view already gave needs no further read."""
+    old = box.event(1, subject="Dentist", start=start, minutes=60)
+    with pytest.raises(ValueError, match="not an event id") as refused:
+        await plan(box, plan_store, key=old["id"])
+    assert "move it in Outlook" in str(refused.value)
+    assert len(plan_store) == 0 and writes(box) == []
+    assert not [s for s in box.graph.operations if s.path == f"/me/events/{old['id']}"]
+
+
+async def test_a_key_that_is_the_id_of_an_event_elsewhere_is_read_once_and_refused(box, plan_store):
+    old = box.event(1, subject="Dentist", start=24 * 60, minutes=60)  # that morning
+    env = None
+    with pytest.raises(ValueError, match="not an event id"):
+        env = await plan(box, plan_store, key=old["id"])
+    assert env is None and len(plan_store) == 0
+    (read,) = [s for s in box.graph.operations if s.path == f"/me/events/{old['id']}"]
+    assert read.method == "GET" and read.params == {"$select": "id"}
+
+
+@pytest.mark.parametrize("status", [404, 400])
+async def test_a_new_key_that_could_be_an_id_is_read_once_then_booked(box, plan_store, status):
+    """A key a person chose resolves as an event only if it is one: Graph's 404 (no such
+    event) or 400 (not an id at all) leaves the plan a create carrying the key."""
+    box.fail[("GET", "/me/events/QX7R4M")] = (
+        (400, {"error": {"code": "ErrorInvalidIdMalformed", "message": "Id is malformed."}})
+        if status == 400
+        else (404, {"error": {"code": "ErrorItemNotFound", "message": "Not found."}})
+    )
+    env = await plan(box, plan_store, key="QX7R4M")
+    assert env["outcome"] == "planned"
+    item = env["plan"]["items"][0]
+    assert item["op"] == "create" and item["fields"]["key"] == "QX7R4M"
+    assert [s.path for s in box.graph.operations if s.path.startswith("/me/events/")] == [
+        "/me/events/QX7R4M"
+    ]
+    assert env["graph_requests"] == 3  # the key's events, the view, the key as an id
+
+
+async def test_a_key_that_cant_be_an_id_is_never_read_as_one(box, plan_store):
+    env = await plan(box, plan_store, key="booking:ABC123")
+    assert env["plan"]["items"][0]["op"] == "create"
+    assert not [s for s in box.graph.operations if s.path.startswith("/me/events/")]
+    assert env["graph_requests"] == 2
+
+
+async def test_any_other_failure_reading_the_key_as_an_id_fails_the_plan(box, plan_store):
+    box.fail[("GET", "/me/events/QX7R4M")] = (403, {"error": {"code": "x", "message": "y"}})
+    with pytest.raises(GraphAPIError):
+        await plan(box, plan_store, key="QX7R4M")
+    assert len(plan_store) == 0
+
+
+async def test_a_long_event_id_as_key_gets_the_not_an_id_refusal_unread(box, plan_store):
+    """An event id longer than a key can be (many Outlook.com ids are) fails the key's
+    format check. "Invalid event key" alone invites dropping the key and booking again,
+    which adds the duplicate B032 found, so it gets the same plain refusal, with no read."""
+    long_id = "AAMkAGI2" + "x" * 140 + "=="
+    with pytest.raises(ValueError, match="not an event id") as refused:
+        await plan(box, plan_store, key=long_id)
+    assert "move it in Outlook" in str(refused.value)
+    assert len(plan_store) == 0 and box.graph.operations == []
+
+
+@pytest.mark.parametrize("key", ["AAMkAGI2ZTk1=", "AAMk+AGI2", "AAMk/AGI2"])
+async def test_a_short_id_shaped_key_a_key_cant_hold_gets_the_refusal(box, plan_store, key):
+    """Review of #302, S1: an event id of 128 characters or fewer with ``=``, ``+`` or
+    ``/`` fails as a key too, and gets the same plain refusal, with no read."""
+    with pytest.raises(ValueError, match="not an event id"):
+        await plan(box, plan_store, key=key)
+    assert len(plan_store) == 0 and box.graph.operations == []
+
+
+@pytest.mark.parametrize("key", ["has space", "booking#ABC"])
+async def test_a_malformed_key_that_cant_be_an_id_keeps_the_format_message(box, plan_store, key):
+    with pytest.raises(ValueError, match="Invalid event key"):
+        await plan(box, plan_store, key=key)
+
+
+async def test_a_400_that_is_not_a_malformed_id_fails_the_plan(box, plan_store):
+    """Review of #302, S2: only Graph's malformed-id 400 says "not an id"; any other 400
+    is a real failure, never a create."""
+    box.fail[("GET", "/me/events/QX7R4M")] = (
+        400,
+        {"error": {"code": "ErrorInvalidRequest", "message": "Bad request."}},
+    )
+    with pytest.raises(GraphAPIError):
+        await plan(box, plan_store, key="QX7R4M")
+    assert len(plan_store) == 0
+
+
+async def test_a_key_naming_a_route_not_an_event_is_booked(box, plan_store):
+    """Review of #302: a key such as ``delta`` reads a route, whose answer is a list, not
+    an event: that is no event's id, so the key books as usual."""
+    box.fail[("GET", "/me/events/delta")] = (200, {"value": [{"id": "x"}]})
+    env = await plan(box, plan_store, key="delta")
+    assert env["outcome"] == "planned"
+    assert env["plan"]["items"][0]["op"] == "create"
+
+
+async def test_back_to_back_events_are_not_conflicts(box, plan_store):
+    """7a eval, B032: Graph's view gave an event that ended as the new one started, and
+    the plan said "Overlaps 1 other event"; the two only touch."""
+    box.event(1, subject="Before", start=SLOT - 60, minutes=60)  # ends at the new start
+    box.event(2, subject="After", start=SLOT + 60, minutes=30)  # starts at the new end
+    env = await plan(box, plan_store)
+    assert env["plan"]["items"][0]["conflicts"] == []
+    assert not [line for line in env["plan"]["says"] if "verlaps" in line]
+    (section,) = [s for s in env["sections"] if s["name"] == "conflicts"]
+    assert section["items"] == []
+    box.event(3, subject="Gym", start=SLOT + 59, minutes=30)  # the new one's last minute
+    env = await plan(box, plan_store)
+    assert [c["id"] for c in env["plan"]["items"][0]["conflicts"]] == ["AAMkEvent003"]
+    assert env["plan"]["says"][-1] == "Overlaps 1 other event"
 
 
 async def test_a_keyed_event_already_as_planned_is_nothing_to_do(box, plan_store):

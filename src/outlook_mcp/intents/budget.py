@@ -39,7 +39,8 @@ CEILINGS = {
     # folder above them up to the top (up to 11 each), and one listing or a scan of 10.
     "outlook_tidy": 40,
     # schedule reads the calendar listing (a page or two) when a calendar is named, the
-    # event with the key, and the calendar view for overlaps: 5 at most, 10 with room.
+    # event with the key, the calendar view for overlaps and, when no event has the key,
+    # the key once as an event id (7a eval, B032): 6 at most, 10 with room.
     "outlook_schedule": 10,
     # undo reads each item a receipt names once, in `$batch`es (a sub-response that
     # doesn't confirm its id family is read again alone), an event's calendar, the

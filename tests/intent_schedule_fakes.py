@@ -247,6 +247,9 @@ class OwnBox(TidyMailbox):
         return page([self._shown(e) for e in rows[:top]])
 
     def _view(self, seen, match):
+        """The calendar view, with events that only touch the window too: Graph gave one
+        ending exactly at the window's start (7a eval, B032). The end is taken the same
+        way, which only leaves the plan more to filter."""
         cal = self._on(match)
         start = _parse(seen.params["startDateTime"])
         end = _parse(seen.params["endDateTime"])
@@ -254,8 +257,8 @@ class OwnBox(TidyMailbox):
             e
             for e in self.events.values()
             if e["_calendar"] == cal
-            and _parse(e["start"]["dateTime"]) < end
-            and _parse(e["end"]["dateTime"]) > start
+            and _parse(e["start"]["dateTime"]) <= end
+            and _parse(e["end"]["dateTime"]) >= start
         ]
         top = int(seen.params.get("$top") or 10)
         return page([self._shown(e) for e in rows[:top]])
@@ -280,6 +283,8 @@ class OwnBox(TidyMailbox):
         return 201, self._shown(row)
 
     def _get_event(self, seen, match):
+        if failed := self._failing(seen):
+            return failed
         row = self.events.get(match.group(1))
         return self._shown(row) if row else error(404, "ErrorItemNotFound")
 

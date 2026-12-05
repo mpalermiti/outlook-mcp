@@ -10,7 +10,12 @@ exactly the stored plan (``run_schedule``, below).
 - **update_by_key:** ``key`` is a booking reference kept on the event
   (``calendar_read``'s EventKey). When one event on that calendar carries it, the plan
   changes that event instead of adding a second: its title and times, and its place,
-  note and free/busy when given.
+  note and free/busy when given. A key no event carries that is an event's own id is
+  refused (7a eval, B032): planned as a create, it would add a second event, and an
+  event booked without a key can't be moved yet.
+
+**Overlaps** are events that really overlap the new time: one that only touches it,
+ending as it starts or starting as it ends, is no conflict (7a eval, B032).
 
 **What 7a carries out: your own events without attendees.** A plan with ``people``,
 one for a calendar someone else owns, or one that changes an event with attendees,
@@ -90,6 +95,7 @@ from outlook_mcp.validation import (
     has_control_characters,
     validate_email,
     validate_event_key,
+    validate_graph_id,
 )
 
 if TYPE_CHECKING:
@@ -665,9 +671,12 @@ async def _find_by_key(
 
 async def _conflicts(
     graph: IntentGraph, calendar_id: str | None, start: datetime, end: datetime, skip: str | None
-) -> list[dict]:
+) -> tuple[list[dict], set[str]]:
     """Busy, tentative or away events on the same calendar that overlap, up to 10: ids
-    and times for the plan, subjects (someone's words) for the answer only."""
+    and times for the plan, subjects (someone's words) for the answer only. The view also
+    gives an event that only touches the new one, ending as it starts (7a eval, B032):
+    that is no overlap, so it is left out. With them, the id of every event the view
+    gave, for ``_is_an_event_id``."""
     body = await graph.get(
         _view_path(calendar_id),
         {
@@ -677,9 +686,13 @@ async def _conflicts(
             "$top": CONFLICTS_MAX + 1,
         },
     )
-    found = []
+    found, seen = [], set()
     for row in body.get("value") or []:
-        if not isinstance(row, Mapping) or row.get("id") == skip:
+        if not isinstance(row, Mapping):
+            continue
+        if isinstance(row.get("id"), str):
+            seen.add(row["id"])
+        if row.get("id") == skip:
             continue
         if row.get("isCancelled") is True or row.get("showAs") == "free":
             continue
@@ -693,8 +706,60 @@ async def _conflicts(
             continue
         if first is None or last is None:
             continue
+        if shapes.check_utc(last["utc"]) <= start or shapes.check_utc(first["utc"]) >= end:
+            continue
         found.append({"id": event_id, "start": first, "end": last, "subject": row.get("subject")})
-    return found[:CONFLICTS_MAX]
+    return found[:CONFLICTS_MAX], seen
+
+
+ID_MALFORMED = "ErrorInvalidIdMalformed"
+KEY_IS_AN_EVENT_ID = (
+    "key is your own booking reference, not an event id. This version can't move an "
+    "existing event: move it in Outlook."
+)
+
+
+def _checked_key(key: object) -> str:
+    """The key, checked whole. One that fails as a key but could be a Graph id (longer
+    than a key can be, as many Outlook.com event ids are, or with ``=``, ``+`` or ``/``)
+    is an event's id: "Invalid event key" alone invites booking again without it, which
+    adds the duplicate B032 found, so it gets the plain refusal."""
+    try:
+        return validate_event_key(key)  # type: ignore[arg-type]
+    except ValueError:
+        if isinstance(key, str):
+            try:
+                validate_graph_id(key)
+            except ValueError:
+                pass
+            else:
+                raise ValueError(KEY_IS_AN_EVENT_ID) from None
+        raise
+
+
+async def _is_an_event_id(graph: IntentGraph, key: str, seen: set[str]) -> bool:
+    """Whether a key no event carries is an event's own id (7a eval, B032: an agent found
+    the event, passed its id as key to move it, and the plan added a second one). An id
+    the calendar view just gave answers at once. Otherwise a key that can be a Graph id is
+    read once as an event: a 404, or a 400 saying it is no id at all (``ID_MALFORMED``),
+    says it isn't one, and any other failure fails the plan, as any read does. A booking
+    key a person chose resolves only if it really is an event's id, and an answer that is
+    no single item (a key such as ``delta`` names a route) is no event."""
+    if key in seen:
+        return True
+    try:
+        validate_graph_id(key)
+    except ValueError:
+        return False
+    try:
+        body = await graph.get(f"/me/events/{quote(key, safe='')}", {"$select": "id"})
+    except GraphAPIError as error:
+        if error.status_code == 404 or (
+            error.status_code == 400 and error.error_code == ID_MALFORMED
+        ):
+            return False
+        raise
+    return isinstance(body, Mapping) and isinstance(body.get("id"), str) and "value" not in body
 
 
 def _already_so(existing_row: Mapping[str, Any], item: Mapping[str, Any]) -> bool:
@@ -800,7 +865,7 @@ async def plan_schedule(
     if show_as is not None and show_as not in SHOW_AS:
         raise ValueError(f"show_as is one of: {', '.join(SHOW_AS)}.")
     if key is not None:
-        key = validate_event_key(key.strip() if isinstance(key, str) else key)
+        key = _checked_key(key.strip() if isinstance(key, str) else key)
     addresses = _people(people)
     account = private.require_account(signed_in)
 
@@ -822,9 +887,11 @@ async def plan_schedule(
             existing_row = (
                 await _find_by_key(graph, calendar_id, key, note=note is not None) if key else None
             )
-            conflicts = await _conflicts(
+            conflicts, seen = await _conflicts(
                 graph, calendar_id, first, last, (existing_row or {}).get("id")
             )
+            if key and existing_row is None and await _is_an_event_id(graph, key, seen):
+                raise ValueError(KEY_IS_AN_EVENT_ID)
         except BudgetExhausted:
             raise ValueError(
                 f"Planning used up this call's {spent.limit} requests reading your calendars."
