@@ -92,6 +92,7 @@ from outlook_mcp.intents.shapes import Field
 from outlook_mcp.intents.transport import IntentGraph, counted
 from outlook_mcp.tools.calendar_read import EVENT_KEY_PROPERTY_ID
 from outlook_mcp.validation import (
+    EVENT_KEY_MAX,
     has_control_characters,
     validate_email,
     validate_event_key,
@@ -718,6 +719,23 @@ KEY_IS_AN_EVENT_ID = (
 )
 
 
+def _checked_key(key: object) -> str:
+    """The key, checked whole. One longer than a key can be that is Graph-id shaped (many
+    Outlook.com event ids are) is an event's id: "Invalid event key" alone invites booking
+    again without it, which adds the duplicate B032 found, so it gets the plain refusal."""
+    try:
+        return validate_event_key(key)  # type: ignore[arg-type]
+    except ValueError:
+        if isinstance(key, str) and len(key) > EVENT_KEY_MAX:
+            try:
+                validate_graph_id(key)
+            except ValueError:
+                pass
+            else:
+                raise ValueError(KEY_IS_AN_EVENT_ID) from None
+        raise
+
+
 async def _is_an_event_id(graph: IntentGraph, key: str, seen: set[str]) -> bool:
     """Whether a key no event carries is an event's own id (7a eval, B032: an agent found
     the event, passed its id as key to move it, and the plan added a second one). An id
@@ -843,7 +861,7 @@ async def plan_schedule(
     if show_as is not None and show_as not in SHOW_AS:
         raise ValueError(f"show_as is one of: {', '.join(SHOW_AS)}.")
     if key is not None:
-        key = validate_event_key(key.strip() if isinstance(key, str) else key)
+        key = _checked_key(key.strip() if isinstance(key, str) else key)
     addresses = _people(people)
     account = private.require_account(signed_in)
 

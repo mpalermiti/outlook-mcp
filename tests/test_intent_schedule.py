@@ -357,6 +357,23 @@ async def test_any_other_failure_reading_the_key_as_an_id_fails_the_plan(box, pl
     assert len(plan_store) == 0
 
 
+async def test_a_long_event_id_as_key_gets_the_not_an_id_refusal_unread(box, plan_store):
+    """An event id longer than a key can be (many Outlook.com ids are) fails the key's
+    format check. "Invalid event key" alone invites dropping the key and booking again,
+    which adds the duplicate B032 found, so it gets the same plain refusal, with no read."""
+    long_id = "AAMkAGI2" + "x" * 140 + "=="
+    with pytest.raises(ValueError, match="not an event id") as refused:
+        await plan(box, plan_store, key=long_id)
+    assert "move it in Outlook" in str(refused.value)
+    assert len(plan_store) == 0 and box.graph.operations == []
+
+
+@pytest.mark.parametrize("key", ["has space", "booking/ABC"])
+async def test_a_short_malformed_key_keeps_the_format_message(box, plan_store, key):
+    with pytest.raises(ValueError, match="Invalid event key"):
+        await plan(box, plan_store, key=key)
+
+
 async def test_back_to_back_events_are_not_conflicts(box, plan_store):
     """7a eval, B032: Graph's view gave an event that ended as the new one started, and
     the plan said "Overlaps 1 other event"; the two only touch."""

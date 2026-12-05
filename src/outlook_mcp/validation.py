@@ -65,7 +65,8 @@ _PHONE_RE = re.compile(r"^[0-9 ()+.\-]{1,30}$")
 # differently: no quote, space, slash, `+` (a space to some decoders) or `%`.
 # 128 is room for a typed booking reference ("flight:AB12CD:LHR-JFK") with
 # plenty to spare.
-_EVENT_KEY_RE = re.compile(r"^[A-Za-z0-9._:@\-]{1,128}$")
+EVENT_KEY_MAX = 128
+_EVENT_KEY_RE = re.compile(rf"^[A-Za-z0-9._:@\-]{{1,{EVENT_KEY_MAX}}}$")
 
 # What a header's quoted string carries as written: printable ASCII except `"`,
 # which would end it, and `\`, which escapes the next character (RFC 9110
