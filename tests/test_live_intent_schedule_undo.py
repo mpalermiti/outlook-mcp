@@ -152,6 +152,23 @@ class TestReads:
         assert env["graph_requests"] <= 10
         assert plan_store.state_of(env["plan_id"]) == "issued"
 
+    async def test_a_new_key_that_could_be_an_id_is_read_as_one_then_booked(self, client, me):
+        """A key no event carries, with nothing a Graph id can't hold, is read once as an
+        event (7a eval, B032). Graph must answer that read with a 404 or a 400, which the
+        plan takes as "not an event id": a create carrying the key."""
+        plan_store = store.PlanStore()
+        env = await _plan_event(
+            client,
+            plan_store,
+            me,
+            title="Live read guard",
+            start="+30d",
+            length="30m",
+            key=f"livecheck-{secrets.token_hex(4)}",
+        )
+        assert env["outcome"] == "planned" and env["plan"]["items"][0]["op"] == "create", env
+        assert env["graph_requests"] == 3, env
+
     async def test_an_undo_plan_reads_messages_folders_and_an_event(self, client, me):
         """Undo's reads, from a receipt this process seals: an Inbox message (in a
         $batch), the well-known folders and a folder walked to the top, and, when the

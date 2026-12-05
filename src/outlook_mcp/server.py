@@ -2588,10 +2588,10 @@ async def outlook_tidy(
     to: str | None = None,
     from_now_on: Literal["rule", "other"] | None = None,
 ) -> dict:
-    """Plan tidying one folder's oldest 100 matching messages. Changes nothing: returns
-    `says` for the person to approve, and a plan_id. sender: addresses or domains.
-    older_than, newer_than: 30d or a date. to: folder (move) or category (categorize).
-    from_now_on: a rule, or Focused Inbox "other"."""
+    """Plan a tidy the person asked for: one folder's oldest 100 matching messages. To see
+    mail, use find or catch_up. Returns `says` to approve and a plan_id. sender: addresses
+    or domains. older_than, newer_than: 30d or a date. to: folder (move) or category
+    (categorize). from_now_on: a rule, or Focused Inbox "other"."""
     return await intent_tidy.plan_tidy(
         _get_graph_client(ctx),
         action=action,
@@ -2626,8 +2626,9 @@ async def outlook_schedule(
     calendar: str | None = None,
 ) -> dict:
     """Plan an event on your own calendar. Changes nothing: returns `says` to approve and
-    a plan_id. start, end: 2026-12-04T15:00 or +2h; or length (45m, 2h). key: a booking
-    reference; the event with it is changed, not doubled. people: review only."""
+    a plan_id. start, end: 2026-12-04T15:00 or +2h; or length (45m, 2h). key: your own
+    booking ref, never an event id; the event booked with it is changed, not doubled.
+    Others can't be moved yet. people: review only."""
     return await intent_schedule.plan_schedule(
         _get_graph_client(ctx),
         title=title,
