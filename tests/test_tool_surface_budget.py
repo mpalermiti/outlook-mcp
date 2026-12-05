@@ -544,6 +544,13 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # default + intents is 84 / 13,475; `intents` alone 22 / 3,474; all groups 91 / 14,630.
 # Raised from 1,990, 13,300 and 3,210, with ~1% headroom. The instructions with every
 # group loaded are 3,968 characters, the undo bullet now sent (cap 4,000).
+#
+# 7a eval fix: `outlook_schedule`'s key is "your own booking ref, never an event id",
+# and "Others can't be moved yet" (B032: an event's id passed as key planned a second
+# event), 213; `outlook_tidy` is for a tidy the person asked for, "to see mail, use find
+# or catch_up", without "Changes nothing" (agents had called it to list mail), 225. The
+# thirteen are 2,289; default + intents is 84 / 13,495; `intents` alone 22 / 3,493; all
+# groups 91 / 14,649. No raise: the wording was cut to fit.
 INTENT_TOOLS_CEILING = 2_290
 INTENTS_SELECTION_CEILING = 13_600
 

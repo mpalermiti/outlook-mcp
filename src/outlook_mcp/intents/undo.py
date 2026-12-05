@@ -94,7 +94,7 @@ from outlook_mcp.intents.schedule import (
     when_of,
 )
 from outlook_mcp.intents.shapes import Field
-from outlook_mcp.intents.transport import IntentGraph
+from outlook_mcp.intents.transport import IntentGraph, not_found
 from outlook_mcp.validation import validate_birthday
 
 if TYPE_CHECKING:
@@ -245,9 +245,9 @@ def _text(rev: Mapping[str, Any]) -> dict:
     return dict((rev.get("set") or {}).get("others_wrote") or {})
 
 
-def _body_or_none(reply: dict | GraphAPIError) -> dict | None:
+def _body_or_none(reply: dict | GraphAPIError, *, task: bool = False) -> dict | None:
     if isinstance(reply, GraphAPIError):
-        if reply.status_code == 404:
+        if not_found(reply, task=task):
             return None
         raise reply
     return reply
@@ -256,8 +256,9 @@ def _body_or_none(reply: dict | GraphAPIError) -> dict | None:
 async def read_items(graph: IntentGraph, revs: list[Mapping[str, Any]]) -> list[Live]:
     """Read every item, in ``$batch``es: Outlook items (messages, contacts, events) in
     one set, To Do tasks and event calendars in another (their replies carry no
-    Outlook ids, so they never speak for the id family). A 404 is ``None``; any other
-    failure is raised, so nothing is planned or written on a guess."""
+    Outlook ids, so they never speak for the id family). A 404 is ``None``, and so is
+    To Do's 400 for a task its list no longer holds (``transport.not_found``, P-B4);
+    any other failure is raised, so nothing is planned or written on a guess."""
     outlook: list[tuple[int, str, dict]] = []
     plain: list[tuple[int, str, dict]] = []
     events = []
@@ -284,7 +285,7 @@ async def read_items(graph: IntentGraph, revs: list[Mapping[str, Any]]) -> list[
             elif path.endswith("/calendar"):
                 calendars[n] = _calendar_or_none(reply)
             else:
-                read[n] = _body_or_none(reply)
+                read[n] = _body_or_none(reply, task=revs[n]["kind"] == "task")
     found = []
     for n, rev in enumerate(revs):
         live = Live(read.get(n))
