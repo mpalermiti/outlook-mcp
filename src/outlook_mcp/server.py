@@ -616,10 +616,11 @@ async def outlook_search_mail(
     cursor: str | None = None,
     concise: bool = False,
 ) -> dict:
-    """Full-text search mail with KQL across all folders (or one, if `folder` is set).
+    """Full-text search mail with KQL across non-deleted folders (or one, if `folder` is set).
 
-    Use this for "find emails about X"; use outlook_list_inbox for structured filters scoped to a
-    single folder.
+    Graph excludes Deleted Items and Junk Email unless `folder` is specified (e.g.
+    `folder="deleteditems"`). Use this for "find emails about X"; use outlook_list_inbox for
+    structured filters scoped to a single folder.
 
     Example: outlook_search_mail(query="from:sarah@acme.com received>=2026-01-01", count=10)
     `query` is Microsoft KQL (from:, subject:, received>=, hasattachment:true, AND/OR/NOT).
