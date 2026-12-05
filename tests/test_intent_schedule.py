@@ -368,10 +368,40 @@ async def test_a_long_event_id_as_key_gets_the_not_an_id_refusal_unread(box, pla
     assert len(plan_store) == 0 and box.graph.operations == []
 
 
-@pytest.mark.parametrize("key", ["has space", "booking/ABC"])
-async def test_a_short_malformed_key_keeps_the_format_message(box, plan_store, key):
+@pytest.mark.parametrize("key", ["AAMkAGI2ZTk1=", "AAMk+AGI2", "AAMk/AGI2"])
+async def test_a_short_id_shaped_key_a_key_cant_hold_gets_the_refusal(box, plan_store, key):
+    """Review of #302, S1: an event id of 128 characters or fewer with ``=``, ``+`` or
+    ``/`` fails as a key too, and gets the same plain refusal, with no read."""
+    with pytest.raises(ValueError, match="not an event id"):
+        await plan(box, plan_store, key=key)
+    assert len(plan_store) == 0 and box.graph.operations == []
+
+
+@pytest.mark.parametrize("key", ["has space", "booking#ABC"])
+async def test_a_malformed_key_that_cant_be_an_id_keeps_the_format_message(box, plan_store, key):
     with pytest.raises(ValueError, match="Invalid event key"):
         await plan(box, plan_store, key=key)
+
+
+async def test_a_400_that_is_not_a_malformed_id_fails_the_plan(box, plan_store):
+    """Review of #302, S2: only Graph's malformed-id 400 says "not an id"; any other 400
+    is a real failure, never a create."""
+    box.fail[("GET", "/me/events/QX7R4M")] = (
+        400,
+        {"error": {"code": "ErrorInvalidRequest", "message": "Bad request."}},
+    )
+    with pytest.raises(GraphAPIError):
+        await plan(box, plan_store, key="QX7R4M")
+    assert len(plan_store) == 0
+
+
+async def test_a_key_naming_a_route_not_an_event_is_booked(box, plan_store):
+    """Review of #302: a key such as ``delta`` reads a route, whose answer is a list, not
+    an event: that is no event's id, so the key books as usual."""
+    box.fail[("GET", "/me/events/delta")] = (200, {"value": [{"id": "x"}]})
+    env = await plan(box, plan_store, key="delta")
+    assert env["outcome"] == "planned"
+    assert env["plan"]["items"][0]["op"] == "create"
 
 
 async def test_back_to_back_events_are_not_conflicts(box, plan_store):

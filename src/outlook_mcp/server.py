@@ -2628,7 +2628,7 @@ async def outlook_schedule(
     """Plan an event on your own calendar. Changes nothing: returns `says` to approve and
     a plan_id. start, end: 2026-12-04T15:00 or +2h; or length (45m, 2h). key: your own
     booking ref, never an event id; the event booked with it is changed, not doubled.
-    Others can't be moved yet. people: review only."""
+    Other events can't move yet. people: review only."""
     return await intent_schedule.plan_schedule(
         _get_graph_client(ctx),
         title=title,

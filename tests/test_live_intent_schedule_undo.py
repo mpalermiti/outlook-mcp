@@ -40,7 +40,7 @@ import asyncio
 import copy
 import secrets
 import warnings
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 import pytest
@@ -168,6 +168,38 @@ class TestReads:
         )
         assert env["outcome"] == "planned" and env["plan"]["items"][0]["op"] == "create", env
         assert env["graph_requests"] == 3, env
+
+    async def test_a_real_event_id_as_key_is_refused(self, client, me):
+        """Review of #302, S3: an event's own id, as a read with the intent tools loaded
+        gives it, passed as key is refused, whichever way it is caught: by its shape, or
+        by the one read of it as an event, which Graph must answer for a real id. The plan
+        is put far from the event, so the calendar view can't give the id first."""
+        start = datetime.now(timezone.utc)
+        view = await _get(
+            client,
+            "/me/calendarView",
+            {
+                "startDateTime": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "endDateTime": (start + timedelta(days=60)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "$select": "id",
+                "$top": 1,
+            },
+        )
+        rows = view.get("value") or []
+        if not rows:
+            pytest.skip("No event in the next 60 days to take an id from")
+        plan_store = store.PlanStore()
+        with pytest.raises(ValueError, match="not an event id"):
+            await _plan_event(
+                client,
+                plan_store,
+                me,
+                title="Live read guard",
+                start="+120d",
+                length="30m",
+                key=rows[0]["id"],
+            )
+        assert len(plan_store) == 0
 
     async def test_an_undo_plan_reads_messages_folders_and_an_event(self, client, me):
         """Undo's reads, from a receipt this process seals: an Inbox message (in a

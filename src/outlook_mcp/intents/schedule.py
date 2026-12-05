@@ -92,7 +92,6 @@ from outlook_mcp.intents.shapes import Field
 from outlook_mcp.intents.transport import IntentGraph, counted
 from outlook_mcp.tools.calendar_read import EVENT_KEY_PROPERTY_ID
 from outlook_mcp.validation import (
-    EVENT_KEY_MAX,
     has_control_characters,
     validate_email,
     validate_event_key,
@@ -713,6 +712,7 @@ async def _conflicts(
     return found[:CONFLICTS_MAX], seen
 
 
+ID_MALFORMED = "ErrorInvalidIdMalformed"
 KEY_IS_AN_EVENT_ID = (
     "key is your own booking reference, not an event id. This version can't move an "
     "existing event: move it in Outlook."
@@ -720,13 +720,14 @@ KEY_IS_AN_EVENT_ID = (
 
 
 def _checked_key(key: object) -> str:
-    """The key, checked whole. One longer than a key can be that is Graph-id shaped (many
-    Outlook.com event ids are) is an event's id: "Invalid event key" alone invites booking
-    again without it, which adds the duplicate B032 found, so it gets the plain refusal."""
+    """The key, checked whole. One that fails as a key but could be a Graph id (longer
+    than a key can be, as many Outlook.com event ids are, or with ``=``, ``+`` or ``/``)
+    is an event's id: "Invalid event key" alone invites booking again without it, which
+    adds the duplicate B032 found, so it gets the plain refusal."""
     try:
         return validate_event_key(key)  # type: ignore[arg-type]
     except ValueError:
-        if isinstance(key, str) and len(key) > EVENT_KEY_MAX:
+        if isinstance(key, str):
             try:
                 validate_graph_id(key)
             except ValueError:
@@ -740,9 +741,10 @@ async def _is_an_event_id(graph: IntentGraph, key: str, seen: set[str]) -> bool:
     """Whether a key no event carries is an event's own id (7a eval, B032: an agent found
     the event, passed its id as key to move it, and the plan added a second one). An id
     the calendar view just gave answers at once. Otherwise a key that can be a Graph id is
-    read once as an event: a 404 or a 400 (not an id at all) says it isn't one, and any
-    other failure fails the plan, as any read does. A booking key a person chose resolves
-    only if it really is an event's id."""
+    read once as an event: a 404, or a 400 saying it is no id at all (``ID_MALFORMED``),
+    says it isn't one, and any other failure fails the plan, as any read does. A booking
+    key a person chose resolves only if it really is an event's id, and an answer that is
+    no single item (a key such as ``delta`` names a route) is no event."""
     if key in seen:
         return True
     try:
@@ -750,12 +752,14 @@ async def _is_an_event_id(graph: IntentGraph, key: str, seen: set[str]) -> bool:
     except ValueError:
         return False
     try:
-        await graph.get(f"/me/events/{quote(key, safe='')}", {"$select": "id"})
+        body = await graph.get(f"/me/events/{quote(key, safe='')}", {"$select": "id"})
     except GraphAPIError as error:
-        if error.status_code in (400, 404):
+        if error.status_code == 404 or (
+            error.status_code == 400 and error.error_code == ID_MALFORMED
+        ):
             return False
         raise
-    return True
+    return isinstance(body, Mapping) and isinstance(body.get("id"), str) and "value" not in body
 
 
 def _already_so(existing_row: Mapping[str, Any], item: Mapping[str, Any]) -> bool:
