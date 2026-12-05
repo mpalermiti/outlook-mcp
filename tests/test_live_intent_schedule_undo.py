@@ -188,6 +188,10 @@ class TestReads:
         rows = view.get("value") or []
         if not rows:
             pytest.skip("No event in the next 60 days to take an id from")
+        # The one read itself, whatever the id's shape: Graph answers a real id with the
+        # event, so the refusal never rests on the shape check alone.
+        async with IntentGraph(client.credential, RequestBudget(5)) as graph:
+            assert await schedule._is_an_event_id(graph, rows[0]["id"], set())
         plan_store = store.PlanStore()
         with pytest.raises(ValueError, match="not an event id"):
             await _plan_event(
