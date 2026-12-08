@@ -235,7 +235,8 @@ Every read tool's `coverage` line (right after `outcome`) says what it read, whe
   remain in memory. See README "Environment configuration" for the supported variables and
   strict boolean/list syntax.
 - **The tip:** while `intents` is not loaded, the first result of a classic tool an intent tool
-  answers (search, inbox, event list, delta feed, `outlook_changes_since`) carries a top-level
+  answers (search, inbox, event list, delta feed, `outlook_changes_since`, a new draft, flag,
+  task or contact) carries a top-level
   `server_tip`, once per server run, naming that intent tool and `outlook-mcp toolsets
   classic,intents`. It is for the user: pass it on, and leave the setting to them.
   `show_tips: false` or `OUTLOOK_MCP_SHOW_TIPS=false`/`0` turns it off; with `intents` loaded it
