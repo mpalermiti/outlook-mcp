@@ -48,6 +48,15 @@ argument.
 "read_only and allow_categories only gate the MCP tools locally and do not reduce token
 authority." Predates v1; not a regression.
 
+### Intent tools that reach other people (step 7b)
+
+1.36.0 (step 7a) acts only in the user's own mailbox. A plan that would email someone or
+keep acting after the call (people on an event, a change to an event with attendees, an
+inbox rule, a Focused Inbox override) comes back `blocked`, for review only, and nothing
+sends mail. Next: `outlook_send`, and the stricter act tool for those plans,
+`outlook_carry_out_far_reaching`, which needs `mail_send` (or `mail_rules`) as the classic
+tools do. Design: `docs/design/intent-contracts.md` (§5.2, §9.3, decisions D5 and D8).
+
 ---
 
 ## Performance & efficiency
