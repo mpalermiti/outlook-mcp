@@ -1,7 +1,7 @@
 [project]
 name = "outlook-graph-mcp"
-version = "1.35.1"
-description = "MCP server for Microsoft Outlook via Microsoft Graph API"
+version = "1.36.0"
+description = "MCP server for personal Outlook.com, Hotmail and Live accounts: mail, calendar, contacts and To Do via Microsoft Graph, with write limits you set"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"

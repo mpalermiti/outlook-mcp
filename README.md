@@ -2,7 +2,7 @@
 
 # outlook-mcp
 
-MCP server for Microsoft Outlook personal accounts via Microsoft Graph API.
+MCP server that gives an AI agent your personal Outlook — mail, calendar, contacts and To Do — through Microsoft Graph, within limits you set.
 
 [![PyPI](https://img.shields.io/pypi/v/outlook-graph-mcp.svg)](https://pypi.org/project/outlook-graph-mcp/)
 [![Python](https://img.shields.io/pypi/pyversions/outlook-graph-mcp.svg)](https://pypi.org/project/outlook-graph-mcp/)
@@ -17,26 +17,25 @@ MCP server for Microsoft Outlook personal accounts via Microsoft Graph API.
 
 ---
 
-## Who this is for
+## Why use it
 
-You'll like this if you're:
+- **Made for personal Microsoft accounts.** Outlook.com, Hotmail and Live, signed in through your own Azure app registration: no shared client ID, no admin consent. Where Graph behaves differently on a personal mailbox (inbox rules, online meetings, ids in search results), the tools and these docs say so.
+- **The whole account, not just the inbox.** Mail, calendar, contacts, To Do, drafts, attachments (files over 3 MB included), folders, inbox rules and change feeds: 91 tools, 71 loaded by default. The rest are opt-in groups, and you can load fewer, so the agent carries only the tool schemas you need on each turn.
+- **Shaped for agents.** Typed tool schemas, not output to parse. Up to 20 messages read or triaged in one Graph `$batch` request, folders by name or path (`Inbox/Travel/Flights`), delta cursors that return only what changed, `concise=True` on the large reads, and errors that say what to do next.
+- **You decide what it may change.** `read_only` refuses every write. `allow_categories` permits only the kinds of write you list, out of eight, and with a list set, sending mail, inviting people, a forwarding rule and writing into someone else's calendar or To Do list all need `mail_send`. Each tool tells the client whether it only reads and whether it can delete or send, so a client can run reads without asking and ask before a delete or a send.
+- **It stays inside its limits on your machine.** The attachment tools read and write only inside `attachments_dir`; a path outside it, or a symlink out of it, is refused. Your sign-in is kept encrypted by the OS (Keychain on macOS, DPAPI on Windows, Secret Service on Linux), never in a plaintext file unless you allow it. It talks only to Microsoft: the sign-in service, Microsoft Graph, and the upload address Graph gives it for a large attachment. No telemetry.
+- **Local unless you open it up.** It runs over stdio. HTTP is opt-in, and then every request needs a bearer token and passes Host and Origin checks.
+- **Intent tools, if you want them** (opt-in, early preview). Each read tool answers a whole question in one call, such as what needs you since yesterday, and every answer says whether it is complete. Four tools write once, only in your own mailbox: a draft that is never sent, tasks, a follow-up flag, a contact. Three plan tools change nothing; they return a plan in plain lines, and `outlook_carry_out` acts only when those exact lines come back approved. Every write returns a receipt (or says why it has none), which `outlook_undo` turns into a plan to put things back, until the server restarts. In 1.36, none of them sends mail or reaches anyone else.
+- **Tested against real mailboxes.** The release checklist runs live tests against two dedicated test accounts before tagging: query checks that only read, writes that never send, and sends only between the two. CI runs the offline suite of about 6,000 tests on every push, on Linux with Python 3.10 to 3.13 and on Windows, once with the default tools and once with every group loaded.
+- **Measured before release.** In the project's eval, with writes kept dry, the 1.36 intent tools' answers held level with 1.35.1's, and after this release's fixes no request did harm or wrote anything it didn't ask for.
 
-- An **agent builder** wiring Outlook into your own infra (OpenClaw, Claude Code, Cursor, custom MCP host) and want a typed tool surface — not stdout you have to parse
-- Building on **personal Microsoft accounts** (Outlook.com / Hotmail / Live) and want full control: BYO Azure app, no enterprise consent flow, no shared client ID
-- Looking for **real coverage** — mail, calendar, contacts, to-do, drafts, folders, batch ops, threading — instead of a mail-only or calendar-only wrapper
-- Security-conscious: tokens in the OS keyring (Keychain on macOS, libsecret on Linux -- never cleartext unless you opt in), granular `allow_categories`, optional `read_only` mode, zero telemetry
-
-This **isn't for you** if you need work/school M365 accounts (use Microsoft's official tooling — Entra ID auth and admin-consent flows are out of scope here), or if a basic mail-only client would suffice (this has 91 tools — way more than you need for "read my inbox").
-
-### How it differs from other Outlook tools you'll find
-
-This is the only **first-class MCP server** in the personal-Outlook space — most alternatives are bash scripts or skill-shaped CLI wrappers the agent shells out to. That distinction matters: the agent gets typed tool schemas with structured args/returns, not stdout it has to parse. Other things you won't find elsewhere: `/$batch`-optimized triage (10-20× faster on bulk ops), recursive folder ops with name resolution, granular per-category permissions, multiple mailboxes (one server per account via `OUTLOOK_MCP_CONFIG_DIR`), and full attachment write paths including >3MB upload sessions for drafts and calendar events.
+It **isn't for you** if you need work or school (Microsoft 365) accounts: Entra ID sign-in and admin consent are out of scope. Nor if a mail-only reader would do: this has 91 tools.
 
 ---
 
 ## What This Enables
 
-Give your AI agent full Outlook access. Example prompts that just work:
+Example requests an agent can carry out with these tools:
 
 - *"Summarize my unread email from the past 24 hours and flag anything time-sensitive."*
 - *"What's in my Focused Inbox right now? Anything in Other that looks like it belongs up top?"*
@@ -63,6 +62,10 @@ Listed on the [official MCP Registry](https://registry.modelcontextprotocol.io/v
 
 The last few releases, in brief. Every change is in the [CHANGELOG](CHANGELOG.md).
 
+- **Intent tools that act** (1.36, early preview): four write once, only in your own mailbox, and reach no one: `outlook_compose` (a draft, never sent), `outlook_capture_task` (tasks in your own To Do list), `outlook_follow_up` (a follow-up flag) and `outlook_save_contact` (add a contact, or update the one with that address). Three plan: `outlook_tidy` (archive, move, delete, mark, categorize or flag the oldest 100 matching messages in one folder), `outlook_schedule` (one event on your own calendar, without attendees) and `outlook_undo` (put back what these tools changed, until the server restarts). A plan changes nothing until you approve its summary and `outlook_carry_out` carries it out exactly as worded. A plan that would email someone or keep acting, such as people on an event or a rule, is shown for review only, until a later version. Off by default, like the other intent tools ([details](#intent-tools-early-preview--opt-in)).
+- **Checked before release** (1.36): in the project's eval, with these tools loaded and writes kept dry, answers held against 1.35.1's intent tools, and after this release's fixes no request did harm or wrote anything it didn't ask for.
+- **Flagged mail first** (1.36): `outlook_open_loops` lists flagged conversations first, with each flag's due time when it has one, and counts a flag on any message in a conversation, including flags older than the look-back window.
+- **The tip** (1.36): the one-time line that points a classic install to the intent tools can now also follow a new draft, flag, task or contact, naming the intent tool that writes one. It still shows once per server run, never with `intents` loaded, and `"show_tips": false` turns it off.
 - **Intent answers say whether they are complete** (1.35.1): 1.35.0 could stop short without saying so. Every intent answer now carries a `coverage` line: what it read, whether that is complete, and the one call for anything it left out. It says complete only when every read behind the answer reached its end. `outlook_catch_up` is `partial` when reply checks were skipped or failed. Task items name their To Do list, and a person `outlook_find` matches to a saved contact carries the contact's phones.
 - **Intent tools, an early preview** (1.35): five tools that each answer a whole question in one call and only read: `outlook_find` (a person, message, file, event or task by name or words), `outlook_agenda` (your days, free blocks and tasks due), `outlook_open_loops` (conversations waiting on you or on others), `outlook_catch_up` (what arrived and what needs you since last time) and `outlook_brief` (a person, a meeting or a topic). Off by default; nothing changes unless you turn them on with `outlook-mcp toolsets classic,intents`, `"toolsets": "classic,intents"` in config.json, or `OUTLOOK_MCP_TOOLSETS=classic,intents` ([details](#intent-tools-early-preview--opt-in)). Until you do, one result per server run carries a one-line tip saying how; `"show_tips": false` or `OUTLOOK_MCP_SHOW_TIPS=0` turns it off.
 - **What they cost and save** (1.35), from the project's eval of 80 requests (Sonnet; each run once on 1.34 and once with the intent tools; writes intercepted):
@@ -75,8 +78,6 @@ The last few releases, in brief. Every change is in the [CHANGELOG](CHANGELOG.md
 - **Moving a repeating event** (1.34): giving a series a new start day moves its occurrences. Before, it answered "updated" and left them where they were. A multi-day series moved to a day outside its pattern is refused, so the days are never guessed.
 - **Drafts** (1.34): creating or updating a draft returns its subject and a link that opens it in Outlook on the web.
 - **Contacts** (1.34): adding an email address to a contact you just created no longer fails.
-- **To Do time zones** (1.33): a task's due date, reminder and repeat rule use your configured time zone instead of UTC, so a task lands on the day you meant. `due` also takes `+7d` or `now`.
-- **Contact photos** (1.33): set or replace a contact's photo from a JPEG, PNG or GIF file. Off unless you turn it on.
 
 ---
 
@@ -105,8 +106,8 @@ preview) are opt-in groups (see [Toolset selection](#toolset-selection-optional-
 **Design principles:**
 
 - **BYOID** -- Bring Your Own ID. You register your own Azure AD app. No shared client ID.
-- **Zero telemetry** -- no analytics, no local caching, no third-party calls.
-- **Token storage** -- OS keyring via `azure-identity` (macOS Keychain, Windows Credential Store, Linux Secret Service).
+- **Zero telemetry** -- no analytics, no local caching, no third-party calls (the two narrow exceptions to caching are under [Privacy and Security](#privacy-and-security)).
+- **Token storage** -- encrypted by the OS via `azure-identity` (macOS Keychain, DPAPI on Windows, Linux Secret Service).
 - **Input validation** -- all inputs validated (email, Graph IDs, OData, KQL, datetimes) before any API call.
 - **Read-only mode** -- set `read_only: true` in config to block all write operations. Note this limits the *tools*, not the *token* -- see [What `read_only` does and does not do](#what-read_only-does-and-does-not-do).
 - **Soft delete** -- delete moves to Deleted Items by default. Hard delete requires explicit `permanent: true`.
@@ -120,7 +121,7 @@ preview) are opt-in groups (see [Toolset selection](#toolset-selection-optional-
 
 Two pure-code upgrades that make the tools cheaper and more recoverable for AI agents:
 
-- **Concise mode** — pass `concise=True` to the six high-volume read tools (`outlook_list_inbox`, `outlook_read_message`, `outlook_read_messages`, `outlook_search_mail`, `outlook_list_events`, `outlook_list_thread`) to drop bulky fields: full message bodies, quoted prior-message text in threads, body previews and categories on inbox listings — typical payload reduction ~10×. On `outlook_list_events` the trade is different and smaller: `organizer`, `response_status`, `type`, `show_as` and `key` come off, `is_organizer` and `attendees_count` are added, and `is_online` is spelled `is_online_meeting`, so a concise scan cannot tell a recurring occurrence from a one-off. Default `concise=False` preserves the existing response shape — strict backward compat.
+- **Concise mode** — pass `concise=True` to the six high-volume read tools (`outlook_list_inbox`, `outlook_read_message`, `outlook_read_messages`, `outlook_search_mail`, `outlook_list_events`, `outlook_list_thread`) to drop bulky fields: full message bodies, quoted prior-message text in threads, body previews and categories on inbox listings. On `outlook_list_events` the trade is different and smaller: `organizer`, `response_status`, `type`, `show_as` and `key` come off, `is_organizer` and `attendees_count` are added, and `is_online` is spelled `is_online_meeting`, so a concise scan cannot tell a recurring occurrence from a one-off. Default `concise=False` preserves the existing response shape — strict backward compat.
 
 - **Structured Graph errors** — every tool turns msgraph SDK exceptions into a tool error whose text carries Graph's message and a recovery hint: re-auth on 401, a link to the repo's [ROADMAP dead-ends list](https://github.com/mpalermiti/outlook-mcp/blob/main/ROADMAP.md#investigated-and-not-viable) on 403/`ErrorAccessDenied`, re-list on 404/`ErrorItemNotFound`, back-off on 429, retry on 503 — except on the tools that can email someone (mail, invitations, event updates, RSVPs), where a 5xx says the write may already have gone through and where to check, because those writes are never re-sent after one. `OutlookMCPError` subclasses and validation errors pass through unchanged.
 
@@ -584,7 +585,7 @@ A limit is an explicit error, never a silently partial document.
 |------|-------------|
 | `outlook_list_thread` | Get all messages in a conversation thread. |
 | `outlook_copy_message` | Copy a message to another folder (name, path or ID). |
-| `outlook_batch_triage` | Batch move/flag/categorize/mark_read (max 20 per call). Single Graph `/$batch` round-trip — 10-20× faster than per-message calls for large triage; a message Graph throttles is re-sent after its `Retry-After` rather than reported as failed. `mark_read` takes `true`/`false` (or `read`/`unread`). |
+| `outlook_batch_triage` | Batch move/flag/categorize/mark_read (max 20 per call). One Graph `/$batch` round-trip instead of one request per message; a message Graph throttles is re-sent after its `Retry-After` rather than reported as failed. `mark_read` takes `true`/`false` (or `read`/`unread`). |
 
 ### User and Admin
 
@@ -651,7 +652,7 @@ Config lives at `~/.outlook-mcp/config.json` (created with `0600` permissions on
 | `allow_categories` | `list[string]` | `[]` | Optional. Restrict write tools to specific categories (see below). Empty list = all writes allowed when `read_only: false`. |
 | `allow_unencrypted_token_cache` | `bool` | `false` | Permit the OAuth token cache to be written in cleartext when the platform has no encrypted store (Linux without libsecret). Off by default: authentication stops with an explanation rather than silently persisting a reusable Graph token in plaintext. macOS and Windows always encrypt and are unaffected. |
 | `toolsets` | `string` | `null` | Which tool groups this server loads, as a comma-separated list such as `"mail,calendar"`, or `"classic"` for the default set. `OUTLOOK_MCP_TOOLSETS` overrides it when set and not blank. Unset loads the default set, as before. A value that is not a string is ignored with a warning. See [Toolset selection](#toolset-selection-optional--outlook_mcp_toolsets); `outlook-mcp toolsets` sets it for you. |
-| `show_tips` | `bool` | `true` | Lets the server add one short tip, once per run, to a tool's result when a newer tool does that job in fewer calls. While `intents` is not loaded, the first search, inbox, event-list or change-feed result names the intent tool that answers it and how to turn them on (`outlook-mcp toolsets classic,intents`). `false` turns it off. |
+| `show_tips` | `bool` | `true` | Lets the server add one short tip, once per run, to a tool's result when a newer tool can do that job. While `intents` is not loaded, the first search, inbox, event-list or change-feed result, new draft, flag, task or contact names the intent tool for it and how to turn them on (`outlook-mcp toolsets classic,intents`). `false` turns it off. |
 
 A `config.json` that repeats a key inside one object is refused, because the file would not say which value is meant.
 
@@ -699,8 +700,8 @@ anyone who controls it can also retarget the settings file with `OUTLOOK_MCP_CON
 
 ### Toolset selection (optional) — `OUTLOOK_MCP_TOOLSETS`
 
-The 71 default tool schemas load into the client's context every turn (the chars/4 proxy `test_tool_surface_budget.py` measures with; a different yardstick than the ~8.6k o200k figure in ROADMAP for the 62-tool surface). A client that only needs part of the surface can set the `OUTLOOK_MCP_TOOLSETS` environment variable to a comma-separated list of tool groups, and only those load. The `account` group (auth / identity) is always available.
-Groups: `mail`, `drafts`, `attachments`, `calendar`, `contacts`, `todo`, `folders`, `digest`, `delta`, `admin`, `documents`, `rules`, `mime`, `contact_photos`, and `intents`. Unset loads every group except the opt-in ones — `documents`, `rules`, `mime`, `contact_photos`, and `intents` — so a stock install gets 71 of the 91 tools. Name `rules` here, or set `mailbox_settings_write: true` with no selection made (or `classic`), to get the four rule tools; that setting is itself the request for rule management. A selection here always wins: the flag does not add `rules` to a narrower list. For example, `OUTLOOK_MCP_TOOLSETS="mail,calendar,digest,delta"` loads 31 tools instead of 71, cutting the per-turn schema cost to about 40% of the default.
+The 71 default tool schemas go into the client's context on every turn: about 11,200 tokens by the rough chars/4 estimate `test_tool_surface_budget.py` measures with (a different yardstick from the ~8.6k o200k figure in ROADMAP for the 62-tool surface). A client that only needs part of the surface can set the `OUTLOOK_MCP_TOOLSETS` environment variable to a comma-separated list of tool groups, and only those load. The `account` group (auth / identity) is always available.
+Groups: `mail`, `drafts`, `attachments`, `calendar`, `contacts`, `todo`, `folders`, `digest`, `delta`, `admin`, `documents`, `rules`, `mime`, `contact_photos`, and `intents`. Unset loads every group except the opt-in ones — `documents`, `rules`, `mime`, `contact_photos`, and `intents` — so a stock install gets 71 of the 91 tools. Name `rules` here, or set `mailbox_settings_write: true` with no selection made (or `classic`), to get the four rule tools; that setting is itself the request for rule management. A selection here always wins: the flag does not add `rules` to a narrower list. For example, `OUTLOOK_MCP_TOOLSETS="mail,calendar,digest,delta"` loads 31 tools instead of 71, cutting the per-turn schema cost to about half the default.
 
 Naming any group loads only the groups named, plus `account`, and a name that is not a group matches nothing. To add all opt-in groups to the default set, name the default groups and the opt-ins: `OUTLOOK_MCP_TOOLSETS=mail,drafts,attachments,calendar,contacts,todo,folders,digest,delta,admin,documents,rules,mime,contact_photos,intents`.
 
@@ -864,6 +865,8 @@ By default, `read_only: false` unlocks **all** write tools. For finer control, s
 | `contacts_write` | create/update/delete contact, set contact photo; `outlook_save_contact` | Moderate — your own contacts, but with the opt-in `contact_photos` group loaded, `outlook_set_contact_photo` reads a local image from `attachments_dir` and pushes its bytes to Graph |
 | `todo_write` | create/update/complete/delete task, checklist items; upload/delete task attachments; `outlook_capture_task` (your own lists only) | Moderate — your own task list (writing into a list someone else owns also needs `mail_send`, like an invitation; `outlook_list_task_lists` shows `is_owner` and `is_shared`), but `outlook_upload_task_attachment` reads local files from `attachments_dir` and pushes their bytes to Graph, and task/checklist/attachment deletes are irreversible. Listing and downloading attachments are plain reads, gated like every other read (not at all) and fenced to `attachments_dir` |
 
+The intent plan tools (`outlook_tidy`, `outlook_schedule`, `outlook_undo`) only read, so planning needs no category. A plan whose category is withheld, or any plan under `read_only`, comes back for review only. `outlook_carry_out` needs the category of what the plan changes: `mail_triage` for a tidy, `calendar_write` for an event, and for an undo, the category of each thing it puts back.
+
 **Example policies:**
 
 **Draft-only assistant** (agent can compose drafts, you review and send):
@@ -905,7 +908,10 @@ When `allow_categories` is set, any tool in a non-allowed category returns a per
 ## Privacy and Security
 
 - **Zero telemetry.** No analytics, no tracking, no usage data collected.
-- **Zero local caching.** Every call goes directly to Microsoft Graph. No local email/calendar storage. (One carve-out: the To Do default-list id is resolved once per process and kept for the session — an id, not content; see `outlook_list_tasks`.)
+- **Zero local caching.** Every call goes directly to Microsoft Graph. No local email/calendar storage. Two carve-outs:
+  - The To Do default-list id is resolved once per process and kept for the session — an id, not content; see `outlook_list_tasks`.
+  - With the opt-in intent tools, the plans they propose wait in the server's memory for you to approve them: at most 64, each usable for 15 minutes, holding what the plan needs (ids, addresses, times, the text the agent wrote, and the subjects and folder or category names shown for approval). They are never written to disk or logged, are never used to answer a read, and are gone when the server stops.
+- **Intent tools that act** (opt-in). The four that write once stay in your own mailbox and reach no one. A plan changes nothing until `outlook_carry_out` is passed its summary lines exactly as the server wrote them; any other text is refused. In 1.36 a plan that would email someone or keep acting after the call is shown for review only. Plans and undo receipts are sealed with a key that lives only in the running process, so an undo works until the server restarts.
 - **Zero third-party calls.** The server only talks to `graph.microsoft.com` and `login.microsoftonline.com`.
 - **Token storage.** OAuth tokens are persisted via `azure-identity`'s `TokenCachePersistenceOptions`. On macOS the OS Keychain is used; on Windows, DPAPI; on Linux with PyGObject/libsecret available, gnome-keyring. On Linux *without* libsecret (e.g. the isolated venv created by `uv tool install`), the server refuses to persist tokens unless `allow_unencrypted_token_cache` is `true`; with it, they fall back to a `0600` plaintext file at `~/.IdentityService/` and the MCP logs a one-time warning at startup. For encrypted storage on Linux, install `python3-gi gnome-keyring libsecret-1-0` and re-create the venv with `--system-site-packages`.
 - **No logging of sensitive data.** Message bodies, recipient addresses, and tokens are never logged.
@@ -940,8 +946,8 @@ uv run outlook-mcp
 
 ## Roadmap
 
-- **Advanced mail** -- internet message headers
-- **Calendar** -- cancel event (with attendee notification)
+- **Intent tools that reach other people** -- in 1.36 a plan that would email someone or keep acting after the call (people on an event, an inbox rule, a Focused Inbox override) is shown for review only. Carrying those out, and sending, come in a later version
+- **Read-only that Microsoft enforces** -- `read_only_consent` shipped; a check that warns when `read_only` points at an app that was once granted write access is still open
 - **Work/school-only tools** -- free/busy, meeting times, automatic replies, shared mailboxes: not planned for now (#133). If any are taken later, they come as an opt-in group that personal accounts never load
 
 Committed direction, and what was investigated and ruled out (mailbox settings), is in [ROADMAP.md](ROADMAP.md).

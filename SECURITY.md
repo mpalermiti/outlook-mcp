@@ -129,6 +129,13 @@ outlook-mcp is designed with security in mind:
   to one fixed `graph.microsoft.com` path built from a validated, percent-encoded message
   ID, follows no redirects, refuses a compressed body, and stops reading past 10 MiB. The
   bytes go back to the client as a resource blob and are never written to disk.
+- **Intent tools act only in the user's own mailbox** (opt-in `intents` group). The plan tools
+  change nothing. `outlook_carry_out` acts only when given a plan's summary lines exactly as
+  the server wrote them, and refuses a plan that would email anyone or keep acting after the
+  call. Plans wait in the server's memory (at most 64, 15 minutes each), sealed with a key that
+  exists only in the running process, and are never written to disk or logged. The four tools
+  that write once stay in the user's own mailbox, and `read_only` and each write's category
+  are checked before any request.
 - **Input validation:** All Graph IDs, emails, dates, KQL queries, folder names and event keys are validated before use
 - **Atomic writes:** Config files are written atomically to prevent corruption
 - **Symlink rejection:** Config loader refuses symlinked files

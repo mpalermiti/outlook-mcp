@@ -127,8 +127,7 @@ async def batch_triage(
 ) -> dict:
     """Triage up to 20 messages in a single Graph /$batch request.
 
-    Collapses N sequential HTTP calls into one round-trip to Graph — typically
-    10-20× faster than per-message calls for large triage operations.
+    Collapses N sequential HTTP calls into one round-trip to Graph.
     """
     check_permission(config, CATEGORY_MAIL_TRIAGE, "outlook_batch_triage")
 
