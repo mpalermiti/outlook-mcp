@@ -189,8 +189,12 @@ async def test_f2_later_mail_in_a_conversation_oldest_first(lookup):
     found = later.get("value") or []
     times = [r["receivedDateTime"] for r in found]
     assert times == sorted(times)
-    assert all(t > first["receivedDateTime"] for t in times)
-    assert first["id"] not in {r["id"] for r in found}
+    # Graph keeps a message's time below the second but shows and filters in whole
+    # seconds, so `gt` can return the flagged message itself (mail made through the API
+    # has a fraction; delivered mail so far has none). reply_checks skips it by id; every
+    # other row must be no earlier than the flag's second.
+    others = [r["receivedDateTime"] for r in found if r["id"] != first["id"]]
+    assert all(t >= first["receivedDateTime"] for t in others)
 
 
 async def test_l8_l9_a_search_and_a_conversations_latest(lookup):
