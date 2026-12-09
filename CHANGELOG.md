@@ -18,7 +18,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   - The tool's description was cut to make room, so the per-turn cost is unchanged.
 
 ### Fixed (preview)
-- `outlook_tidy`'s summary holds every line to 62 columns, as schedule's and undo's do. On an 80-column terminal, Claude Code 2.1.340's approval prompt for `outlook_carry_out` wrapped tidy's longest lines (up to 70) onto two rows and hid the summary's first line. Folder paths are cut a little sooner, a sender line holds fewer addresses (the rest are counted in "And N messages from other senders"), and a category must fit 27 columns to be shown whole, or it is refused as before. The read-receipt line now reads "Left out: N asking for a read receipt the sender could get".
+- `outlook_tidy`'s summary holds every line of a plan that can be carried out to 62 columns, as schedule's and undo's do, and refuses a plan whose line would be wider. On an 80-column terminal, Claude Code 2.1.340's approval prompt for `outlook_carry_out` wrapped tidy's longest lines (up to 70) onto two rows and hid the summary's first line.
+  - Nothing 1.36.0 allowed is refused: a category still takes up to 35 columns, on a line that now reads "Categorize N messages: «…»".
+  - "Which: the oldest N of M in «…»" drops "matching", so the folder being tidied keeps room; a path too long for its slot shows the folder's own name rather than only its top folder.
+  - A sender line holds fewer addresses; the rest are counted in "And N messages from other senders". The read-receipt line reads "Left out: N asking for a read receipt the sender could get".
 
 ## [1.36.0] — 2026-12-08
 
