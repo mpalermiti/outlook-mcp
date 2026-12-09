@@ -29,6 +29,7 @@ from outlook_mcp.errors import PlanRefusedError
 from outlook_mcp.intents import act, ids, plans, receipts, store, tidy, transport
 from outlook_mcp.intents.budget import RequestBudget
 from outlook_mcp.intents.ids import IdFamily
+from outlook_mcp.intents.says import PROMPT_WIDTH, display_width
 from tests.intent_fakes import error
 from tests.intent_tidy_fakes import (
     ACCOUNT,
@@ -476,7 +477,7 @@ async def test_s5_unread_mail_asking_for_a_read_receipt_is_left_out(box, plan_st
     plan = json.loads(plan_store._entries[env["plan_id"]].blob)
     assert plan["ids"] == ["AAMkMsg000", "AAMkMsg003"]
     assert plan["read_receipts"] == 2
-    assert "Left out: 2 asking for a read receipt, which could tell the sender" in plan["says"]
+    assert "Left out: 2 asking for a read receipt the sender could get" in plan["says"]
     assert plan["says"][0].startswith(("Mark 2 messages", "Delete 2 messages"))
     assert any(line.startswith("Which: all 4 matching") for line in plan["says"])
 
@@ -704,10 +705,141 @@ async def test_r2_4_a_move_into_a_bin_leaves_out_read_receipt_mail(box, plan_sto
     box.messages[0]["isReadReceiptRequested"] = True
     env = await make_plan(box, plan_store, action="move", to=to)
     assert env["plan"]["read_receipts"] == 1 and env["plan"]["count"]["covered"] == 2
-    assert (
-        "Left out: 1 asking for a read receipt, which could tell the sender"
-        in (env["plan"]["says"])
-    )
+    assert "Left out: 1 asking for a read receipt the sender could get" in env["plan"]["says"]
     # An ordinary move keeps them.
     env = await make_plan(box, plan_store, action="move", to="Inbox/Receipts")
     assert env["plan"]["read_receipts"] == 0 and env["plan"]["count"]["covered"] == 3
+
+
+# ── 62 columns: P-UI1 on Claude Code 2.1.340 ──────────────────────────────
+#
+# Claude Code draws a summary line 7 columns in, quoted and followed by a comma. A line of
+# 62 stays on one row; 66 to 70 wrap. At 70 columns, tidy's longest plan that can be
+# carried out took 11 rows for its 8 lines, and the approval prompt hid line 1 on an
+# 80x24 screen. Tidy now holds every line to `says.PROMPT_WIDTH`, as schedule and undo do.
+
+_LONG_SENDERS = [
+    "weekly.digest@announcements.newsletter-example.com",
+    "product.updates@vendor-mailing.example.org",
+    "events.and.webinars@partner-network.example.net",
+    "billing.notifications@accounts.example.com",
+    "community.forum.summary@forum.example.org",
+]
+_LONG_SOURCE = "Inbox/Newsletters and announcements/2026/Vendors and partners"
+_LONG_TARGET = "Deleted Items/Old projects/2025/Client work and contracts"
+
+
+def _rows(n: int) -> list[dict]:
+    return [
+        {
+            "id": f"AAMkInvented{i:03d}",
+            "from": {"emailAddress": {"address": _LONG_SENDERS[i % 7 % len(_LONG_SENDERS)]}},
+            "receivedDateTime": f"2026-{1 + i // 31 % 9:02d}-{1 + i % 28:02d}T09:00:00Z",
+            "subject": f"Invented {i}",
+        }
+        for i in range(n)
+    ]
+
+
+def _built(action: str, target: dict | None, read_receipts: int = 0) -> list[str]:
+    from datetime import datetime, timezone
+
+    plan = tidy.build_plan(
+        plan_id=plans.new_plan_id(),
+        account="owner@example.com",
+        zone="America/Los_Angeles",
+        made=datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc),
+        action=action,
+        selection={
+            "from": [],
+            "from_domain": [],
+            "older_than": None,
+            "newer_than": None,
+            "unread": None,
+        },
+        source={"folder_id": "AAMkInboxSub", "folder_path": _LONG_SOURCE},
+        target=target,
+        rows=_rows(120),
+        total=1284,
+        exact=True,
+        read_receipts=read_receipts,
+    )
+    assert plan["route"] == "mailbox"
+    return plan["says"]
+
+
+def test_tidys_longest_plan_that_can_be_carried_out_fits_62_columns():
+    """A move into a folder inside Deleted Items, one left out for a read receipt, long
+    paths in both slots, and senders that fill two lines: 8 lines, each one row."""
+    says_lines = _built(
+        "move",
+        {
+            "folder_id": "AAMkOld",
+            "folder_path": _LONG_TARGET,
+            "well_known": None,
+            "within": "deleteditems",
+        },
+        read_receipts=1,
+    )
+    assert len(says_lines) == 8
+    assert all(display_width(line) <= PROMPT_WIDTH for line in says_lines), says_lines
+    assert says_lines[0].startswith("Move 99 messages to «Deleted Items/…")  # the top stays
+    assert says_lines[1] == "That folder is inside Deleted Items"
+    assert says_lines[2] == "Left out: 1 asking for a read receipt the sender could get"
+    assert says_lines[-1].startswith("And ") and says_lines[-1].endswith("from other senders")
+
+
+@pytest.mark.parametrize(
+    ("action", "target"),
+    [
+        (
+            "archive",
+            {
+                "folder_id": "AAMkArch",
+                "folder_path": "Archive/" + "x" * 80,
+                "well_known": "archive",
+                "within": None,
+            },
+        ),
+        (
+            "move",
+            {
+                "folder_id": "AAMkJunk",
+                "folder_path": "Junk Email",
+                "well_known": "junkemail",
+                "within": None,
+            },
+        ),
+        (
+            "delete",
+            {
+                "folder_id": "AAMkDeleted",
+                "folder_path": "Deleted Items",
+                "well_known": "deleteditems",
+                "within": None,
+            },
+        ),
+        ("mark_read", None),
+        ("mark_unread", None),
+        ("flag", None),
+        ("unflag", None),
+        ("categorize", {"category": "c" * 27}),
+    ],
+)
+def test_every_tidy_action_fits_62_columns(action, target):
+    says_lines = _built(action, target)
+    assert all(display_width(line) <= PROMPT_WIDTH for line in says_lines), says_lines
+
+
+def test_the_read_receipt_line_fits_at_a_hundred():
+    line = tidy._READ_RECEIPTS.format(n=100)
+    assert line == "Left out: 100 asking for a read receipt the sender could get"
+    assert display_width(line) <= PROMPT_WIDTH
+
+
+def test_a_category_is_held_to_what_a_62_column_line_shows():
+    """ "Add the category «…» to 100 messages" at 62 columns leaves 27 for the name."""
+    assert tidy.category_room() == 27
+    assert tidy.check_category("c" * 27) == "c" * 27
+    with pytest.raises(ValueError, match="at most 27"):
+        tidy.check_category("c" * 28)

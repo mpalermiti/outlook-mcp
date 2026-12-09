@@ -503,6 +503,7 @@ def test_the_membership_window_ends_a_second_past_the_newest_planned_message():
         "Receipts‹›",
         "Re" + "́" * 5 + "ceipts",  # stacked marks the slot trims
         "A category name far too long to be shown whole in one summary line",
+        "Receipts and invoices of 2026",  # 29 columns: a 62-column line shows 27
     ],
 )
 async def test_a_category_is_shown_exactly_as_it_will_be_written_or_refused(

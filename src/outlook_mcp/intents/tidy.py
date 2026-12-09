@@ -28,8 +28,11 @@ acting after the call, so such a plan routes ``far_reaching`` (§5.2), whose act
 later version adds: the plan comes back for review only (``blocked``, "needs a later
 version") and is not stored.
 
-**What the person reads** (``summarize``): at most 10 lines of 70 columns, from fixed
-templates. Folder paths and category names are the user's own words and may be
+**What the person reads** (``summarize``): at most 10 lines of 62 columns
+(``says.PROMPT_WIDTH``, as schedule and undo), from fixed templates. P-UI1 on Claude
+Code 2.1.340 (2026-12-09): a line of 66 to 70 columns wraps onto a second row of an
+80-column approval prompt, and tidy's longest summary at 70 hid its first line on
+80×24. Folder paths and category names are the user's own words and may be
 right-to-left, so each sits in its line's «…» slot (``says.py``, review R2-2).
 Senders are addresses, which are ASCII. Nothing here is other people's text but the
 subjects in the ``messages`` section, under ``others_wrote``.
@@ -66,7 +69,7 @@ from outlook_mcp.intents.envelope import (
 from outlook_mcp.intents.people import parse_time, sender_of
 from outlook_mcp.intents.says import (
     FROM_NOW_ON,
-    SAYS_MAX_WIDTH,
+    PROMPT_WIDTH,
     SLOT_MAX_WIDTH,
     display_width,
     slot,
@@ -434,11 +437,11 @@ _WHERE = {
     ("within", "junkemail"): "That folder is inside Junk Email",
     ("well_known", "junkemail"): "That folder is Junk Email",
 }
-_READ_RECEIPTS = "Left out: {n} asking for a read receipt, which could tell the sender"
+_READ_RECEIPTS = "Left out: {n} asking for a read receipt the sender could get"
 SAYS_LINES = 10
 
 
-def _room(before: str, after: str = "", width: int = SAYS_MAX_WIDTH) -> int:
+def _room(before: str, after: str = "", width: int = PROMPT_WIDTH) -> int:
     """Columns the «…» slot has in a line, as ``says.slot_line`` reckons them."""
     return min(SLOT_MAX_WIDTH, width - display_width(before + after) - 2)
 
@@ -467,12 +470,12 @@ def _from_left(text: str, room: int) -> str:
     return "…" + text
 
 
-def fit_path(path: str, before: str, after: str = "", *, width: int = SAYS_MAX_WIDTH) -> str:
-    """``_path`` for a line of ``width`` columns (undo's, at ``says.PROMPT_WIDTH``)."""
+def fit_path(path: str, before: str, after: str = "", *, width: int = PROMPT_WIDTH) -> str:
+    """``_path`` for a line of ``width`` columns (undo's too)."""
     return _path(path, before, after, width=width)
 
 
-def _path(path: str, before: str, after: str = "", *, width: int = SAYS_MAX_WIDTH) -> str:
+def _path(path: str, before: str, after: str = "", *, width: int = PROMPT_WIDTH) -> str:
     """A folder path that fits its line's slot.
 
     It always keeps its **top** folder, which says where the folder lives (Deleted
@@ -511,9 +514,11 @@ def _action_line(plan: Mapping[str, Any]) -> str:
     messages = _messages(n)
     if action in ("archive", "move"):
         before = f"{action.capitalize()} {messages} to "
-        return slot_line(before, _path(target["folder_path"], before))
+        return slot_line(before, _path(target["folder_path"], before), width=PROMPT_WIDTH)
     if action == "categorize":
-        return slot_line("Add the category ", target["category"], f" to {messages}")
+        return slot_line(
+            "Add the category ", target["category"], f" to {messages}", width=PROMPT_WIDTH
+        )
     return {
         "delete": f"Delete {messages}: they go to Deleted Items",
         "mark_read": f"Mark {messages} as read",
@@ -544,7 +549,7 @@ def _which_line(plan: Mapping[str, Any]) -> str:
     else:
         shown = count["total_display"] if count["exact"] else f"{count['total'] or read:,}+"
         before = f"Which: the oldest {read:,} of {shown} matching in "
-    return slot_line(before, _path(path, before))
+    return slot_line(before, _path(path, before), width=PROMPT_WIDTH)
 
 
 def _received_line(plan: Mapping[str, Any]) -> str:
@@ -555,7 +560,7 @@ def _received_line(plan: Mapping[str, Any]) -> str:
 
 def _packed(openings: tuple[str, ...], parts: list[str]) -> tuple[list[str], list[str]]:
     """``parts`` joined by ", " into lines opened by each of ``openings`` in turn,
-    within 70 columns. A part that doesn't fit is passed over, not a stop (review S2):
+    within 62 columns. A part that doesn't fit is passed over, not a stop (review S2):
     returns the lines and the parts that fit nowhere."""
     lines: list[str] = []
     rest = list(parts)
@@ -563,7 +568,7 @@ def _packed(openings: tuple[str, ...], parts: list[str]) -> tuple[list[str], lis
         line, left = "", []
         for part in rest:
             trial = f"{line}, {part}" if line else f"{opening}{part}"
-            if display_width(trial) <= SAYS_MAX_WIDTH:
+            if display_width(trial) <= PROMPT_WIDTH:
                 line = trial
             else:
                 left.append(part)
@@ -613,9 +618,13 @@ def _from_now_on_lines(plan: Mapping[str, Any]) -> list[str]:
         lines = [f"{FROM_NOW_ON}{_RULE_VERBS[action]} new mail from {who}"]
         if action in ("archive", "move"):
             before = "The rule moves it to "
-            lines.append(slot_line(before, _path(target["folder_path"], before)))
+            lines.append(
+                slot_line(before, _path(target["folder_path"], before), width=PROMPT_WIDTH)
+            )
         elif action == "categorize":
-            lines.append(slot_line("The rule adds the category ", target["category"]))
+            lines.append(
+                slot_line("The rule adds the category ", target["category"], width=PROMPT_WIDTH)
+            )
         else:
             lines.append("The rule marks it read")
     packed, rest = _packed(("Rule senders: ", "More rule senders: "), senders)

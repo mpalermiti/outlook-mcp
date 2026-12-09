@@ -17,6 +17,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   - In the project's eval, agents had tried `words=""` for Junk, the Other mail, all mail before a date and every rule, and every such call was refused; one run spent 14 searches listing the Other mail a day at a time.
   - The tool's description was cut to make room, so the per-turn cost is unchanged.
 
+### Fixed (preview)
+- `outlook_tidy`'s summary holds every line to 62 columns, as schedule's and undo's do. On an 80-column terminal, Claude Code 2.1.340's approval prompt for `outlook_carry_out` wrapped tidy's longest lines (up to 70) onto two rows and hid the summary's first line. Folder paths are cut a little sooner, a sender line holds fewer addresses (the rest are counted in "And N messages from other senders"), and a category must fit 27 columns to be shown whole, or it is refused as before. The read-receipt line now reads "Left out: N asking for a read receipt the sender could get".
+
 ## [1.36.0] — 2026-12-08
 
 The intent tools, still an opt-in preview, can now act: in your own mailbox only, and never
