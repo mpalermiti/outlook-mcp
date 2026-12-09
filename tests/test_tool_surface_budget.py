@@ -560,6 +560,10 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # and folder narrow mail" (a refusal names the kinds an argument applies to). find is
 # 245, a 353-character description, as before; the thirteen 2,289; default + intents
 # 84 / 13,495; `intents` alone 22 / 3,493; all groups 91 / 14,649. No raise.
+# Its review: `limit` loses its advertised default (a rule listing defaults to every
+# rule, mail to 5), -14, which buys back the window examples "(today, +7d, A/B)". find
+# 245, a 368-character description; the thirteen 2,290; default + intents 84 / 13,495;
+# `intents` alone 22 / 3,494; all groups 91 / 14,650: main's numbers. No raise.
 INTENT_TOOLS_CEILING = 2_290
 INTENTS_SELECTION_CEILING = 13_600
 

@@ -7,7 +7,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Changed (preview)
-- `outlook_find` (intents preview) lists without search words. Leave `words` out and it lists mail newest first: one folder, or all mail, narrowed by `sender`, `after`, `before` and `has_file`, up to 25 at a time (a search still shows at most 10). The answer is `answered` rather than candidates to choose from, and its count is exact. When more remain, the `coverage` line names the `before` value that lists the next 25, skipping none. A new `tab` argument picks the Inbox's Focused or Other mail, in a listing or a search, so "anything I shouldn't miss in my Other inbox?" takes one call. With `kind="rule"` and no words it lists every Inbox rule. In the project's eval, agents had tried `words=""` for Junk, the Other mail, all mail before a date and every rule, and every such call was refused; one run spent 14 searches listing the Other mail a day at a time. The tool's description was cut to make room, so the per-turn cost is unchanged.
+- `outlook_find` (intents preview) lists without search words.
+  - Leave `words` out and it lists mail newest first: one folder, or all mail, narrowed by `sender`, `after`, `before` and `has_file`, up to 25 at a time. A search still shows at most 10.
+  - The answer is `answered` rather than candidates to choose from. It is counted, exactly when Outlook returns a count, and otherwise as "at least".
+  - When more remain, the `coverage` line names the `before` value for the next page. A page boundary inside one second shows that second again rather than skip it. When more messages share one second than a page holds, the line says that some of them are not listed, and how to narrow to them.
+  - A new `tab` argument picks the Inbox's Focused or Other mail, in a listing or a search, so "anything I shouldn't miss in my Other inbox?" takes one call.
+  - With `kind="rule"` and no words, it lists every Inbox rule.
+  - Asking for messages in Drafts is refused and points to `outlook_list_drafts`: drafts aren't messages to find. Before, a search there said nothing matched.
+  - In the project's eval, agents had tried `words=""` for Junk, the Other mail, all mail before a date and every rule, and every such call was refused; one run spent 14 searches listing the Other mail a day at a time.
+  - The tool's description was cut to make room, so the per-turn cost is unchanged.
 
 ## [1.36.0] — 2026-12-08
 

@@ -43,8 +43,7 @@ import re
 from collections.abc import Collection
 from dataclasses import dataclass, field
 
-from outlook_mcp.intents.envelope import cut
-from outlook_mcp.intents.resolver import LIST_MAX
+from outlook_mcp.intents.envelope import LIST_MAX, cut
 
 COVERAGE_MAX = 600
 
@@ -765,9 +764,17 @@ def _find_listing(env: dict, loaded: Collection[str], facts: Facts) -> str:
     facts.lead = "Listed"
     facts.retry = "call again"
     facts.cuts = {**_common_cuts(loaded), **facts.cuts}
+    limit = u.get("limit")
+    raise_limit = f"raise limit, up to {LIST_MAX}"
     if u.get("kind") == "rule":
         facts.reads.append(("every Inbox rule", ("matches",)))
-        facts.whole = "Complete: there are no Inbox rules." if _none(env) else facts.whole
+        # A rule item is its name, state and place: not what the rule does (review N4).
+        does = _tool(loaded, LIST_RULES, f" ({LIST_RULES} shows what each does)") or ""
+        facts.whole = (
+            "Complete: there are no Inbox rules."
+            if _none(env)
+            else f"Complete: every Inbox rule is listed, by name only{does}."
+        )
         more = _tool(loaded, LIST_RULES, f"{LIST_RULES} lists them all") or NO_ROUTE
     else:
         if filters.get("tab"):
@@ -782,10 +789,19 @@ def _find_listing(env: dict, loaded: Collection[str], facts: Facts) -> str:
         more = f"call again with before={before}" if before else NO_ROUTE
         facts.trimmed = more
         facts.after = _bodies(env, loaded)
+        crowded = u.get("crowded_second")
+        if crowded:
+            # Review S1: no `before` lists the rest of one second; the next call goes
+            # on past it, so say what that leaves out and what reaches it.
+            ways = "narrow by sender, has_file or tab"
+            if limit != LIST_MAX and not env.get("trimmed"):
+                ways = f"{raise_limit}, or {ways}"
+            facts.bounds.append(
+                f"more messages share the second {crowded} than this answer lists, so some "
+                f"of them are not listed ({ways})"
+            )
     if u.get("not_searched") and env["sections"][0]["status"] == "ok":
         facts.bounds.append("only the first page of rules was read")
-    limit = u.get("limit")
-    raise_limit = f"raise limit, up to {LIST_MAX}"
     facts.rest = {"matches": more if limit == LIST_MAX else f"{raise_limit}, or {more}"}
     if more == NO_ROUTE and limit != LIST_MAX:
         facts.rest = {"matches": raise_limit}

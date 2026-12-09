@@ -1904,7 +1904,7 @@ Every page uses the same conventions:
 | `folder` | str | all mail | message, thread, file | a folder reference |
 | `task_list` | str | all lists except `flaggedEmails` | task | |
 | `tab` | `"focused" \| "other"` | — | message | as built 1.36.1: the Inbox's Focused or Other mail (§4.1 `focused`); folder left out or `inbox` |
-| `limit` | int | 5 | all | 1–10; a listing 1–25 |
+| `limit` | int | 5; a rule listing 25 | all | 1–10; a listing 1–25 |
 
 **Output:**
 - `outcome`: `exact`, `single`, `candidates` or `nothing_found`; a listing `answered` (below).
@@ -1934,36 +1934,49 @@ Maximum **23**, under a ceiling of 30. As built since step 7a step 0, a mail sea
 
 **As built (1.36.1): a listing, with no words.** In the 7a eval (B078, B106, H029, H030), agents asked find for what is in a folder: `words=""` with limits of 25 or 50, for Junk, the Inbox, all mail before a date, every rule. Every such call was refused, and in H030 ("my Other inbox") the agents spent up to 14 searches for "example" or "the", a day at a time, to list the Other mail that catch_up only counts.
 - **`words` is optional.** Left out, or blank, find lists instead of searching: `kind="message"`, the mail a filter selects in `folder` (all mail without one); `kind="rule"`, every Inbox rule. Any other kind without words is refused, naming the two.
+- **Drafts are refused** (review of #310, S2). A draft is not a message, so a listing of Drafts would be empty and say so. A message, thread or file call whose folder is Drafts, by name, is refused before any request: "outlook_list_drafts lists them, and find(kind=draft) with words searches them". `outlook_list_drafts` is in the follow-up core (§10.5), so it is loaded whenever find is. A folder given by its id costs one read of the Drafts folder's id to tell. Refusing is the simpler correct option: listing drafts under `kind="draft"` would be a second listing path and a new query shape for the same answer the classic tool already gives.
 - **Filter mode (§4.3), one `$filter`:**
   - date clauses first, with the floor when nothing bounds the start (InefficientFilter);
+  - one sender at most: an OR group would be a shape no live guard covers, so `filter_query` refuses two (review N2);
   - then `isDraft eq false`: a draft is not a message, and left out by the filter it is left out of the count too;
   - then `from` (a name goes through the light path, as for a search), `hasAttachments` and `inferenceClassification`.
   - `$orderby=receivedDateTime desc`, `$count=true`, `$top` = `limit` + 1. The list and the sent table share one `$batch` (1.8).
   - No `$search`: no id translation, no `search_match` reason, no `search_ranked` or `index_lag_possible` warning.
-- **Cap 25** (`LIST_MAX`); the default stays 5. 25 messages with every free-text field at its cap (1.3) and Outlook.com-length ids fit the 24,000-character cap untrimmed (`test_a_full_listing_of_long_messages_fits_the_size_cap`). On the eval mailbox a message item is 650–850 characters, so 25 make about 18,000. A search stays at 1–10; its refusal says a listing takes 25.
+- **Cap 25** (`LIST_MAX`, in `envelope.py`).
+  - Mail defaults to 5. A rule listing defaults to every rule, up to 25: `limit` has no advertised default.
+  - 25 messages with every free-text field at its cap (1.3) and Outlook.com-length ids fit the 24,000-character cap untrimmed (`test_a_full_listing_of_long_messages_fits_the_size_cap`). A page where every message also carries a flag, a failed sender check, high importance and files trims by one, and the `before` it names still skips none.
+  - On the eval mailbox a message item is 650–850 characters, so 25 make about 18,000.
+  - A search stays at 1–10; its refusal says a listing takes 25.
 - **Order:** newest first by received time, in Graph's order; rules by `sequence`. Nothing is ranked: a listing answers what is there.
 - **Outcome `answered`**, as the read tools answer, even when the listing is empty. It is `incomplete` when the listing did not finish. A sender's name that is not one person answers as a search does: `candidates` (the people) or `nothing_found`. A listing is never `candidates`: the instructions' bullet ("call again only with a candidate offered in `next`; if none is, ask the user") would stop an agent from reading it.
-- **Total:** `@odata.count`, exact (P-F1). Without it, the shown count plus one, shown as "N+", with `total_exact` false.
+- **Total:** `@odata.count`, exact (P-F1). With a row past the page in hand, a count no larger than the page is behind the read and is not taken (review S3). Without a count, the total is the shown count plus one, shown as "N+", with `total_exact` false. Either way a page with more after it says "Shown in part", never "Complete".
 - **Paging: `before`, no cursor.** find has no cursor (§7 is catch_up's), and a new argument costs every turn. The next page is the same call with `before`, an instant find already takes.
   - `understood.next_before` holds it, and the coverage line names it.
   - `before` is exclusive. So it is the last shown message's time when the next one is older.
-  - When the next one shares that second, it is a second later: the next page repeats those rather than skip one.
-  - When the size cap trims a listing, it moves to a second past the newest message left out.
+  - When the next one shares that second, it is a second later: the next page repeats those rather than skip one. That is progress only while the page reaches a newer second (`resolver.continuation`).
+  - A page wholly inside one second with more of it to follow (more messages in a second than the page holds) cannot be continued: Graph gives whole seconds and no finer tie-break. A second later would list the same page forever (review S1). So `before` is that second, which goes on to older mail. `understood.crowded_second` names it, and the line says "Partial: more messages share the second … than this answer lists, so some of them are not listed (raise limit, up to 25, or narrow by sender, has_file or tab)". A `before` never lists the same page again.
+  - When the size cap trims a listing, the same rule runs from the newest message left out. Trimmed to nothing, no `before` is named.
 - **`tab`** (`focused` or `other`, kind message): the Inbox's Focused or Other mail, §4.1's `focused`. With no folder it is the Inbox; another folder is refused. A listing sends it as the `inferenceClassification` clause. With words it is checked on what the search returned, like the sender and the dates: KQL can't name it.
 - **The coverage line:**
   - Read clause: "Listed mail in that folder, newest first." Also "mail in every folder", "the Inbox's Other mail" or "every Inbox rule".
   - Past the cap: "Shown in part: matches lists 25 of 143 (call again with before=…)". When `limit` is lower, "raise limit, up to 25, or" comes first.
   - Empty: "Complete: nothing is there." With any filter, "… that fits"; for rules, "there are no Inbox rules".
+  - Rules: "Complete: every Inbox rule is listed, by name only", with "(outlook_list_rules shows what each does)" when it is loaded. A rule item is its name, state and place, not what it does (review N4).
   - Unfinished: "call again".
   - `senders_not_checked` counts shown messages whose sender check was due and missing (Partial).
   - Built from fixed words and the server's own UTC time.
 - **Rules:** a rules reply with a nextLink is not claimed whole ("only the first page of rules was read"), with words or without.
 - **Counted requests, worst case:** a folder path (2), a sender's name (the light path, 6), the list (1), and header reads where a list lacks headers (5): 14. A folder by name is typically 3: the folder lookup, then the list and the sent table in one batch.
-- **Docstring:** 353 characters; the 13 tools' surface is unchanged at 2,289 proxy tokens. To make room, the first line's list of kinds went (the `kind` enum lists them), as did "else ranked `candidates`" (the instructions' candidates bullet says it), the window examples (the instructions give the grammar) and "sender, after, before and folder narrow mail" (a refusal names the kinds an argument applies to). The instructions are unchanged.
+- **Docstring:** 368 characters. The 13 tools' surface is main's, 2,290 proxy tokens.
+  - To make room, these went: the first line's list of kinds (the `kind` enum lists them), "else ranked `candidates`" (the instructions' candidates bullet says it), "sender, after, before and folder narrow mail" (a refusal names the kinds an argument applies to), and `limit`'s advertised default.
+  - The window examples "(today, +7d, A/B)" stay.
+  - The instructions are unchanged.
 - **Live guards** (read-only, `tests/test_live_intent_queries.py`):
   - the listing's `$filter` with `$count` and `$orderby` desc, in the Inbox and over all mail;
   - both date bounds, each tab, and the `from` and `hasAttachments` clauses;
-  - find end to end through the batch: the batched `$count` and a next page that skips nothing.
+  - Junk (H029's call), and every clause in one filter;
+  - a `$search` reply carrying `inferenceClassification`, which a search with `tab` checks;
+  - find end to end through the batch: the batched `$count`, and a next page that skips nothing (a listing of six holds nothing the two pages of three left out).
 
 ### 12.2 `outlook_catch_up`
 

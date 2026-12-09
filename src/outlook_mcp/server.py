@@ -2323,14 +2323,15 @@ async def outlook_find(
     folder: str | None = None,
     task_list: str | None = None,
     tab: Literal["focused", "other"] | None = None,
-    limit: int = 5,
+    limit: int | None = None,
 ) -> dict:
     """Find or list one kind of item.
 
     `words`: names, search words, or an exact id, address or <Message-ID>; none lists
     mail newest first (limit up to 25) or every rule. `single` only for an exact
-    reference or someone you wrote to. tab: the Inbox's focused or other mail; window:
-    events and tasks. `coverage` says if it is whole; follow up only where it says.
+    reference or someone you wrote to. tab: the Inbox's focused or other mail; window
+    (today, +7d, A/B): events, tasks. `coverage` says if it is whole; follow up only
+    where it says.
     """
     return await intent_find.find_items(
         _get_graph_client(ctx),

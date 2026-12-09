@@ -461,20 +461,69 @@ def _newest_first(rows: list[dict]) -> bool:
     return None not in times and times == sorted(times, reverse=True)
 
 
-@pytest.mark.parametrize("folder", ["inbox", None])
+@pytest.mark.parametrize("folder", ["inbox", "junkemail", None])
 async def test_a_listing_is_counted_newest_first_and_holds_no_draft(lookup, folder):
     """The floor first (InefficientFilter), `isDraft eq false`, `$orderby` desc and
-    `$count` together: Graph takes them, orders the rows and counts them (P-F1)."""
+    `$count` together: Graph takes them, orders the rows and counts them (P-F1). Junk
+    is H029's own call; an empty folder still proves the shape and the count."""
     body = await _listed(lookup, MailSelection(folder=folder))
     rows = body.get("value") or []
+    count = body.get("@odata.count")
+    assert isinstance(count, int) and count >= len(rows), "P-F1: `$count` must count the rows"
     if not rows:
-        pytest.skip(f"nothing listed in {folder or 'all mail'}")
+        pytest.skip(f"nothing listed in {folder or 'all mail'} (the query was taken)")
     assert len(rows) <= 26, "$top is the limit and one more"
     assert _newest_first(rows), "a listing must come newest first"
     assert all(r.get("isDraft") is False for r in rows), "drafts are left out by the filter"
-    count = body.get("@odata.count")
-    assert isinstance(count, int) and count >= len(rows), "P-F1: `$count` must count the rows"
     assert all("internetMessageHeaders" in r for r in rows), "P-F5: the sender check reads these"
+
+
+async def test_every_clause_at_once_is_taken_and_keeps_its_message(lookup):
+    """InefficientFilter is about the combination (review of #310, S4): both dates, a
+    sender, `hasAttachments` and `inferenceClassification` in one filter, built around
+    one Inbox message, which must come back, with only rows that meet every clause."""
+    rows = (await _listed(lookup, MailSelection(folder="inbox"))).get("value") or []
+    rows = [r for r in rows if sender_of(r)[0] and r.get("inferenceClassification")]
+    if not rows:
+        pytest.skip("no Inbox message with a sender and a tab")
+    row = rows[0]
+    address = sender_of(row)[0].lower()
+    at = parse_time(row["receivedDateTime"])
+    selection = MailSelection(
+        folder="inbox",
+        from_=[address],
+        newer_than=at - timedelta(days=1),
+        older_than=at + timedelta(seconds=1),
+        has_attachments=bool(row.get("hasAttachments")),
+        focused=row["inferenceClassification"],
+    )
+    listed = (await _listed(lookup, selection)).get("value") or []
+    assert row["id"] in {r["id"] for r in listed}, "the message the filter was built on"
+    for r in listed:
+        assert (sender_of(r)[0] or "").lower() == address
+        assert selection.newer_than <= parse_time(r["receivedDateTime"]) < selection.older_than
+        assert bool(r.get("hasAttachments")) is selection.has_attachments
+        assert r.get("inferenceClassification") == selection.focused
+
+
+async def test_a_search_reply_carries_the_tab_for_the_local_check(lookup):
+    """`words` with `tab` keeps only search hits whose `inferenceClassification` is the
+    tab (selection.matches_locally): a reply without it would answer nothing_found."""
+    rows = (await _listed(lookup, MailSelection(folder="inbox"), 10)).get("value") or []
+    word = next((w for w in (_word_of(r.get("subject")) for r in rows) if w), None)
+    if word is None:
+        pytest.skip("no Inbox subject with a plain word")
+    body = await lookup.graph.get(
+        "/me/mailFolders/inbox/messages",
+        {
+            "$search": search_kql(MailSelection(words=word)),
+            "$select": resolver.MESSAGE_SELECT,
+            "$top": resolver.SEARCH_TOP,
+        },
+    )
+    hits = body.get("value") or []
+    assert hits, f"a word from an Inbox subject found nothing: {word!r}"
+    assert all(r.get("inferenceClassification") in ("focused", "other") for r in hits)
 
 
 async def test_a_listings_dates_bound_it_both_ways(lookup):
@@ -552,6 +601,27 @@ async def test_find_lists_a_folder_and_its_next_page_skips_nothing(real_graph_cl
     repeated = [i for i in rest["sections"][0]["items"] if i["id"] in shown]
     # Only messages from the boundary's own second may show twice.
     assert all(parse_time(i["received"]) == oldest_shown for i in repeated)
+    # Skips nothing (review S4): one listing of six holds nothing, newer than the second
+    # page's oldest second, that the two pages of three left out.
+    if "crowded_second" in first["understood"] or "crowded_second" in rest["understood"]:
+        pytest.skip("a second holds more than a page here; the line names it instead")
+    six = await find_items(
+        real_graph_client,
+        kind="message",
+        folder="inbox",
+        limit=6,
+        zone="UTC",
+        signed_in=None,
+        loaded_tools=frozenset(),
+    )
+    paged = shown | {i["id"] for i in rest["sections"][0]["items"]}
+    floor = min(parse_time(i["received"]) for i in rest["sections"][0]["items"])
+    missed = [
+        i["id"]
+        for i in six["sections"][0]["items"]
+        if parse_time(i["received"]) > floor and i["id"] not in paged
+    ]
+    assert missed == [], "paging by `before` skipped a message"
 
 
 @pytest.mark.parametrize(
@@ -559,6 +629,8 @@ async def test_find_lists_a_folder_and_its_next_page_skips_nothing(real_graph_cl
     [
         {"kind": "message", "tab": "other", "after": "30d", "limit": 25},
         {"kind": "message", "before": "90d", "limit": 25},
+        {"kind": "message", "folder": "junkemail", "limit": 25},
+        {"kind": "message", "words": "the", "tab": "other"},
         {"kind": "rule"},
     ],
 )
@@ -566,7 +638,10 @@ async def test_find_lists_within_its_ceiling(real_graph_client, args):
     env = await find_items(
         real_graph_client, zone="UTC", signed_in=None, loaded_tools=frozenset(), **args
     )
-    assert env["outcome"] in ("answered", "incomplete")
+    if "words" in args:  # a search with a tab: checked on what the search returned
+        assert env["outcome"] in ("single", "candidates", "nothing_found", "incomplete")
+    else:
+        assert env["outcome"] in ("answered", "incomplete")
     assert env["graph_requests"] <= 30
     for failure in env["failed_sections"]:
         # Only a mailbox that refuses inbox rules may leave the section unanswered.

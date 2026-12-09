@@ -9,7 +9,7 @@ made where Graph's behaviour on a personal mailbox is not yet probed.
 """
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -531,7 +531,9 @@ def listing_box(n: int = 7, *, folder: str = "receipts-id") -> Mailbox:
             f"r{k}",
             f"shop{k}@example.com",
             f"Receipt {k}",
-            when=f"2026-11-{10 + k:02d}T09:00:00Z",
+            when=(datetime(2026, 11, 10, 9, tzinfo=timezone.utc) + timedelta(days=k)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
             folder=folder,
             attachments=k % 2 == 0,
             headers=auth_header("pass", "example.com"),
@@ -616,13 +618,133 @@ async def test_at_the_limit_the_rest_is_only_the_before(fake):
     assert "raise limit" not in env["coverage"]
 
 
-async def test_a_page_that_ends_inside_one_second_repeats_rather_than_skips(fake):
+# A second several messages share, for the paging tests (review S1, N8).
+T = "2026-11-20T09:00:00Z"
+
+
+def timed_box(times: list[str]) -> Mailbox:
+    """A Receipts folder holding one message per time, named t0, t1, … in that order."""
+    box = listing_box(0)
+    box.received += [
+        received(f"t{n}", f"shop{n}@example.com", f"Receipt {n}", when=when, folder="receipts-id")
+        for n, when in enumerate(times)
+    ]
+    return box
+
+
+async def pages(fake, box, limit: int, most: int = 10) -> list[dict]:
+    """Every page of a listing, following the `before` each one names, at most ``most``."""
+    found, before = [], None
+    for _ in range(most):
+        fake.routes.clear()
+        fake.seen.clear()
+        args = {"before": before} if before else {}
+        env = await run(
+            fake, box, kind="message", words=None, folder="Receipts", limit=limit, **args
+        )
+        found.append(env)
+        before = env["understood"].get("next_before")
+        if before is None:
+            return found
+    raise AssertionError(f"paging did not end within {most} pages")
+
+
+async def test_a_page_ending_inside_a_shared_second_repeats_it_then_moves_on(fake):
+    box = timed_box(["2026-11-21T09:00:00Z", T, T, "2026-11-19T09:00:00Z"])
+    first, second, third = await pages(fake, box, limit=2)
+    assert ids_of(first)[0] == "t0"
+    # The next row shares the last shown second: a second later, so it shows again.
+    assert first["understood"]["next_before"] == "2026-11-20T09:00:01Z"
+    assert set(ids_of(second)) == {"t1", "t2"}
+    assert second["understood"]["next_before"] == T  # the next row is older: no repeat
+    assert ids_of(third) == ["t3"] and "next_before" not in third["understood"]
+    assert {i for env in (first, second, third) for i in ids_of(env)} == {"t0", "t1", "t2", "t3"}
+    for env in (first, second, third):
+        assert "crowded_second" not in env["understood"] and env["partial"] is False
+
+
+async def test_more_messages_in_one_second_than_a_page_never_loop_and_are_named(fake):
+    """Review S1: 30 messages in one second and 3 older, 25 a page. A second past the
+    shared time would return the same page forever; the page moves past the second
+    and says that some of it is not listed, and how to reach it."""
+    box = timed_box([T] * 30 + [f"2026-11-1{n}T09:00:00Z" for n in (7, 6, 5)])
+    first, second = await pages(fake, box, limit=25)
+    assert len(ids_of(first)) == 25
+    assert first["understood"]["next_before"] == T  # past the second, never the same page
+    assert first["understood"]["crowded_second"] == T
+    assert first["partial"] is True
+    assert (
+        f"Partial: more messages share the second {T} than this answer lists, so some of "
+        "them are not listed (narrow by sender, has_file or tab)."
+    ) in first["coverage"]
+    assert f"lists 25 of 33 (call again with before={T})" in first["coverage"]
+    assert ids_of(second) == ["t30", "t31", "t32"]
+    assert not set(ids_of(second)) & set(ids_of(first))
+    assert "crowded_second" not in second["understood"]
+    fake.routes.clear()
+    env = await run(fake, box, kind="message", words=None, folder="Receipts", limit=5)
+    assert "(raise limit, up to 25, or narrow by sender, has_file or tab)" in env["coverage"]
+
+
+async def test_a_count_no_larger_than_the_page_is_not_trusted_when_more_rows_came(fake):
+    """Review S3: four rows for a limit of three, and a count of three. The read saw a
+    row past the page, so the answer is never whole."""
     box = listing_box(4)
-    box.received[-2]["receivedDateTime"] = box.received[-1]["receivedDateTime"]  # r2, r3
-    env = await run(fake, box, kind="message", words=None, folder="Receipts", limit=1)
-    assert ids_of(env) in (["r3"], ["r2"])
-    # A second past the shared time: the next page shows both again, never neither.
-    assert env["understood"]["next_before"] == "2026-11-13T09:00:01Z"
+    box.install(fake)
+
+    def lagging(seen, match):
+        rows = sorted(
+            [r for r in box.received if r["parentFolderId"] == "receipts-id"],
+            key=lambda r: r["receivedDateTime"],
+            reverse=True,
+        )
+        return {"value": rows[: int(seen.params["$top"])], "@odata.count": 3}
+
+    fake.on(r"/me/mailFolders/receipts-id/messages", lagging)
+    env = await find_items(
+        fake.graph_client(),
+        kind="message",
+        folder="Receipts",
+        limit=3,
+        zone="UTC",
+        signed_in=ME,
+        loaded_tools=ALL_TOOLS,
+        now=NOW,
+    )
+    sec = env["sections"][0]
+    assert sec["total"] == 4 and sec["total_display"] == "4+" and sec["total_exact"] is False
+    assert "Complete" not in env["coverage"]
+    assert "Shown in part: matches lists 3 of 4+" in env["coverage"]
+    assert env["understood"]["next_before"]
+
+
+@pytest.mark.parametrize("folder", ["drafts", "Drafts", " drafts "])
+@pytest.mark.parametrize("words", [None, "budget"])
+async def test_the_drafts_folder_is_refused_with_the_call_that_lists_drafts(fake, folder, words):
+    """Review S2: a draft is not a message, so a listing of Drafts was empty and said
+    "Complete: nothing is there". It is refused before any request, naming the tool
+    that lists drafts (in the follow-up core, so loaded whenever find is)."""
+    with pytest.raises(ValueError, match="outlook_list_drafts") as refused:
+        await run(fake, kind="message", words=words, folder=folder)
+    assert "kind=draft" in str(refused.value)
+    assert fake.seen == []
+
+
+async def test_the_drafts_folder_by_its_id_is_refused_too(fake):
+    box = listing_box()
+    box.install(fake)
+    fake.on(r"/me/mailFolders/drafts", lambda seen, m: {"id": LONG_ID})
+    with pytest.raises(ValueError, match="outlook_list_drafts"):
+        await find_items(
+            fake.graph_client(),
+            kind="message",
+            folder=LONG_ID,
+            zone="UTC",
+            signed_in=ME,
+            loaded_tools=ALL_TOOLS,
+            now=NOW,
+        )
+    assert not listing(fake)
 
 
 async def test_a_listing_is_filtered_by_every_field_find_takes(fake):
@@ -750,12 +872,36 @@ async def test_no_words_lists_every_rule_in_rule_order(fake):
     assert env["outcome"] == "answered"
     assert ids_of(env) == ["rule-a", "rule-b"]
     assert env["understood"]["listed"] == "in rule order"
-    assert env["coverage"].startswith("Listed every Inbox rule. Complete")
+    # A rule item is its name, state and place: the line says so (review N4).
+    assert env["coverage"] == (
+        "Listed every Inbox rule. Complete: every Inbox rule is listed, by name only."
+    )
+    fake.routes.clear()
+    env = await run(fake, box, kind="rule", words=None, tools=ALL_TOOLS | {"outlook_list_rules"})
+    assert env["coverage"].endswith("by name only (outlook_list_rules shows what each does).")
     fake.routes.clear()
     box.rules = []
     env = await run(fake, box, kind="rule", words=None)
     assert env["outcome"] == "answered" and ids_of(env) == []
     assert env["coverage"] == "Listed every Inbox rule. Complete: there are no Inbox rules."
+
+
+async def test_a_rule_listing_without_a_limit_lists_every_rule(fake):
+    """Review N3: "or every rule" held only up to the default of 5."""
+    box = mailbox()
+    box.rules = [
+        {"id": f"rule-{n}", "displayName": f"Rule {n}", "isEnabled": True, "sequence": n}
+        for n in range(8)
+    ]
+    env = await run(fake, box, kind="rule", words=None)
+    assert len(ids_of(env)) == 8 and env["understood"]["limit"] == 25
+    fake.routes.clear()
+    env = await run(fake, box, kind="rule", words=None, limit=3)
+    assert len(ids_of(env)) == 3
+    assert "lists 3 of 8 (raise limit, up to 25)" in env["coverage"]
+    fake.routes.clear()
+    env = await run(fake, listing_box(), kind="message", words=None, folder="Receipts")
+    assert env["understood"]["limit"] == 5  # mail keeps the default of 5
 
 
 async def test_a_listing_that_did_not_finish_is_incomplete_and_says_call_again(fake, monkeypatch):
@@ -798,7 +944,9 @@ async def test_a_listing_offers_to_open_the_newest_three(fake):
 
 async def test_a_full_listing_of_long_messages_fits_the_size_cap(fake):
     """The cap of 25 is what fits §1.5's 24,000 characters: 25 messages with every
-    free-text field at its cap and Outlook.com-length ids, untrimmed."""
+    free-text field at its cap and Outlook.com-length ids, untrimmed. A page where every
+    message also carries a flag, a failed sender check, high importance and files
+    trims by one (review N1); the `before` it names then still skips none (below)."""
     box = Mailbox(sent=[letter(["someone@example.com"])])
     box.received = [
         received(
@@ -834,6 +982,27 @@ async def test_a_trimmed_listing_names_a_before_that_skips_nothing(fake, monkeyp
     first_dropped = f"2026-11-{10 + oldest_kept - 1:02d}T09:00:01Z"
     assert env["understood"]["next_before"] == first_dropped
     assert f"before={first_dropped}" in env["coverage"]
+
+
+async def test_a_trim_inside_one_second_moves_past_it_and_a_trim_to_nothing_names_none(
+    fake, monkeypatch
+):
+    """Review N8: a `before` a second past a message left out that shares the first kept
+    one's second would list the same page again."""
+    from outlook_mcp.intents import envelope
+
+    trim = envelope.trim_to_cap
+    box = timed_box([T] * 20)
+    monkeypatch.setattr(envelope, "trim_to_cap", lambda env, cap=6_000: trim(env, cap))
+    env = await run(fake, box, kind="message", words=None, folder="Receipts", limit=20)
+    assert env["trimmed"] is True
+    assert env["understood"]["next_before"] == T
+    assert env["understood"]["crowded_second"] == T
+    monkeypatch.setattr(envelope, "trim_to_cap", lambda env, cap=600: trim(env, cap))
+    fake.routes.clear()
+    env = await run(fake, listing_box(), kind="message", words=None, folder="Receipts")
+    if not ids_of(env):  # trimmed to nothing: no `before` would move on
+        assert "next_before" not in env["understood"]
 
 
 # ── next ──────────────────────────────────────────────────────────────────

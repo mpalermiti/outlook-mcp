@@ -33,6 +33,10 @@ ENVELOPE_VERSION = 1
 # have their own limits and are not counted here, nor is `coverage` (bounded in
 # coverage.py).
 SIZE_CAP = 24_000
+# find's listing (no words, 1.36.1): at most this many items. 25 messages with every
+# free-text field at its cap fit SIZE_CAP; a page where every message also carries a
+# flag, a failed sender check, high importance and files trims by one.
+LIST_MAX = 25
 _UNCAPPED_KEYS = ("plan", "receipt", "cursor", "coverage")
 
 # `outcome` per tool (§1.2). Only the tools built so far.

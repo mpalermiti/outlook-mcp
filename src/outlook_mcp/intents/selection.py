@@ -115,12 +115,12 @@ def filter_query(selection: MailSelection) -> str:
     if selection.older_than is not None:
         clauses.append(f"receivedDateTime lt {utc(selection.older_than)}")
     clauses.append("isDraft eq false")
-    senders = [validate_email(a).replace("'", "''") for a in selection.from_]
-    if len(senders) == 1:
-        clauses.append(f"from/emailAddress/address eq '{senders[0]}'")
-    elif senders:
-        terms = " or ".join(f"from/emailAddress/address eq '{a}'" for a in senders)
-        clauses.append(f"({terms})")
+    if len(selection.from_) > 1:
+        # find passes one sender. An OR group would be a shape no live guard covers.
+        raise ValueError("A listing takes one sender.")
+    for address in selection.from_:
+        quoted = validate_email(address).replace("'", "''")
+        clauses.append(f"from/emailAddress/address eq '{quoted}'")
     if selection.has_attachments is not None:
         clauses.append(f"hasAttachments eq {'true' if selection.has_attachments else 'false'}")
     if selection.focused is not None:

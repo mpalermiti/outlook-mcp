@@ -46,6 +46,7 @@ from outlook_mcp.folder_resolver import (
 )
 from outlook_mcp.intents.budget import NotSupported, RequestBudget
 from outlook_mcp.intents.envelope import (
+    LIST_MAX,
     OTHERS_WROTE_CAPS,
     has_blocking_warning,
     others_wrote,
@@ -89,10 +90,15 @@ KINDS = ("person", "message", "thread", "file", "event", "task", "draft", "rule"
 PURPOSES = ("read", "act")
 WORDS_MAX = 200
 LIMIT_MAX = 10
-# A listing (no words, 1.36.1): mail newest first, or rules. Its most items: 25 messages
-# with every free-text field at its cap fit the 24,000-character answer (§1.5).
+# A listing (no words, 1.36.1): mail newest first, or rules, at most LIST_MAX (envelope).
 LISTS = ("message", "rule")
-LIST_MAX = 25
+# A draft is not a message anyone sent, so mail kinds leave drafts out; a listing of
+# the Drafts folder would say "nothing is there" (review S2). outlook_list_drafts is in
+# the follow-up core, so it is loaded whenever find is.
+DRAFTS_REFUSED = (
+    "Drafts aren't messages to find: outlook_list_drafts lists them, and "
+    "find(kind=draft) with words searches them."
+)
 
 # §2.6, Q1: the newest letters, 100 a page, at most 3 pages.
 SENT_PATH = "/me/mailFolders/sentitems/messages"
@@ -1272,20 +1278,30 @@ def listing_query(selection: MailSelection, limit: int) -> dict:
     }
 
 
-def next_page(shown: list[dict], beyond: dict | None, more: bool) -> datetime | None:
-    """The ``before`` that lists what comes after ``shown`` (newest first), or ``None``.
+def continuation(
+    first: datetime, last: datetime, following: datetime | None
+) -> tuple[datetime, bool]:
+    """Where a newest-first listing goes on: ``(before, crowded)``, ``before`` exclusive.
 
-    ``before`` is exclusive, so the last shown time is enough when the next row is
-    older. When the next row shares that second, or is not known, it is a second later:
-    the next page then shows those again rather than skip one.
+    ``first`` and ``last`` are the newest and oldest shown, ``following`` the next row
+    not shown (``None``: not known). Graph gives whole seconds, so:
+
+    - the next row in an earlier second: ``last``. Nothing repeats, nothing is skipped.
+    - the next row in ``last``'s second, or not known: a second later, so that second
+      shows again rather than lose a row. That is progress only while the page reaches
+      past it to a newer second (review S1).
+    - the whole page in that one second, and more of it may follow: no ``before`` lists
+      the rest of the second (there is no tie-break finer than a second), and a second
+      later would list this page again forever. So ``last``: the next call goes on to
+      older mail, and ``crowded`` is true, for the line to say some of it is not listed.
     """
-    if not more or not shown:
-        return None
-    last = parse_time(shown[-1].get("receivedDateTime"))
-    if last is None:
-        return None
-    following = parse_time(beyond.get("receivedDateTime")) if beyond else None
-    return last if following is not None and following < last else last + timedelta(seconds=1)
+    first, last = first.replace(microsecond=0), last.replace(microsecond=0)
+    if following is not None and following.replace(microsecond=0) < last:
+        return last, False
+    later = last + timedelta(seconds=1)
+    if later <= first:
+        return later, False
+    return last, True
 
 
 async def _listed_mail(lookup: Lookup, filters: Filters, limit: int) -> _Found:
@@ -1297,6 +1313,12 @@ async def _listed_mail(lookup: Lookup, filters: Filters, limit: int) -> _Found:
     path = "/me/messages"
     if filters.folder:
         folder_id = await resolve_folder_id(lookup.sdk, filters.folder)
+        if _id_shaped(filters.folder):
+            # find refuses Drafts by name before any request; a folder given by its id
+            # (a name resolves to an id too, so the reference decides) needs one read.
+            drafts = await lookup.graph.get("/me/mailFolders/drafts", {"$select": "id"}, ids=False)
+            if drafts.get("id") == folder_id:
+                raise ValueError(DRAFTS_REFUSED)
         path = f"/me/mailFolders/{quote(folder_id, safe='')}/messages"
     selection = MailSelection(
         folder=filters.folder,
@@ -1314,8 +1336,11 @@ async def _listed_mail(lookup: Lookup, filters: Filters, limit: int) -> _Found:
     more = len(rows) > limit or bool(body.get("@odata.nextLink"))
     total, exact = len(shown) + (1 if more else 0), not more
     count = body.get("@odata.count")
-    if isinstance(count, int) and not isinstance(count, bool) and count >= len(shown):
-        total, exact = count, True  # P-F1: exact
+    # P-F1: `$count` is exact; but with a row past the page in hand, a count no larger
+    # than the page is behind what was read (review S3), and is not taken.
+    if isinstance(count, int) and not isinstance(count, bool):
+        if count > len(shown) or (count == len(shown) and not more):
+            total, exact = count, True
     table = await lookup.sent_table()
     verdicts = await _verdicts(lookup, _others(shown, table))
     ranked = []
@@ -1328,9 +1353,14 @@ async def _listed_mail(lookup: Lookup, filters: Filters, limit: int) -> _Found:
         "sender_resolved": senders[0] if senders else None,
         "listed": "newest first",
     }
-    next_before = next_page(shown, rows[limit] if len(rows) > limit else None, more)
-    if next_before is not None:
+    next_before = None
+    times = [parse_time(r.get("receivedDateTime")) for r in shown]
+    if more and times and times[0] is not None and times[-1] is not None:
+        beyond = parse_time(rows[limit].get("receivedDateTime")) if len(rows) > limit else None
+        next_before, crowded = continuation(times[0], times[-1], beyond)
         notes["next_before"] = utc(next_before)
+        if crowded:
+            notes["crowded_second"] = utc(next_before)
     unchecked = sum(1 for c in ranked if c.check_missing)
     if unchecked:
         notes["senders_not_checked"] = unchecked

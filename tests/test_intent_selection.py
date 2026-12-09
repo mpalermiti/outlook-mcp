@@ -179,12 +179,11 @@ def test_every_field_has_its_clause_dates_first():
     )
 
 
-def test_several_senders_are_one_or_group_in_a_filter():
-    selection = MailSelection(from_=["a@example.com", "b@example.com"])
-    assert filter_query(selection) == (
-        f"{FLOOR} and isDraft eq false and (from/emailAddress/address eq 'a@example.com'"
-        " or from/emailAddress/address eq 'b@example.com')"
-    )
+def test_a_listing_filter_takes_one_sender():
+    """find passes at most one sender; an OR group would be a shape no live guard covers
+    (review N2), so it is refused rather than built."""
+    with pytest.raises(ValueError, match="one sender"):
+        filter_query(MailSelection(from_=["a@example.com", "b@example.com"]))
 
 
 @pytest.mark.parametrize(

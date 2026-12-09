@@ -22,13 +22,14 @@ Other mail, in a listing by filter and in a search on what came back.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 
 from outlook_mcp.intents import budget, coverage
 from outlook_mcp.intents.budget import RequestBudget, run_sections
 from outlook_mcp.intents.coverage import with_coverage
 from outlook_mcp.intents.envelope import (
+    LIST_MAX,
     build_envelope,
     build_next,
     has_blocking_warning,
@@ -37,12 +38,13 @@ from outlook_mcp.intents.envelope import (
     utc,
 )
 from outlook_mcp.intents.resolver import (
+    DRAFTS_REFUSED,
     KINDS,
     LIMIT_MAX,
-    LIST_MAX,
     LISTS,
     Filters,
     check_words,
+    continuation,
     list_items,
     open_lookup,
     resolve,
@@ -69,6 +71,8 @@ APPLIES_TO = {
 }
 # The Inbox's two halves under Focused Inbox (Graph's inferenceClassification).
 TABS = ("focused", "other")
+# `limit` when not given: 5, and every rule (up to LIST_MAX) for a rule listing.
+LIMIT_DEFAULT = 5
 # The longest event window find reads (§3.2).
 EVENT_WINDOW_DAYS = 400
 # Suggested next calls, by the kind of a match (§12.1): for at most this many.
@@ -110,18 +114,35 @@ def _limit_error(listing: bool) -> ValueError:
     )
 
 
-def _resumed(items: list[dict], kept: list[dict], next_before: str | None) -> str | None:
-    """The ``before`` for the rest of a listing the size cap trimmed: a second past the
-    newest message left out, so the next page skips none (it may repeat a few)."""
+def _instant_of(item: dict) -> datetime | None:
+    moment = item.get("received")
+    if not isinstance(moment, str):
+        return None
+    return datetime.strptime(moment, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def _resume(understood: dict, items: list[dict], kept: list[dict]) -> None:
+    """Where a listing the size cap trimmed goes on (``understood.next_before``).
+
+    The rest starts at the newest message left out, so its second is listed again
+    (``continuation``), unless the first kept one shares that second: then it goes on
+    past it and names it as crowded (review N8). Trimmed to nothing, no ``before``
+    would move on, so none is named.
+    """
     left = {i.get("id") for i in kept}
-    for item in items:
-        if item.get("id") not in left:
-            moment = item.get("received")
-            if not isinstance(moment, str):
-                return next_before
-            missed = datetime.strptime(moment, "%Y-%m-%dT%H:%M:%SZ") + timedelta(seconds=1)
-            return utc(missed.replace(tzinfo=timezone.utc))
-    return next_before
+    dropped = [i for i in items if i.get("id") not in left]
+    if not dropped:
+        return
+    first = _instant_of(kept[0]) if kept else None
+    missed = _instant_of(dropped[0])
+    understood.pop("next_before", None)
+    understood.pop("crowded_second", None)
+    if first is None or missed is None:
+        return
+    before, crowded = continuation(first, missed, missed)
+    understood["next_before"] = utc(before)
+    if crowded:
+        understood["crowded_second"] = utc(before)
 
 
 def _suggestions(items: list[dict]) -> list[dict]:
@@ -151,7 +172,7 @@ async def find_items(
     folder: str | None = None,
     task_list: str | None = None,
     tab: str | None = None,
-    limit: int = 5,
+    limit: int | None = None,
     zone: str = "UTC",
     signed_in: str | None = None,
     loaded_tools: frozenset[str] = frozenset(),
@@ -178,6 +199,8 @@ async def find_items(
             "list mail (kind message) or every rule (kind rule)."
         )
     words = None if listing else check_words(words)
+    if limit is None:
+        limit = LIST_MAX if listing and kind == "rule" else LIMIT_DEFAULT
     most = LIST_MAX if listing else LIMIT_MAX
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= most:
         raise _limit_error(listing)
@@ -203,6 +226,8 @@ async def find_items(
     for name, value in (("folder", folder), ("task_list", task_list)):
         if value is not None:
             check_words(value, name)
+    if folder is not None and folder.strip().lower().replace(" ", "") == "drafts":
+        raise ValueError(DRAFTS_REFUSED)  # mail kinds leave drafts out (review S2)
     if tab is not None:
         if tab not in TABS:
             raise ValueError("tab must be 'focused' or 'other': the Inbox's two halves.")
@@ -302,10 +327,7 @@ async def find_items(
         capped=capped,
     )
     if listing and env["trimmed"]:
-        # The size cap left out the oldest shown: the rest starts at the newest of those.
-        resumed = _resumed(items, env["sections"][0]["items"], understood.get("next_before"))
-        if resumed is not None:
-            env["understood"]["next_before"] = resumed
+        _resume(env["understood"], items, env["sections"][0]["items"])
     return with_coverage(
         env,
         coverage.find(
