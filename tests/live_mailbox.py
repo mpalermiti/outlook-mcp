@@ -45,6 +45,7 @@ import sys
 import time
 import warnings
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
@@ -249,17 +250,31 @@ def _get(http, path: str, params: dict | None = None, headers: dict | None = Non
     return response.json()
 
 
+class ListingTooLongError(RuntimeError):
+    """A listing ran past its page cap, so what it would report is incomplete."""
+
+
 def _get_all(
     http, path: str, params: dict | None = None, headers: dict | None = None, pages: int = 20
 ) -> list[dict]:
+    """Every row of a listing, following ``@odata.nextLink`` for up to ``pages`` pages.
+
+    Past the cap it raises (:class:`ListingTooLongError`) rather than stop quietly: a
+    leftovers count or a clean-up that missed rows would read as complete.
+    """
     found: list[dict] = []
     page = _get(http, path, params, headers)
-    for _ in range(pages):
+    for _ in range(pages - 1):
         found += page.get("value", [])
         link = page.get("@odata.nextLink")
         if not link:
-            break
+            return found
         page = _get(http, link, None, headers)
+    found += page.get("value", [])
+    if page.get("@odata.nextLink"):
+        raise ListingTooLongError(
+            f"{path} runs past {pages} pages; raise the cap rather than report part of it"
+        )
     return found
 
 
@@ -283,11 +298,13 @@ CONTACT_FIELDS = "id,displayName,givenName,middleName,surname,emailAddresses,par
 # Every contact request asks for immutable ids, which survive the move to Deleted
 # Items: one id names the contact before a soft delete and after it.
 IMMUTABLE_IDS = {"Prefer": 'IdType="ImmutableId"'}
-# How Graph says "not this way" rather than "failing": the next way is tried. A
-# throttle or a server error is raised instead, as for messages: say so, don't settle
-# for less. 403 is how Exchange refuses a delete it won't do ("Object cannot be
-# deleted", seen live on a message purged twice).
-_NOT_THIS_WAY = (400, 403, 404, 405, 501)
+# How Graph says "not this way" rather than "failing": the next way is tried. Anything
+# else is raised at once, as for messages: a throttle or a server error, and a 403
+# too, which is also how a blocked account or a missing permission answers. An account
+# saying stop gets no further write.
+_NOT_THIS_WAY = (400, 404, 405, 501)
+# What a teardown reports for an id that no longer reads.
+GONE = "not found by its id, so nothing purged (already gone, or moved under another id)"
 
 
 class NotMarkedError(RuntimeError):
@@ -295,7 +312,7 @@ class NotMarkedError(RuntimeError):
 
 
 class PurgeError(RuntimeError):
-    """Graph would not purge a marked contact any way there is."""
+    """A marked contact was not purged: no way was taken, or it still reads by its id."""
 
 
 def is_marked_contact(contact: dict) -> bool:
@@ -314,6 +331,18 @@ def contact_addresses(contact: dict) -> set[str]:
     } - {""}
 
 
+@dataclass(frozen=True)
+class FoundContact:
+    """A contact as one fresh read found it."""
+
+    row: dict
+    # Graph said the reply's ids are immutable (`Preference-Applied`).
+    immutable: bool
+    in_deleted_items: bool
+    # How "in Deleted Items" was decided, when not by the id read as every read asks.
+    note: str = ""
+
+
 class Contacts:
     """Marked test contacts, found and purged, over ``http``: an ``httpx.Client`` already
     pointed at Graph as the signed-in test account.
@@ -324,13 +353,26 @@ class Contacts:
 
     def __init__(self, http) -> None:
         self.http = http
-        self._deleted_items: str | None = None
+        self._deleted_items: tuple[str, str] | None = None
+
+    def deleted_items_ids(self) -> tuple[str, str]:
+        """Deleted Items' id read asking for immutable ids, as every contact read here
+        asks (and as the probe read it), then read without asking.
+
+        Folder ids are said not to change with the id family, but nothing has shown a
+        contact's ``parentFolderId`` and the folder's own id agree in either form, so a
+        contact is in Deleted Items when its folder is either one, and the report says
+        when it took the second.
+        """
+        if self._deleted_items is None:
+            path, select = "/me/mailFolders/deleteditems", {"$select": "id"}
+            asked = _get(self.http, path, select, IMMUTABLE_IDS)["id"]
+            plain = _get(self.http, path, select)["id"]
+            self._deleted_items = (asked, plain)
+        return self._deleted_items
 
     def deleted_items_id(self) -> str:
-        if self._deleted_items is None:
-            folder = _get(self.http, "/me/mailFolders/deleteditems", {"$select": "id"})
-            self._deleted_items = folder["id"]
-        return self._deleted_items
+        return self.deleted_items_ids()[0]
 
     def marked(self, *, deleted_items: bool = False) -> list[dict]:
         """Marked contacts in the default Contacts folder, or in Deleted Items."""
@@ -342,14 +384,14 @@ class Contacts:
         params = {"$select": CONTACT_FIELDS, "$top": "100"}
         return [c for c in _get_all(self.http, path, params, IMMUTABLE_IDS) if is_marked_contact(c)]
 
-    def read(self, contact_id: str) -> tuple[dict, bool] | None:
-        """The contact as Graph has it now, and whether Graph gave its id as immutable.
+    def read(self, contact_id: str) -> FoundContact | None:
+        """The contact as Graph has it now; None only when it no longer reads by its id.
 
-        None when it is gone. Read through /me/contacts, which reaches a contact in
-        Deleted Items by its immutable id (7a step 4), and through Deleted Items' own
-        contact folder if that misses: there, a 400 means "not in this folder" too. If
-        /me/contacts refuses the id (400) while immutable ids are asked for, it is read
-        once more without asking: unproven either way, and the purge's report says so.
+        Read through /me/contacts, which reaches a contact in Deleted Items by its
+        immutable id (7a step 4); on a 404 there, through Deleted Items' own contact
+        folder, where a 400 or a 404 means it isn't there. If /me/contacts refuses the
+        id (400) while immutable ids are asked for, it is read once more without asking:
+        unproven either way, and the purge's report says so.
         """
         params = {"$select": CONTACT_FIELDS}
         direct = f"/me/contacts/{_q(contact_id)}"
@@ -365,86 +407,103 @@ class Contacts:
                 return None
         response.raise_for_status()
         applied = (response.headers.get("Preference-Applied") or "").lower()
-        return response.json(), "immutableid" in applied
+        row = response.json()
+        asked, plain = self.deleted_items_ids()
+        parent = row.get("parentFolderId")
+        if parent == asked:
+            return FoundContact(row, "immutableid" in applied, True)
+        if parent == plain:
+            note = " (by Deleted Items' id as read without immutable ids)"
+            return FoundContact(row, "immutableid" in applied, True, note)
+        return FoundContact(row, "immutableid" in applied, False)
 
     def purge(self, contact_id: str) -> str | None:
         """Purge one marked contact for good, wherever it is.
 
         Returns the way it went, for the run to report: whether the id given was
         regular or immutable, whether the contact was in Deleted Items, which request
-        Graph took, and which it refused first. None when the contact is already gone.
+        Graph took, and which it refused first. None when the contact no longer reads.
 
         A fresh read comes first, and a contact whose name carries no marker is never
         purged (:class:`NotMarkedError`). The ways, in order: by the id given; by its
         immutable id, when the id given was another; in Deleted Items, by its folder
         (the probe's fallback). A contact outside Deleted Items that is refused every
         way is moved there with a plain DELETE (its immutable id stays), read again,
-        and purged from there. A purge answered outside Deleted Items is checked by a
-        read: if the contact only moved to Deleted Items, it is purged from there.
+        and purged from there.
+
+        A purge counts only once the contact no longer reads by its id, directly or
+        through Deleted Items. If a purge outside Deleted Items only moved it there, it
+        is purged from there; if it still reads anywhere after that, :class:`PurgeError`
+        says where. A soft delete never passes for a purge.
         """
-        found = self.read(contact_id)
-        if found is None:
+        first = self.read(contact_id)
+        if first is None:
             return None
-        row, immutable = found
-        _require_marked_contact(row)
+        _require_marked_contact(first.row)
+        immutable_id = first.row["id"]
         family = (
-            ("immutable id" if row["id"] == contact_id else "regular id")
-            if immutable
+            ("immutable id" if immutable_id == contact_id else "regular id")
+            if first.immutable
             else "id (Graph gave no immutable id)"
         )
-        start = row.get("parentFolderId")
-        outside = not self._in_deleted_items(row)
-        found_as = f"{family}, {'outside' if outside else 'in'} Deleted Items"
+        where = "in" if first.in_deleted_items else "outside"
+        found_as = f"{family}, {where} Deleted Items{first.note}"
         said: list[str] = []
         refused: list[str] = []
 
-        way = self._try(self._ways(contact_id, row), refused)
-        if way is None and outside:
+        found = first
+        way = self._try(self._ways(contact_id, found), refused)
+        if way is None and not found.in_deleted_items:
             # Refused outside Deleted Items: move it to where a purge is proven.
-            self._move_to_deleted_items(row["id"])
+            self._move_to_deleted_items(immutable_id)
             said.append("moved to Deleted Items")
-            row = self._read_marked(row["id"])
-            outside = False
-            way = self._try(self._ways(row["id"], row), refused)
+            found = self._read_marked(immutable_id)
+            way = self._try(self._ways(immutable_id, found), refused)
         if way is None:
             raise PurgeError(f"no way purged a marked contact ({found_as}): {', '.join(refused)}")
         said.append(way)
 
-        if outside:
-            # Taken outside Deleted Items, which no live run has seen yet: the contact
-            # must now be gone, or out of both folders (in Recoverable Items).
-            after = self.read(row["id"])
-            if after and after[0].get("parentFolderId") == start:
-                raise PurgeError(f"Graph took the purge ({way}) and the contact is still there")
-            if after and self._in_deleted_items(after[0]):
-                said.append("which only moved it to Deleted Items")
-                row = self._read_marked(row["id"])
-                way = self._try(self._ways(row["id"], row), refused)
-                if way is None:
-                    raise PurgeError(
-                        "a purge only moved a marked contact to Deleted Items, and no way "
-                        f"purged it there: {', '.join(refused)}"
-                    )
-                said.append(way)
-        first = f" (refused first: {', '.join(refused)})" if refused else ""
-        return f"{found_as}: {'; '.join(said)}{first}"
+        after = self.read(immutable_id)
+        if after is not None and after.in_deleted_items and not found.in_deleted_items:
+            # Taken outside Deleted Items, and only moved there: purge it from there.
+            said.append("which only moved it to Deleted Items")
+            _require_marked_contact(after.row)
+            way = self._try(self._ways(immutable_id, after), refused)
+            if way is None:
+                raise PurgeError(
+                    "a purge only moved a marked contact to Deleted Items, and no way "
+                    f"purged it there: {', '.join(refused)}"
+                )
+            said.append(way)
+            after = self.read(immutable_id)
+        if after is not None:
+            if after.in_deleted_items:
+                place = f"in Deleted Items{after.note}"
+            elif after.row.get("parentFolderId") == first.row.get("parentFolderId"):
+                place = "where it was"
+            else:
+                place = "in another folder"
+            raise PurgeError(
+                f"Graph took the purge ({found_as}: {'; '.join(said)}), and the contact "
+                f"still reads by its id, {place}"
+            )
+        before = f" (refused first: {', '.join(refused)})" if refused else ""
+        return f"{found_as}: {'; '.join(said)}{before}"
 
     # The steps of a purge.
-    def _in_deleted_items(self, row: dict) -> bool:
-        return row.get("parentFolderId") == self.deleted_items_id()
-
-    def _read_marked(self, contact_id: str) -> dict:
+    def _read_marked(self, contact_id: str) -> FoundContact:
         found = self.read(contact_id)
         if found is None:
             raise PurgeError("a marked contact could no longer be read by its immutable id")
-        _require_marked_contact(found[0])
-        return found[0]
+        _require_marked_contact(found.row)
+        return found
 
-    def _ways(self, contact_id: str, row: dict) -> list[tuple[str, str]]:
+    def _ways(self, contact_id: str, found: FoundContact) -> list[tuple[str, str]]:
+        row = found.row
         ways = [("by its id", f"/me/contacts/{_q(contact_id)}/permanentDelete")]
         if row["id"] != contact_id:
             ways.append(("by its immutable id", f"/me/contacts/{_q(row['id'])}/permanentDelete"))
-        if self._in_deleted_items(row):
+        if found.in_deleted_items:
             folder = f"/me/contactFolders/{_q(self.deleted_items_id())}/contacts/{_q(row['id'])}"
             ways.append(("by its folder", f"{folder}/permanentDelete"))
         return ways
@@ -481,11 +540,12 @@ def purge_test_contacts(
     the marked contacts in Deleted Items that carry that address are purged too,
     whatever their id has become.
 
-    Each purge's way is reported as a run warning ("live observation (contact
-    purge)"). A contact that is not marked, or that no way purges, doesn't stop the
-    others: the first such failure is raised once every contact is tried. A throttle
-    or a server error stops at once. In the test process, so the tier's guard holds
-    each request; ``transport`` is for the offline tests.
+    Each id's outcome is reported as a run warning ("live observation (contact
+    purge)"): the way its purge went, or that it no longer read (``GONE``). A contact
+    that is not marked, or that wasn't purged, doesn't stop the others: the first such
+    failure is raised once every contact is tried. A throttle, a 403 or a server error
+    stops at once. In the test process, so the tier's guard holds each request;
+    ``transport`` is for the offline tests.
     """
     import httpx
 
@@ -499,8 +559,7 @@ def purge_test_contacts(
         except (NotMarkedError, PurgeError) as error:
             failed.append(error)
         else:
-            if way:
-                done.append(way)
+            done.append(way or GONE)
 
     try:
         with httpx.Client(

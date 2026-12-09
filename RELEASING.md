@@ -102,6 +102,8 @@ Double-gated on purpose: the marker is deselected by default **and** the tier sk
 
 A create can succeed while its reply is lost (a dropped connection). The item then stays behind, because the test never learnt its id. The runner's check after the tier lists such items; run `scripts/live-tests.sh clean` to delete them.
 
+That check also counts marked contacts in Deleted Items, where earlier clean-ups soft-deleted them. While any are there, `live_write` exits 1 after its tests even when they all pass: the first `live_write` after this check arrived does, on an account that holds old ones, until `clean` purges them. Run `clean` first to avoid it.
+
 ## 1e. Send tier (mail and invitations between the two accounts)
 
 ```bash
