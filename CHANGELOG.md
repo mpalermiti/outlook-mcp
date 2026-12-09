@@ -6,6 +6,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.36.1] — 2026-12-09
+
+A patch release for the intent tools (the opt-in preview). `outlook_find` now lists mail, or
+the Inbox rules, without search words. Nothing changes for an install that has not turned the
+`intents` group on.
+
+**If you approve `outlook_tidy` plans in Claude Code 2.1.340 or later:** on an 80-column
+terminal, the approval prompt wrapped a 1.36.0 tidy summary's longest lines onto two rows; for
+the longest plans, that pushed the summary's first line out of view. 1.36.1 holds every line of a tidy plan
+that can be carried out to 62 columns, as `outlook_schedule` and `outlook_undo` already did, so
+each line shows on one row.
+
+91 tools, 71 by default.
+
 ### Changed (preview)
 - `outlook_find` (intents preview) lists without search words.
   - Leave `words` out and it lists mail newest first: one folder, or all mail, narrowed by `sender`, `after`, `before` and `has_file`, up to 25 at a time. A search still shows at most 10.
@@ -22,6 +36,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   - Nothing 1.36.0 allowed is refused: a category still takes up to 35 columns, on a line that now reads "Categorize N messages: «…»".
   - "Which: the oldest N of M in «…»" drops "matching", so the folder being tidied keeps room; a path too long for its slot shows the folder's own name rather than only its top folder.
   - A sender line holds fewer addresses; the rest are counted in "And N messages from other senders". The read-receipt line reads "Left out: N asking for a read receipt the sender could get".
+- Intent plans: an item with people to notify now puts `mail_send` in the plan's `needs`, as its route already counted it as emailing them. No plan that 1.36 can carry out has such an item; those are shown for review only.
 
 ## [1.36.0] — 2026-12-08
 
