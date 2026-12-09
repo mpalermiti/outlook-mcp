@@ -1441,3 +1441,41 @@ async def test_r2_4_a_throttled_older_mail_search_refuses_as_throttled(fake):
 def test_r2_4_a_files_name_is_in_the_check():
     renamed = [drafts._file(file("a.pdf", file_id="f1")), drafts._file(file("b.pdf", file_id="f1"))]
     assert drafts.text_check("x", renamed[:1]) != drafts.text_check("x", renamed[1:])
+
+
+# ── Round 3 of the review of #311: the two test gaps (R3-1) ───────────────
+
+
+@pytest.mark.asyncio
+async def test_r3_a_timeout_on_the_send_is_never_remembered_as_unsent(fake):
+    """No answer to the send may mean it went: nothing is remembered, the mark stays,
+    and a later call in the same run is refused, never sent again."""
+    fake.drafts.add(draft_row())
+    fake.drafts.send_replies.append(httpx.ReadTimeout("no answer"))
+    with pytest.raises(GraphAPIError):
+        await call(fake)
+    assert send_module._UNSENT == {}
+    refusal = await refused(fake, "send_in_progress")
+    assert "Check Sent Items" in str(refusal)
+    assert fake.drafts.posts == [DRAFT]
+
+
+@pytest.mark.asyncio
+async def test_r3_two_concurrent_calls_on_a_remembered_draft_send_once(fake):
+    """A remembered mark lets a later call replace it, never skip the claim: of two calls
+    at once on that draft, one proceeds and the other is refused before any request."""
+    fake.drafts.add(draft_row())
+    _unmark_refused(fake)
+    fake.drafts.send_replies.append(THROTTLED)
+    await refused(fake, "throttled")
+    assert DRAFT in send_module._UNSENT
+    fake.on(rf"/me/messages/({DRAFT})", fake.drafts._patch, "PATCH")
+    fake.seen.clear()
+    fake.delays.append((lambda s: s.path == "/$batch" or s.in_batch, 0.05))
+    first, second = await asyncio.gather(call(fake), call(fake), return_exceptions=True)
+    outcomes = sorted([type(first).__name__, type(second).__name__])
+    assert outcomes == ["SendMismatchError", "dict"]
+    refusal = first if isinstance(first, SendMismatchError) else second
+    assert refusal.code == "send_in_progress"
+    assert fake.drafts.posts == [DRAFT, DRAFT] and fake.drafts.sent == [DRAFT]
+    assert sum(1 for s in fake.seen if s.path == "/$batch" and not s.in_batch) == 2
