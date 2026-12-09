@@ -86,7 +86,7 @@ def test_tidy_is_registered_and_redefines_no_shared_field():
         ("delete", None, "Delete 3 messages: they go to Deleted Items"),
         ("mark_read", None, "Mark 3 messages as read"),
         ("mark_unread", None, "Mark 3 messages as unread"),
-        ("categorize", "Receipts", "Add the category «Receipts» to 3 messages"),
+        ("categorize", "Receipts", "Categorize 3 messages: «Receipts»"),
         ("flag", None, "Flag 3 messages for follow-up"),
         ("unflag", None, "Clear the flag on 3 messages"),
     ],
@@ -99,7 +99,7 @@ async def test_each_action_plans_and_says_what_it_does(box, plan_store, action, 
     assert env["outcome"] == "planned"
     says_ = env["plan"]["says"]
     assert says_[0] == first
-    assert says_[1] == "Which: all 3 matching in «Inbox»"
+    assert says_[1] == "Which: all 3 in «Inbox»"
     assert says_[2] == "Received 3 Nov 2026"
     assert says_[3] == "From news@example.com (3)"
     assert says.check_says(says_) == says_
@@ -152,7 +152,7 @@ async def test_the_oldest_100_are_planned_and_the_count_is_exact(box, plan_store
         "covered": 100,
         "remaining": 30,
     }
-    assert stored["says"][1] == "Which: the oldest 100 of 130 matching in «Inbox»"
+    assert stored["says"][1] == "Which: the oldest 100 of 130 in «Inbox»"
     assert "ids" not in stored  # the preview lists them by number instead
     numbers = [item["n"] for item in env["sections"][0]["items"]]
     assert numbers == list(range(1, 101))
@@ -165,7 +165,7 @@ async def test_without_a_count_the_total_is_at_least(box, plan_store):
     env = await plan(box, plan_store)
     count = env["plan"]["count"]
     assert count["exact"] is False and count["total_display"] == "100+"
-    assert env["plan"]["says"][1] == "Which: the oldest 100 of 100+ matching in «Inbox»"
+    assert env["plan"]["says"][1] == "Which: the oldest 100 of 100+ in «Inbox»"
 
 
 async def test_a_domain_scans_oldest_first_and_matches_locally(box, plan_store):
@@ -196,7 +196,7 @@ async def test_a_scan_that_stops_at_ten_pages_says_how_much_it_read(box, plan_st
         "covered": 20,
         "remaining": None,
     }
-    assert env["plan"]["says"][1] == "Which: the oldest 20 of 20+ matching in «Inbox»"
+    assert env["plan"]["says"][1] == "Which: the oldest 20 of 20+ in «Inbox»"
     assert len([s for s in box.graph.operations if "/messages" in s.path]) == 10
 
 
@@ -240,7 +240,7 @@ async def test_a_right_to_left_folder_name_sits_in_the_slot(box, plan_store):
 async def test_a_right_to_left_category_sits_in_the_slot(box, plan_store):
     box.messages = [message(0)]
     env = await plan(box, plan_store, action="categorize", to="שנה 2024")
-    assert env["plan"]["says"][0] == "Add the category «שנה 2024» to 1 message"
+    assert env["plan"]["says"][0] == "Categorize 1 message: «שנה 2024»"
 
 
 async def test_nothing_matched_is_nothing_to_do_and_stores_nothing(box, plan_store):
@@ -503,6 +503,7 @@ def test_the_membership_window_ends_a_second_past_the_newest_planned_message():
         "Receipts‹›",
         "Re" + "́" * 5 + "ceipts",  # stacked marks the slot trims
         "A category name far too long to be shown whole in one summary line",
+        "Receipts, invoices and bills of 2026",  # 36 columns: the slot shows 35
     ],
 )
 async def test_a_category_is_shown_exactly_as_it_will_be_written_or_refused(
