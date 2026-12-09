@@ -330,9 +330,13 @@ async def open_lookup(
     now: datetime,
     zone: str,
     signed_in: str | None,
+    wait_when_throttled: bool = True,
 ) -> AsyncIterator[Lookup]:
-    """A ``Lookup`` over ``graph_client`` (its credential and SDK client) for one call."""
-    async with IntentGraph(graph_client.credential, budget) as graph:
+    """A ``Lookup`` over ``graph_client`` (its credential and SDK client) for one call.
+    ``wait_when_throttled=False`` hands a 429 back at once (``IntentGraph``)."""
+    async with IntentGraph(
+        graph_client.credential, budget, wait_when_throttled=wait_when_throttled
+    ) as graph:
         yield Lookup(
             graph=graph,
             sdk=counted(graph_client.sdk_client, budget, graph.limiter),

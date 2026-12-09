@@ -569,12 +569,14 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # 126-character description within the two lines an approval prompt folds to (P-UI1
 # amendment, item 4) and two arguments, `summary` and `draft_id`. compose gains
 # `send_at` (+8 for the schema), paid for by its own description (313 to 282
-# characters: "Write a draft" to "A draft", "unclear: candidates, nothing written"):
-# still 213. The fourteen are 2,394; default + intents 85 / 13,599; `intents` alone
-# 23 / 3,598; all groups 92 / 14,754. Raised by send's 104 alone: 2,290 to 2,394, and
+# characters: "Write a draft" to "A draft", "unclear: candidates, no draft"; after the
+# review of #311, N7, "send_at: when it goes once sent (+2h)" in the same 282): still
+# 213. The fourteen are 2,394; default + intents 85 / 13,599; `intents` alone 23 /
+# 3,598; all groups 92 / 14,754. Raised by send's 104 alone: 2,290 to 2,394, and
 # `intents` alone 3,510 to 3,614. Default + intents still fits 13,600. The instructions
-# with every group loaded are 3,979 characters (3,968 before; cap 4,000): the plan
-# bullet now covers compose's `ready_to_send` too, paid for by shortening four others.
+# with every group loaded are 3,988 characters (3,968 before; cap 4,000): the plan
+# bullet now covers compose's `ready_to_send` and the draft's text, paid for by
+# shortening four others.
 INTENT_TOOLS_CEILING = 2_394
 INTENTS_SELECTION_CEILING = 13_600
 

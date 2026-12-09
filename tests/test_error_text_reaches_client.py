@@ -146,8 +146,13 @@ async def _text_the_model_sees(raiser) -> tuple[bool, str]:
         ),
         pytest.param(
             lambda: SendMismatchError("send_text_changed", also=""),
-            ["text changed since compose wrote it", "outlook_read_message"],
+            ["text or its files changed since compose showed it", "outlook_read_message"],
             id="send_text_changed",
+        ),
+        pytest.param(
+            lambda: SendMismatchError("throttled", retry_after=30),
+            ["throttling", "nothing was sent", "asked to wait 30 seconds", "same summary"],
+            id="send_throttled",
         ),
         pytest.param(
             lambda: SendMismatchError("send_changed_while_sending", parts="files", stuck=True),

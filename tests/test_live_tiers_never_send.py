@@ -29,6 +29,10 @@ _TESTS = Path(__file__).parent
 _NEVER_SEND = {"integration", "live", "live_write"}
 _SENDING_TOOLS = {"send_message", "send_draft", "send_with_attachments", "reply", "forward"}
 _SENDING_ACTIONS = {"send", "send_mail", "reply", "reply_all", "forward"}
+# The intent tools' send (7b step 1; review of #311, S3): its module, under any name, and
+# the tool by name, as a client call or a `next` suggestion would spell it.
+_SENDING_MODULES = {"outlook_mcp.intents.send", "outlook_mcp.tools.mail_write"}
+_SENDING_TOOL_NAMES = {"outlook_send", "outlook_send_message", "outlook_send_draft"}
 
 
 def _markers(tree: ast.AST) -> set[str]:
@@ -95,11 +99,25 @@ def _sends(tree: ast.AST) -> list[str]:
         elif isinstance(node, ast.keyword) and node.arg == "attendees" and not _empty(node.value):
             found.append("attendees=")
         if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("outlook_mcp"):
-            if node.module.endswith("mail_write"):
+            if node.module in _SENDING_MODULES:
                 found.append(f"imports {node.module}")
             found += [f"imports {a.name}" for a in node.names if a.name in _SENDING_TOOLS]
+            # `from outlook_mcp.intents import send` (or `... import send as s`)
+            found += [
+                f"imports {node.module}.{a.name}"
+                for a in node.names
+                if f"{node.module}.{a.name}" in _SENDING_MODULES
+            ]
+        elif isinstance(node, ast.Import):
+            found += [f"imports {a.name}" for a in node.names if a.name in _SENDING_MODULES]
         elif isinstance(node, ast.Attribute) and node.attr in _SENDING_ACTIONS:
             found.append(f".{node.attr}")
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value in _SENDING_TOOL_NAMES
+        ):
+            found.append(f"names {node.value}")
     return found
 
 
@@ -173,8 +191,27 @@ def test_the_check_sees_a_send():
         "def f(c):\n    c.post(url, json={'subject': 's', 'attendees': [{'emailAddress': {}}]})",
         "async def f(s):\n    await create_event(s, attendees=['a@example.com'])",
         "def f(c):\n    c.post('/me/mailFolders/inbox/messageRules', json={})",
+        # outlook_send (review of #311, S3): its module, aliased, and the tool by name.
+        "from outlook_mcp.intents.send import send",
+        "from outlook_mcp.intents.send import send as go",
+        "from outlook_mcp.intents import send",
+        "from outlook_mcp.intents import send as s",
+        "import outlook_mcp.intents.send",
+        "import outlook_mcp.intents.send as s",
+        "async def f(c):\n    await c.call_tool('outlook_send', {})",
     ):
         assert _sends(ast.parse(source)), source
+
+
+def test_the_check_leaves_the_rest_of_the_intent_tools_alone():
+    """compose, the summary it shares with send, and the read tools send nothing."""
+    for source in (
+        "from outlook_mcp.intents.compose import compose",
+        "from outlook_mcp.intents import draft_summary",
+        "from outlook_mcp.intents.draft_summary import draft_reads, seal_of",
+        "TOOLS = frozenset({'outlook_compose', 'outlook_save_contact'})",
+    ):
+        assert _sends(ast.parse(source)) == [], source
 
 
 def test_the_check_leaves_prose_and_empty_attendees_alone():

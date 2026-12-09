@@ -23,10 +23,13 @@ recomputes and accepts:
   ``SendMismatchError`` before anything is written.
 
 The text check is the first 11 characters (66 bits) of the base64url SHA-256 of the
-body as Graph gives it under ``outlook.body-content-type="html"``. It guards against
-drift with an honest agent (the draft changing between compose's answer and the send),
-not against the agent, which writes the text; the person reads that in the
-conversation (review of #309, S10).
+body as Graph gives it under ``outlook.body-content-type="html"``, and of every file's
+id, name, exact size and type from the attachments listing (review of #311, S2): the
+files lines show a count, a rounded total and two names, and the check binds the rest,
+so a file swapped, added or removed is a different summary. It guards against drift
+with an honest agent (the draft changing between compose's answer and the send), not
+against the agent, which writes the text; the person reads that in the conversation
+(review of #309, S10).
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import json
 import re
 import secrets
 import unicodedata
@@ -63,7 +67,7 @@ from outlook_mcp.intents.says import (
     display_width,
     slot_line,
 )
-from outlook_mcp.intents.transport import IntentGraph, build_url
+from outlook_mcp.intents.transport import IntentGraph, build_url, sub_error
 from outlook_mcp.tools.calendar_read import EVENT_KEY_PROPERTY_ID
 from outlook_mcp.tools.mail_drafts import _PR_DEFERRED_SEND_TIME_ID
 
@@ -83,7 +87,9 @@ EXPAND = (
     f"id eq '{SEND_PROPERTY_ID}' or id eq '{COMPOSE_PROPERTY_ID}' "
     f"or id eq '{SEND_TIME_PROPERTY_ID}')"
 )
-FILES_SELECT = "name,size,isInline"
+# Each file's id and type too (review of #311, S2): the check binds every file, so one
+# swapped for another of the same name and size is a different summary. Metadata only.
+FILES_SELECT = "id,name,size,contentType,isInline"
 FILES_PAGE = 50
 DRAFTS_READ: tuple[str, dict] = ("/me/mailFolders/drafts", {"$select": "id"})
 # The body as HTML, as compose wrote it, so both tools hash the same text.
@@ -106,8 +112,12 @@ def draft_reads(draft_id: str, *, also: str = "") -> list[tuple[str, dict]]:
     ]
 
 
-async def letters_to(graph: IntentGraph, addresses: list[str]) -> set[str]:
-    """Q7 (§2.6): which of ``addresses`` older sent mail shows a letter to."""
+async def letters_to(graph: IntentGraph, addresses: list[str], *, strict: bool = False) -> set[str]:
+    """Q7 (§2.6): which of ``addresses`` older sent mail shows a letter to.
+
+    A search that failed counts as no letter (the mark over-reports). ``strict``, for
+    ``outlook_send``, raises it instead: a throttled or failed search would otherwise
+    change a mark and read as the draft having changed."""
     if not addresses:
         return set()
     urls = [
@@ -120,6 +130,8 @@ async def letters_to(graph: IntentGraph, addresses: list[str]) -> set[str]:
     found = set()
     for address, reply in zip(addresses, await graph.batch(urls), strict=True):
         if not 200 <= (reply.get("status") or 0) < 300:
+            if strict:
+                raise sub_error(reply)
             continue
         rows = (reply.get("body") or {}).get("value") or []
         # A search hit counts only when the letter really lists the address (P-SE1).
@@ -190,6 +202,9 @@ class File:
     name: str | None
     size: int
     kind: str  # "file", "inline" (shown in the body) or "link" (a cloud file's link)
+    id: str | None = None
+    content_type: str | None = None
+    odata_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -246,11 +261,18 @@ def _file(row: Mapping[str, Any]) -> File:
         kind = "link"
     else:
         kind = "inline" if row.get("isInline") is True else "file"
+    text = {k: row.get(k) if isinstance(row.get(k), str) else None for k in _FILE_TEXT}
     return File(
-        name=row.get("name") if isinstance(row.get("name"), str) else None,
+        name=text["name"],
         size=size if isinstance(size, int) and not isinstance(size, bool) and size > 0 else 0,
         kind=kind,
+        id=text["id"],
+        content_type=text["contentType"],
+        odata_type=text["@odata.type"],
     )
+
+
+_FILE_TEXT = ("name", "id", "contentType", "@odata.type")
 
 
 def read_draft(row: Mapping[str, Any], files: Mapping[str, Any]) -> Draft:
@@ -361,10 +383,18 @@ def size_text(size: int) -> str:
     return f"{mb / 1024:.1f} GB"
 
 
-def text_check(body: str) -> str:
-    """The first 11 characters (66 bits) of the base64url SHA-256 of the body."""
-    digest = hashlib.sha256(body.encode("utf-8")).digest()
-    return base64.urlsafe_b64encode(digest).decode("ascii")[:11]
+def text_check(body: str, files: Iterable[File] = ()) -> str:
+    """The first 11 characters (66 bits) of the base64url SHA-256 of the body and then,
+    by id, of every file as the listing gives it: its id, name, exact size, type, and
+    whether it is inline (review of #311, S2). The files lines show a count, a rounded
+    total and two names; this binds the rest, so adding, removing or swapping any file
+    changes it. A draft with no file hashes its body alone, as before."""
+    digest = hashlib.sha256(body.encode("utf-8"))
+    for file in sorted(files, key=lambda f: (f.id or "", f.name or "", f.size)):
+        fields = [file.id, file.name, file.size, file.content_type, file.kind, file.odata_type]
+        encoded = json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big") + encoded)
+    return base64.urlsafe_b64encode(digest.digest()).decode("ascii")[:11]
 
 
 @dataclass(frozen=True)
@@ -385,7 +415,8 @@ def marks(addresses: Iterable[str], table: SentTable, letters: set[str]) -> dict
     for address in addresses:
         if address in found or not is_valid_address(address):
             continue
-        known = table.get(address) is not None or address in letters
+        # The user's own addresses are never in the table; mail to oneself is no stranger's.
+        known = table.get(address) is not None or address in letters or address in table.me
         warnings = person_warnings(address, None, table, written=known, contacts=[])
         by_code = {w["code"]: w for w in warnings}
         highest = next((code for code in LOOKALIKE_CODES if code in by_code), None)
@@ -529,7 +560,8 @@ def send_summary(
     files, second = _files_lines(draft.files)
     tagged += [("files", line) for line in files]
     preview = _slot_text(draft.preview, NO_TEXT)
-    text = slot_line("Text ", preview, f" check {text_check(draft.body)}", width=WIDTH)
+    check = text_check(draft.body, draft.files)
+    text = slot_line("Text ", preview, f" check {check}", width=WIDTH)
     if second is not None and len(tagged) + 2 <= SAYS_MAX_LINES:
         tagged.append(("files", second))
     tagged.append(("text", text))
@@ -706,7 +738,8 @@ def mismatch(given: list[str], expected: Summary, *, while_sending: bool = False
     if while_sending:
         raise SendMismatchError("send_changed_while_sending", parts=", ".join(parts))
     if "text" in parts:
-        others = [p for p in parts if p != "text"]
+        # The text line's check covers the text and every file: its wording names both.
+        others = [p for p in parts if p not in ("text", "files")]
         also = f", and so did its {', '.join(others)}" if others else ""
         raise SendMismatchError("send_text_changed", also=also)
     raise SendMismatchError("send_mismatch", parts=", ".join(parts))

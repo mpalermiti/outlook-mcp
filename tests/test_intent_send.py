@@ -595,7 +595,7 @@ async def test_a_file_added_since_compose_is_refused(fake):
     lines = await ready_lines(fake)
     fake.drafts.files[DRAFT].append(file("invoice.pdf"))
     refusal = await refused(fake, "send_mismatch", lines)
-    assert ": files." in str(refusal) and "invoice" not in str(refusal)
+    assert "text or its files changed" in str(refusal) and "invoice" not in str(refusal)
 
 
 @pytest.mark.asyncio
@@ -630,8 +630,10 @@ async def test_a_text_change_says_to_read_the_draft_and_show_its_text(fake):
     row["body"]["content"] = BODY.replace("Pat", "Pat, wire it to account 1234")
     refusal = await refused(fake, "send_mismatch", lines)
     text = str(refusal)
-    assert "The draft's text changed since compose wrote it. Nothing was sent." in text
-    assert "outlook_read_message" in text and "show the person its text" in text
+    assert (
+        "The draft's text or its files changed since compose showed it. Nothing was sent." in text
+    )
+    assert "outlook_read_message" in text and "show the person what it now holds" in text
     assert drafts.text_check(row["body"]["content"]) not in text
 
 
@@ -795,27 +797,137 @@ async def test_no_answer_to_the_send_may_have_sent_and_is_never_sent_again(fake)
     assert fake.drafts.posts == [DRAFT] and len(marks_put_on(fake)) == 1
 
 
-@pytest.mark.asyncio
-async def test_a_429_on_the_send_is_sent_again(fake):
-    """Graph ran nothing it throttled: only a 429 is ever sent again."""
-    fake.drafts.add(draft_row())
-    fake.drafts.send_replies.append(
-        (429, {"error": {"code": "TooManyRequests"}}, {"Retry-After": "0"})
-    )
-    env = await call(fake)
-    assert env["outcome"] == "sent"
-    assert fake.drafts.posts == [DRAFT, DRAFT] and fake.drafts.sent == [DRAFT]
+# ── Throttling: never waited out, never sent again (review of #311, S1) ────
+
+THROTTLED = (429, {"error": {"code": "TooManyRequests"}}, {"Retry-After": "30"})
+AN_HOUR = (429, {"error": {"code": "TooManyRequests"}}, {"Retry-After": "3600"})
 
 
 @pytest.mark.asyncio
-async def test_a_429_that_never_clears_sends_nothing_and_takes_the_mark_off(fake):
+async def test_a_429_on_the_send_is_never_sent_again_and_takes_the_mark_off(fake):
+    """Graph's Retry-After comes back as information; the send is not sent again inside
+    the call, the mark comes off, and the claim is let go."""
     fake.drafts.add(draft_row())
-    throttled = (429, {"error": {"code": "TooManyRequests"}}, {"Retry-After": "0"})
-    fake.drafts.send_replies.extend([throttled] * 4)
+    fake.drafts.send_replies.append(THROTTLED)
+    refusal = await refused(fake, "throttled")
+    assert fake.drafts.posts == [DRAFT] and fake.drafts.sent == []
+    assert refusal.retry_after == 30 and "asked to wait 30 seconds" in str(refusal)
+    assert "Call outlook_send again later with the same summary" in str(refusal)
+    mark, taken_off = marks_put_on(fake)
+    assert mark and taken_off == ""
+    assert send_module._SENDING == set()
+
+
+@pytest.mark.asyncio
+async def test_a_bcc_added_while_graph_throttled_is_caught_on_the_next_call(fake):
+    """The scenario of review #311, S1: the draft is changed during Graph's wait. The
+    next call reads and checks everything again, so the changed draft is refused."""
+    row = fake.drafts.add(draft_row())
+    fake.drafts.send_replies.append(THROTTLED)
+    await refused(fake, "throttled")
+    row["bccRecipients"] = [{"emailAddress": {"address": "eve@evil.example"}}]
+    refusal = await refused(fake, "send_mismatch")
+    assert ": recipients." in str(refusal)
+    assert fake.drafts.posts == [DRAFT] and fake.drafts.sent == []
+
+
+@pytest.mark.asyncio
+async def test_an_hour_long_retry_after_returns_at_once(fake):
+    """Nothing in a send sleeps on a Retry-After: an hour's comes back in well under a
+    second, on the send and on a read."""
+    fake.drafts.add(draft_row())
+    fake.drafts.send_replies.append(AN_HOUR)
+    with pytest.raises(SendMismatchError) as caught:
+        await asyncio.wait_for(call(fake), timeout=5)
+    assert caught.value.code == "throttled" and caught.value.retry_after == 3600
+    assert fake.drafts.posts == [DRAFT]
+
+
+@pytest.mark.asyncio
+async def test_a_429_on_a_read_returns_at_once_and_writes_nothing(fake):
+    fake.drafts.add(draft_row())
+    fake.on(rf"/me/messages/({DRAFT})", lambda seen, match: AN_HOUR)
+    with pytest.raises(SendMismatchError) as caught:
+        await asyncio.wait_for(call(fake), timeout=5)
+    assert caught.value.code == "throttled" and caught.value.retry_after == 3600
+    assert writes(fake) == []
+    # Read once: a throttled read is not read again either.
+    assert sum(1 for s in fake.operations if s.path == f"/me/messages/{DRAFT}") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_429_on_the_mark_sends_nothing_and_leaves_nothing(fake):
+    fake.drafts.add(draft_row())
+    fake.drafts.patch_replies.append(AN_HOUR)
+    with pytest.raises(SendMismatchError) as caught:
+        await asyncio.wait_for(call(fake), timeout=5)
+    assert caught.value.code == "throttled"
+    assert fake.drafts.posts == [] and len(marks_put_on(fake)) == 1  # the mark, refused
+    assert fake.drafts.property(DRAFT, drafts.SEND_PROPERTY_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_a_429_on_the_read_again_takes_this_calls_mark_off(fake):
+    fake.drafts.add(draft_row())
+    original = fake.drafts._read
+
+    def throttle_after_the_mark(seen, match):
+        if any(s.method == "PATCH" for s in fake.seen):
+            return THROTTLED
+        return original(seen, match)
+
+    fake.on(rf"/me/messages/({DRAFT})", throttle_after_the_mark)
+    refusal = await refused(fake, "throttled")
+    assert fake.drafts.posts == []
+    assert marks_put_on(fake)[-1] == "" and not refusal.stuck
+
+
+def test_the_send_path_never_sends_twice():
+    """`IntentGraph.send_once` posts once whatever the answer, and posts nothing else."""
+    from outlook_mcp.intents.transport import IntentGraph
+    from tests.intent_fakes import FakeCredential
+
+    for answer in (429, 503, 504, 202):
+        graph = FakeGraph()
+        graph.on(
+            rf"/me/messages/({DRAFT})/send",
+            lambda s, m, a=answer: (a, {}, {"Retry-After": "0"}),
+            "POST",
+        )
+
+        async def go(graph=graph):
+            transport.make_client = graph.http_client
+            async with IntentGraph(FakeCredential(), RequestBudget(5)) as client:
+                return await client.send_once(f"/me/messages/{DRAFT}/send")
+
+        saved = transport.make_client
+        try:
+            reply = asyncio.run(go())
+        finally:
+            transport.make_client = saved
+        assert reply.status_code == answer
+        assert len([s for s in graph.seen if s.path.endswith("/send")]) == 1, answer
+
+    async def elsewhere():
+        async with IntentGraph(FakeCredential(), RequestBudget(5)) as client:
+            await client.send_once("/me/sendMail")
+
+    with pytest.raises(ValueError):
+        asyncio.run(elsewhere())
+
+
+@pytest.mark.parametrize("status", [404, 408])
+@pytest.mark.asyncio
+async def test_a_404_or_408_on_the_send_may_have_sent(fake, status):
+    """Review of #311, N1: one request after the draft read as there, a 404 says someone
+    sent, moved or deleted it; a 408 that something timed out. The mark stays."""
+    fake.drafts.add(draft_row())
+    fake.drafts.send_replies.append(error(status, "Gone"))
     with pytest.raises(GraphAPIError) as caught:
         await call(fake)
-    assert caught.value.status_code == 429 and "Nothing was sent." in str(caught.value)
-    assert fake.drafts.sent == [] and marks_put_on(fake)[-1] == ""
+    assert MESSAGE_MAY_HAVE_BEEN_SENT in str(caught.value)
+    assert "Nothing was sent" not in str(caught.value)
+    assert fake.drafts.property(DRAFT, drafts.SEND_PROPERTY_ID)
 
 
 @pytest.mark.asyncio
@@ -864,6 +976,27 @@ async def test_a_failed_read_again_sends_nothing_and_leaves_the_mark(fake):
     assert fake.drafts.posts == [] and len(marks_put_on(fake)) == 1
 
 
+@pytest.mark.asyncio
+async def test_a_failed_files_read_after_the_mark_takes_this_calls_mark_off(fake):
+    """Review of #311, N6: the draft read back carrying this call's mark and only its
+    files failed, so the mark is known to be this call's and comes off."""
+    fake.drafts.add(draft_row())
+    original = fake.drafts._files
+
+    def fail_after_the_mark(seen, match):
+        if any(s.method == "PATCH" for s in fake.seen):
+            return error(500, "InternalServerError")
+        return original(seen, match)
+
+    fake.on(rf"/me/messages/({DRAFT})/attachments", fail_after_the_mark)
+    with pytest.raises(GraphAPIError) as caught:
+        await call(fake)
+    assert "Nothing was sent." in str(caught.value) and "may still be marked" not in str(
+        caught.value
+    )
+    assert fake.drafts.posts == [] and marks_put_on(fake)[-1] == ""
+
+
 # ── The ceiling ───────────────────────────────────────────────────────────
 
 
@@ -879,6 +1012,8 @@ async def test_the_worst_case_stays_within_its_ceiling(fake):
     unknown = tuple(f"u{n}@unknown.example" for n in range(6))
     fake.drafts.add(draft_row(to=unknown[:3], cc=unknown[3:]))
     lines = await ready_lines(fake)
+    # Q7 read five of them; the sixth counts as first time all the same (review of #311, N3).
+    assert sum(line.count("(first time)") for line in lines) == 6
     fake.drafts.send_replies.append(error(400, "ErrorInvalidRecipients"))
     with pytest.raises(GraphAPIError):
         await call(fake, lines)
@@ -1131,3 +1266,63 @@ async def test_a_lookalike_is_sent_under_the_lines_that_name_it(fake):
     ]
     refusal = await refused(fake, "send_mismatch", first_time, OTHER)
     assert ": marks." in str(refusal)
+
+
+# ── Every file is bound to the summary (review of #311, S2) ───────────────
+
+
+def _three_files():
+    return [
+        file("a.pdf", 5_000, file_id="f1"),
+        file("b.pdf", 7_000, file_id="f2"),
+        file("c.pdf", 9_000, file_id="f3"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "swap",
+    [
+        # remove the third, attach another of the same name, size and type
+        lambda files: files.__setitem__(2, file("c.pdf", 9_000, file_id="f4")),
+        # one more like it: the size within the rounding of the total
+        lambda files: files.__setitem__(2, file("secrets.xlsx", 9_100, file_id="f4")),
+        # the same file, a byte longer
+        lambda files: files.__setitem__(2, file("c.pdf", 9_001, file_id="f3")),
+        # the same file under another type
+        lambda files: files.__setitem__(
+            2, file("c.pdf", 9_000, file_id="f3", content_type="text/html")
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_swapped_third_file_is_refused(fake, swap):
+    """The files lines show a count, a rounded total and two names: what they don't, the
+    check binds, so a file swapped by remove-then-attach is a different summary."""
+    fake.drafts.add(draft_row(), files=_three_files())
+    lines = await ready_lines(fake)
+    assert "Files: 3 (21 KB); first «a.pdf»" in lines and "And «b.pdf»" in lines
+    swap(fake.drafts.files[DRAFT])
+    after = await ready_lines(fake)
+    assert [line for line in after if not line.startswith("Text ")] == [
+        line for line in lines if not line.startswith("Text ")
+    ]
+    refusal = await refused(fake, "send_mismatch", lines)
+    assert "text or its files changed" in str(refusal)
+    assert fake.drafts.posts == []
+
+
+def test_the_check_covers_every_file_and_not_their_order():
+    body = "<p>Hi</p>"
+    files = [drafts._file(f) for f in _three_files()]
+    assert drafts.text_check(body) != drafts.text_check(body, files)
+    assert drafts.text_check(body, files) == drafts.text_check(body, list(reversed(files)))
+    for n in range(3):
+        fewer = files[:n] + files[n + 1 :]
+        assert drafts.text_check(body, fewer) != drafts.text_check(body, files)
+    assert drafts.text_check("") == "47DEQpj8HBS"  # no file: the body alone, as before
+
+
+def test_mail_to_yourself_is_not_marked_first_time():
+    """Review of #311, N8: the user's own address is never in the sent table."""
+    lines = summary_of(_draft(to=(ME,)))
+    assert f"To: {ME}" in lines

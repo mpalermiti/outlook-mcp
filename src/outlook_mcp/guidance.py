@@ -164,7 +164,7 @@ INTENT_RULES: tuple[str, ...] = (
     # so `says` and compose's `ready_to_send.summary` are passed back as they came: a send
     # goes only under the summary compose returned. A refusal is the person's to hear
     # before anything is planned again. Replaced text, not added (7b step 1): the cap.
-    "- A plan tool changes nothing. Show the person a plan's `says` or a draft's "
+    "- A plan tool changes nothing. Show the person a plan's `says` or a draft's text and "
     "`ready_to_send.summary`; only once they approve, pass it unchanged as `summary` to the "
     "act tool in `next`. If refused, tell them why before planning again.\n",
     "- Keep an act result's `receipt`: outlook_undo reverses it until a restart.\n",

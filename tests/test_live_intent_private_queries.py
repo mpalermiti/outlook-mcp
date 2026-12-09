@@ -172,7 +172,8 @@ async def test_the_draft_read_and_its_expand_filter_are_accepted(lookup):
         }
     assert isinstance(files.get("value"), list)
     for attachment in files["value"]:
-        assert "@odata.type" in attachment and "size" in attachment and "isInline" in attachment
+        for field in ("@odata.type", "id", "name", "size", "contentType", "isInline"):
+            assert field in attachment, field
     assert drafts_folder.get("id")
 
 
@@ -183,5 +184,11 @@ async def test_the_body_and_its_preview_read_the_same_twice(lookup):
     (path, params), _ = draft_summary.draft_reads(message_id)
     first = await lookup.graph.get(path, params, ids=False, prefer=draft_summary.HTML)
     second = await lookup.graph.get(path, params, ids=False, prefer=draft_summary.HTML)
-    assert first["body"] == second["body"]
-    assert first["bodyPreview"] == second["bodyPreview"]
+    # Compared by their checks and lengths, so a failure never prints a real message's
+    # text (review of #311, N9).
+    checks = [draft_summary.text_check(r["body"]["content"]) for r in (first, second)]
+    assert checks[0] == checks[1], "the body read differently twice"
+    previews = [len(r["bodyPreview"]) for r in (first, second)]
+    same = first["bodyPreview"] == second["bodyPreview"]
+    assert same, f"the preview read differently twice ({previews[0]} and {previews[1]} chars)"
+    assert first["body"]["contentType"] == second["body"]["contentType"]

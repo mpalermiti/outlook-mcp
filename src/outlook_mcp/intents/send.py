@@ -31,9 +31,12 @@ The steps:
    recomputed from this read must still equal ``summary``; otherwise this call's mark
    is taken off and the send refused. One request is left between that read and the
    send: ``/send`` takes no ``If-Match`` (§18).
-7. **Send:** one POST through the counted ``IntentGraph.write``, sent again only after
-   a 429, never after a 5xx (#131's rule). A 4xx takes the mark off; a 5xx or no answer
-   leaves it and says the message may have gone (``MESSAGE_MAY_HAVE_BEEN_SENT``).
+7. **Send:** one POST through ``IntentGraph.send_once``, sent once whatever comes back
+   (review of #311, S1). A 429 takes the mark off and refuses (``throttled``, with the
+   Retry-After as information): nothing in the call waits, and the next call reads and
+   checks the draft again, so an edit made while Graph throttled is never sent unseen.
+   Any other 4xx takes the mark off; a 5xx, a 404, a 408 or no answer leaves it and says
+   the message may have gone (``MESSAGE_MAY_HAVE_BEEN_SENT``).
 8. **Answer** ``sent``, or ``scheduled`` for a draft holding a send time, with a receipt
    whose one ``cannot_undo`` entry is the send: a sent message can't be taken back.
 
@@ -52,6 +55,8 @@ from outlook_mcp.errors import (
     SEND_MARK_STUCK,
     GraphAPIError,
     SendMismatchError,
+    retry_after_of,
+    wrap_http_status_error,
 )
 from outlook_mcp.intents import budget, private, receipts
 from outlook_mcp.intents import draft_summary as drafts
@@ -149,7 +154,11 @@ async def _send(
     ceiling = budget.CEILINGS[TOOL]
     spent = RequestBudget(ceiling - AFTER_MARK)
     path = drafts.draft_path(draft_id)
-    async with open_lookup(graph_client, spent, now=moment, zone=zone, signed_in=account) as lookup:
+    # Nothing in a send waits on a Retry-After, and nothing is sent again after one: a
+    # throttled request comes back as its 429 and the call refuses (review of #311, S1).
+    async with open_lookup(
+        graph_client, spent, now=moment, zone=zone, signed_in=account, wait_when_throttled=False
+    ) as lookup:
         graph = lookup.graph
         # Step 3: read. Step 4: check, before any write.
         try:
@@ -161,11 +170,15 @@ async def _send(
             drafts.check(draft, account=account, draft_id=draft_id, now=moment)
             table = await lookup.sent_table()
             unknown = drafts.unknown_recipients(draft.recipients, table)
-            letters = await drafts.letters_to(graph, unknown[: drafts.LETTERS_CHECKED])
+            letters = await drafts.letters_to(graph, unknown[: drafts.LETTERS_CHECKED], strict=True)
         except BudgetExhausted:  # pragma: no cover - the ceiling covers every read
             raise ValueError(
                 "outlook_send used up its Graph requests before sending. Nothing was sent."
             ) from None
+        except GraphAPIError as error:
+            if error.status_code == 429:
+                raise SendMismatchError("throttled", retry_after=error.retry_after) from None
+            raise
         expected = drafts.summarize(draft, table, letters, zone=zone, account=account)
         drafts.mismatch(given, expected)
 
@@ -175,6 +188,8 @@ async def _send(
         try:
             await graph.write("PATCH", path, drafts.marker_body(marker))
         except GraphAPIError as error:
+            if error.status_code == 429:  # not taken: no mark to take off
+                raise SendMismatchError("throttled", retry_after=error.retry_after) from None
             unknown_outcome = not 400 <= error.status_code < 500
             raise _not_sent(error, MAY_BE_MARKED if unknown_outcome else NOTHING_SENT) from None
         except _TRANSPORT_ERRORS as error:
@@ -186,6 +201,7 @@ async def _send(
             ) from None
 
         # Step 6: read again, and take this call's mark off on any difference.
+        row = files = None
         try:
             row, files = await graph.get_many(
                 drafts.draft_reads(draft_id), ids=False, prefer=drafts.HTML
@@ -194,12 +210,22 @@ async def _send(
         except SendMismatchError as refusal:
             # Gone, sent, or out of Drafts: nothing of this call's to take off unless the
             # read shows a draft still carrying this call's mark.
-            ours = isinstance(row, dict) and row.get("isDraft") is True
-            if ours and drafts.property_value(row, drafts.SEND_PROPERTY_ID) == marker:
-                if not await _take_off(graph, path):
-                    raise SendMismatchError(refusal.kind, stuck=True, **refusal.fields) from None
+            if _carries(row, marker) and not await _take_off(graph, path):
+                raise SendMismatchError(refusal.kind, stuck=True, **refusal.fields) from None
             raise
         except (GraphAPIError, *_TRANSPORT_ERRORS) as error:
+            throttled = isinstance(error, GraphAPIError) and error.status_code == 429
+            if throttled or _carries(row, marker):
+                # This call put the mark on (and its PATCH was answered), or the draft read
+                # back carrying it and only its files failed: it comes off.
+                cleared = await _take_off(graph, path)
+                if throttled:
+                    raise SendMismatchError(
+                        "throttled", stuck=not cleared, retry_after=error.retry_after
+                    ) from None
+                if isinstance(error, GraphAPIError):
+                    note = NOTHING_SENT if cleared else f"{NOTHING_SENT} {SEND_MARK_STUCK}"
+                    raise _not_sent(error, note) from None
             # Unread, so this call can't tell whose mark is on it: it is left as it is.
             if isinstance(error, GraphAPIError):
                 raise _not_sent(error, MAY_BE_MARKED) from None
@@ -219,22 +245,11 @@ async def _send(
                 raise SendMismatchError(refusal.kind, stuck=True, **refusal.fields) from None
             raise
 
-        # Step 7: the send, once. Only a 429 is sent again (IntentGraph.write).
+        # Step 7: the send, once (`send_once`): never sent again, not after a 429 and
+        # not after a 5xx, and nothing waits. A 429 takes the mark off and refuses, so the
+        # next call reads and checks the draft again before anything goes (S1).
         try:
-            await graph.write("POST", f"{path}/send", None, ids=False)
-        except GraphAPIError as error:
-            if 400 <= error.status_code < 500:
-                # Refused for certain: nothing went, and the mark comes off.
-                cleared = await _take_off(graph, path)
-                raise _not_sent(
-                    error, NOTHING_SENT if cleared else f"{NOTHING_SENT} {SEND_MARK_STUCK}"
-                ) from None
-            raise GraphAPIError(
-                error.status_code,
-                error.error_code,
-                error.message,
-                action=MESSAGE_MAY_HAVE_BEEN_SENT,
-            ) from None
+            reply = await graph.send_once(f"{path}/send")
         except _TRANSPORT_ERRORS as error:
             raise GraphAPIError(
                 0,
@@ -242,7 +257,50 @@ async def _send(
                 f"Graph gave no answer to the send ({type(error).__name__}).",
                 action=MESSAGE_MAY_HAVE_BEEN_SENT,
             ) from None
+        status = reply.status_code
+        if status == 429:
+            cleared = await _take_off(graph, path)
+            raise SendMismatchError(
+                "throttled", stuck=not cleared, retry_after=retry_after_of(reply.headers)
+            )
+        if not 200 <= status < 300:
+            error = _graph_error(reply)
+            if 400 <= status < 500 and status not in _OUTCOME_UNKNOWN:
+                # Refused for certain: nothing went, and the mark comes off.
+                cleared = await _take_off(graph, path)
+                raise _not_sent(
+                    error, NOTHING_SENT if cleared else f"{NOTHING_SENT} {SEND_MARK_STUCK}"
+                )
+            raise GraphAPIError(
+                status, error.error_code, error.message, action=MESSAGE_MAY_HAVE_BEEN_SENT
+            )
     return _answer(draft_id, recomputed, account, moment, spent.spent)
+
+
+# A 404 one request after the draft read as there means someone sent, moved or deleted
+# it in that moment; a 408 says only that something timed out. Neither says the send
+# failed, so each is answered as a 5xx is: the mark stays (review of #311, N1).
+_OUTCOME_UNKNOWN = frozenset({404, 408})
+
+
+def _carries(row: object, marker: str) -> bool:
+    """Whether a draft as read is still a draft carrying this call's mark."""
+    return (
+        isinstance(row, dict)
+        and row.get("isDraft") is True
+        and drafts.property_value(row, drafts.SEND_PROPERTY_ID) == marker
+    )
+
+
+def _graph_error(reply: httpx.Response) -> GraphAPIError:
+    """A refused send's reply as the ``GraphAPIError`` the other raw paths raise."""
+    try:
+        reply.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        return wrap_http_status_error(exc)
+    return GraphAPIError(
+        reply.status_code, "UnexpectedStatus", f"Graph answered the send {reply.status_code}."
+    )
 
 
 def _answer(

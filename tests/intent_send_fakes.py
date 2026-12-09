@@ -32,11 +32,22 @@ def preview_of(content: str) -> str:
     return " ".join(html.unescape(_TAG.sub(" ", content or "")).split())[:255]
 
 
-def file(name: str | None, size: int = 1000, *, inline: bool = False, link: bool = False) -> dict:
+def file(
+    name: str | None,
+    size: int = 1000,
+    *,
+    inline: bool = False,
+    link: bool = False,
+    file_id: str | None = None,
+    content_type: str = "application/octet-stream",
+) -> dict:
     """A file on a draft as its attachments listing selects it."""
     kind = "referenceAttachment" if link else "fileAttachment"
     row: dict[str, Any] = {"@odata.type": f"#microsoft.graph.{kind}", "size": size}
     row["isInline"] = inline
+    row["contentType"] = content_type
+    if file_id is not None:
+        row["id"] = file_id
     if name is not None:
         row["name"] = name
     return row

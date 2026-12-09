@@ -248,14 +248,15 @@ def test_the_same_rule_sends_only_the_summary_compose_returned():
     text = guidance.build_instructions(_loaded({"intents"}))
     (rule,) = [b for b in _bullets(text) if "`ready_to_send.summary`" in b]
     flat = " ".join(rule.split())
-    assert "Show the person a plan's `says` or a draft's `ready_to_send.summary`" in flat
+    # The person reads the text itself, which the summary shows 37 columns of (§9.3).
+    assert "Show the person a plan's `says` or a draft's text and `ready_to_send.summary`" in flat
     assert "only once they approve, pass it unchanged as `summary`" in flat
-    assert len(guidance.build_instructions(_loaded(set(toolsets.TOOL_GROUPS.values())))) == 3_979
+    assert len(guidance.build_instructions(_loaded(set(toolsets.TOOL_GROUPS.values())))) == 3_988
 
 
 def test_the_undo_rule_waits_for_outlook_undo_and_still_fits():
     """7a step 4 registers outlook_undo, so every intents selection sends the rule, and
-    still fits the 4,000-character cap (3,979 with every group loaded, from 7b step 1)."""
+    still fits the 4,000-character cap (3,988 with every group loaded, from 7b step 1)."""
     (undo,) = [r for r in guidance.INTENT_RULES if "outlook_undo" in r]
     for label, loaded in INTENT_SELECTIONS:
         assert "outlook_undo" in loaded, label

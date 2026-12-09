@@ -2481,10 +2481,10 @@ async def outlook_compose(
     message_id: str | None = None,
     send_at: str | None = None,
 ) -> dict:
-    """A draft to review; it never sends. body: text, Markdown. new: to, subject. reply,
-    reply_all: message_id; Graph picks who and subject unless passed. forward: message_id,
-    to. to, cc, bcc: addresses, or names written to (unclear: candidates, nothing
-    written). send_at: when to send it."""
+    """A draft to review; it never sends. body: text/Markdown. new: to, subject. reply,
+    reply_all: message_id; Graph picks who, subject unless given. forward: message_id, to.
+    to, cc, bcc: addresses or names written to (unclear: candidates, no draft). send_at:
+    when it goes once sent (+2h)."""
     return await intent_compose.compose(
         _get_graph_client(ctx),
         body=body,

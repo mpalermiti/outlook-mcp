@@ -684,6 +684,23 @@ async def test_the_send_tier_sends_a_draft_only_to_the_pair_and_counts_it():
     await client.aclose()
 
 
+def test_a_drafts_send_through_sync_httpx_is_read_and_held_too():
+    """Review of #311, N10: the sync client's look at the draft, as the async one's."""
+    import httpx
+
+    graph = _Drafts({"cc": _people(to=(PAIR,), cc=(STRANGER,)), "ok": _people(to=(PAIR,))})
+    client = httpx.Client(transport=httpx.MockTransport(graph))
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    with guarding(guard):
+        with pytest.raises(SendRefused):
+            client.post(f"{GRAPH}/me/messages/cc/send")
+        client.post(f"{GRAPH}/me/messages/ok/send")
+    assert guard.used == 1
+    assert [p for m, p in graph.seen if m == "POST"] == ["/v1.0/me/messages/ok/send"]
+    assert ("GET", "/v1.0/me/messages/cc") in graph.seen
+
+
 def test_a_drafts_send_through_requests_is_read_and_held_too():
     import requests
 

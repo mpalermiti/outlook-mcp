@@ -170,6 +170,8 @@ class GraphAPIError(OutlookMCPError):
         self.status_code = status_code
         self.error_code = error_code
         self.inner_code = inner_code
+        # Seconds a throttled reply's Retry-After named, where the raw paths read one.
+        self.retry_after: float | None = None
 
 
 def inner_error_code(error: Any) -> str | None:
@@ -588,10 +590,18 @@ _SEND_REFUSALS: dict[str, tuple[str, str | None]] = {
     ),
     # The text is the one part the summary can't show whole: the person reads it in the
     # conversation, where the agent wrote it (review of #309, S10).
+    # The check covers the text and every file (review of #311, S2): either may differ.
     "send_text_changed": (
-        "The draft's text changed since compose wrote it{also}. Nothing was sent.",
-        "Read the draft (outlook_read_message) and show the person its text; to send it, "
-        "make the draft again with outlook_compose.",
+        "The draft's text or its files changed since compose showed it{also}. Nothing was sent.",
+        "Read the draft (outlook_read_message) and show the person what it now holds; to "
+        "send it, make the draft again with outlook_compose.",
+    ),
+    # Graph asked to wait (review of #311, S1): the send is never sent again inside the
+    # call and nothing waits, so the next call reads and checks the draft again.
+    "throttled": (
+        "Microsoft Graph is throttling requests for this mailbox, so nothing was sent{wait}.",
+        "Call outlook_send again later with the same summary and draft_id: it reads the draft "
+        "again and checks everything before sending.",
     ),
     "send_changed_while_sending": (
         "The draft changed while it was being sent: {parts}. Nothing was sent.",
@@ -620,19 +630,31 @@ class SendMismatchError(OutlookMCPError):
     and cut all the same. ``stuck`` adds that the draft's mark couldn't be taken off.
     """
 
-    def __init__(self, code: str, *, stuck: bool = False, **fields: object):
+    def __init__(
+        self,
+        code: str,
+        *,
+        stuck: bool = False,
+        retry_after: float | None = None,
+        **fields: object,
+    ):
         from outlook_mcp.validation import sanitize_output
 
         if code not in _SEND_REFUSALS:
             raise ValueError(f"unknown send refusal {code!r}")
         message, action = _SEND_REFUSALS[code]
         shown = {name: sanitize_output(str(value))[:300] for name, value in fields.items()}
+        if code == "throttled":
+            seconds = None if retry_after is None else max(0, round(retry_after))
+            shown["wait"] = "" if seconds is None else f": Graph asked to wait {seconds} seconds"
         message = message.format_map(shown)
         if stuck:
             action = f"{SEND_MARK_STUCK} {action}" if action else SEND_MARK_STUCK
         self.fields = fields
         self.stuck = stuck
         self.kind = code
+        # What Graph's Retry-After said, in seconds, as information only: nothing waits.
+        self.retry_after = retry_after
         public = code if code in SEND_REFUSAL_CODES else "send_mismatch"
         super().__init__(public, message, action)
 
@@ -907,13 +929,28 @@ def wrap_http_status_error(exc: Exception) -> GraphAPIError:
 
     error_code = error_code or "UnknownError"
     message = message or f"Graph API error (status {status_code})"
-    return GraphAPIError(
+    wrapped = GraphAPIError(
         status_code,
         error_code,
         message,
         action=_lookup_hint(status_code, error_code),
         inner_code=inner_error_code(error),
     )
+    wrapped.retry_after = retry_after_of(response.headers)
+    return wrapped
+
+
+def retry_after_of(headers: Any) -> float | None:
+    """A reply's ``Retry-After`` in seconds, or ``None`` when it has none it can read."""
+    if not headers:
+        return None
+    for key, value in dict(headers).items():
+        if isinstance(key, str) and key.lower() == "retry-after":
+            try:
+                return max(0.0, float(value))
+            except (TypeError, ValueError):
+                return None
+    return None
 
 
 def left_in_drafts(exc: Exception, draft_id: str) -> GraphAPIError:
