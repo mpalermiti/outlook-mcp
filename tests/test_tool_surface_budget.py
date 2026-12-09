@@ -577,6 +577,10 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # with every group loaded are 3,988 characters (3,968 before; cap 4,000): the plan
 # bullet now covers compose's `ready_to_send` and the draft's text, paid for by
 # shortening four others.
+# After P-UI1's run, `handle` (22 characters, compose's) replaces `draft_id` as send's
+# second argument: send 103, the fourteen 2,393; default + intents 85 / 13,598;
+# `intents` alone 23 / 3,597; all groups 92 / 14,753. No raise; the instructions are
+# unchanged at 3,988.
 INTENT_TOOLS_CEILING = 2_394
 INTENTS_SELECTION_CEILING = 13_600
 

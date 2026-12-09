@@ -2286,7 +2286,7 @@ class TestTodoDatesUseTheConfiguredZone:
 class TestIntentSendWrites:
     @pytest.fixture
     def fake(self, monkeypatch):
-        from outlook_mcp.intents import ids, transport
+        from outlook_mcp.intents import draft_summary, ids, transport
         from outlook_mcp.intents import send as send_module
         from tests.intent_fakes import FakeGraph, Mailbox, letter
         from tests.intent_send_fakes import DraftBox
@@ -2295,6 +2295,7 @@ class TestIntentSendWrites:
         monkeypatch.setattr(transport, "make_client", graph.http_client)
         monkeypatch.setattr(ids, "ID_FAMILY", ids.IdFamily())
         monkeypatch.setattr(send_module, "_SENDING", set())
+        monkeypatch.setattr(draft_summary, "HANDLES", draft_summary.DraftHandles())
         graph.box = Mailbox(sent=[letter(["pat@example.org"])])
         graph.box.install(graph)
         graph.drafts = DraftBox(graph).install()
@@ -2340,6 +2341,8 @@ class TestIntentSendWrites:
     async def test_send_puts_the_draft_id_and_its_mark_on_the_wire_and_no_body_on_the_send(
         self, fake
     ):
+        from datetime import datetime, timezone
+
         from outlook_mcp.intents import draft_summary
         from outlook_mcp.intents.send import send
         from tests.intent_fakes import ME
@@ -2353,10 +2356,12 @@ class TestIntentSendWrites:
             "No files",
             f"Text «Hi Pat» check {draft_summary.text_check(draft_row()['body']['content'])}",
         ]
+        # The handle compose hands out for the draft: the call names it, the wire the id.
+        handle = draft_summary.HANDLES.issue(ME, DRAFT, datetime.now(timezone.utc))
         await send(
             fake.graph_client(),
             summary=summary,
-            draft_id=DRAFT,
+            handle=handle,
             config=Config(client_id="test", timezone="UTC"),
             signed_in=ME,
         )

@@ -26,7 +26,7 @@ import pytest
 from outlook_mcp.config import Config
 from outlook_mcp.errors import NoMatchError
 from outlook_mcp.intents import compose as compose_module
-from outlook_mcp.intents import draft_summary, ids, receipts, transport
+from outlook_mcp.intents import draft_summary, ids, receipts, shapes, transport
 from outlook_mcp.intents.compose import compose
 from outlook_mcp.intents.ids import IdFamily
 from tests.intent_fakes import (
@@ -53,6 +53,7 @@ def fake(monkeypatch):
     graph = FakeGraph()
     monkeypatch.setattr(transport, "make_client", graph.http_client)
     monkeypatch.setattr(ids, "ID_FAMILY", IdFamily())
+    monkeypatch.setattr(draft_summary, "HANDLES", draft_summary.DraftHandles())
     source = received(
         SOURCE,
         "sam.jones@example.com",
@@ -649,6 +650,7 @@ async def test_the_read_back_reads_what_send_reads_in_one_request(fake):
 async def test_ready_to_send_is_the_summary_send_accepts(fake):
     env = await run(fake, body="Hi", to=["pat@example.org", "new@unknown.example"], subject="Lunch")
     content = fake.draft["body"]["content"]
+    handle = env["ready_to_send"]["handle"]
     assert env["ready_to_send"] == {
         "summary": [
             "Can't be undone: send this email now",
@@ -657,9 +659,14 @@ async def test_ready_to_send_is_the_summary_send_accepts(fake):
             "No files",
             f"Text «a preview {{marker}}» check {draft_summary.text_check(content)}",
         ],
-        "draft_id": DRAFT,
+        "handle": handle,
     }
     assert "not_ready" not in env["understood"]
+    # The handle, never the Graph id, is what outlook_send takes (decided after P-UI1):
+    # 22 random characters that map to this draft, for this account, in this process.
+    assert shapes.is_plan_id(handle) and DRAFT not in handle
+    assert draft_summary.HANDLES.draft_for(handle, ME, NOW) == DRAFT
+    assert draft_item(env)["id"] == DRAFT  # the draft's own id stays in its item
 
 
 @pytest.mark.asyncio
@@ -680,7 +687,7 @@ async def test_next_offers_send_only_when_it_is_loaded(fake):
         {
             "template": "send",
             "tool": "outlook_send",
-            "args": {"draft_id": DRAFT},
+            "args": {"handle": env["ready_to_send"]["handle"]},
             "needs": ["summary"],
         }
     ]
@@ -711,6 +718,7 @@ async def test_a_seal_that_cannot_be_written_leaves_ready_to_send_null(fake):
     assert env["ready_to_send"] is None
     assert env["understood"]["not_ready"] == "unsealed"
     assert env["next"] == [] and env["receipt"] is not None
+    assert len(draft_summary.HANDLES) == 0  # no handle for a draft send would refuse
 
 
 @pytest.mark.asyncio
@@ -719,7 +727,22 @@ async def test_a_draft_that_cannot_be_shown_whole_is_not_ready(fake):
     env = await run(fake, body="x", to=many, subject="Lunch")
     assert env["ready_to_send"] is None
     assert env["understood"]["not_ready"] == "unshowable"
-    assert "10" in env["understood"]["not_ready_why"]
+    assert "approval shows 9" in env["understood"]["not_ready_why"]
+    assert len(draft_summary.HANDLES) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_draft_that_needs_a_tenth_line_is_not_ready(fake):
+    """9 lines at most (after P-UI1). Each first-time address takes a line of its own:
+    five, with "can't be undone", the subject, the files and the text, make nine; a
+    sixth would be the tenth, and no recipient is ever left out to make room."""
+    five = [f"person{n}@unknown.example" for n in range(5)]
+    env = await run(fake, body="x", to=five, subject="Lunch")
+    assert len(env["ready_to_send"]["summary"]) == 9
+    env = await run(fake, body="x", to=[*five, "person5@unknown.example"], subject="Lunch")
+    assert env["ready_to_send"] is None
+    assert env["understood"]["not_ready"] == "unshowable"
+    assert "needs 10 lines, and an approval shows 9" in env["understood"]["not_ready_why"]
 
 
 @pytest.mark.asyncio

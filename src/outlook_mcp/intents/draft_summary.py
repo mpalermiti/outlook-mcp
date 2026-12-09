@@ -1,9 +1,16 @@
 """What a draft is sent under: its reads, its seal and its summary (contracts §9.3, §12.12).
 
 ``outlook_send`` sends one draft that ``outlook_compose`` made, exactly as its summary
-reads, and takes nothing but that summary and the draft's id. Both tools work from
+reads, and takes nothing but that summary and the draft's handle. Both tools work from
 this module, so the summary compose hands out (``ready_to_send``) is the one send
 recomputes and accepts:
+
+- **The handle** (``HANDLES``, decided after P-UI1): compose hands out 22 random
+  characters that stand for the draft's Graph id, kept in this process only (at most
+  64, 15 minutes each, as plans are). The 152-character id wrapped to three rows of
+  Claude Code's approval prompt and pushed the summary off an 80×24 screen. A handle
+  maps only to a draft compose made in this run, for the account that made it; every
+  check below still runs on that draft.
 
 - **The reads** (``draft_reads``): the draft with its hidden properties and its body
   as HTML, its files (one page of 50), and Drafts' id. Then the sent table (Q1) and,
@@ -14,11 +21,12 @@ recomputes and accepts:
   person wrote, one a classic tool wrote, a copy (another id) and one made before a
   restart (another key) carry none that verifies. It says where the draft came from;
   it is not a secret (§5.5).
-- **The summary** (``send_summary``): at most 10 lines of 62 columns, each starting
-  with a Latin letter, other people's words only in a line's one «…» slot. What it
-  can't undo comes first; every recipient is named in full, by address, never "and N
-  more"; a lookalike gets two lines naming what it looks like. A draft that can't be
-  shown whole is refused, never cut.
+- **The summary** (``send_summary``): at most 9 lines of 62 columns (after P-UI1),
+  each starting with a Latin letter, other people's words only in a line's one «…»
+  slot. What it can't undo comes first; every recipient is named in full, by address,
+  never "and N more"; a lookalike gets two lines naming what it looks like. Only the
+  files aggregate: a count, a total and the first name, the second name when a line is
+  left. A draft that can't be shown whole is refused, never cut.
 - **The checks** (``check``), in the order of §9.3's table, each a
   ``SendMismatchError`` before anything is written.
 
@@ -38,9 +46,12 @@ import base64
 import binascii
 import hashlib
 import json
+import os
 import re
 import secrets
+import threading
 import unicodedata
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -49,7 +60,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from outlook_mcp.errors import GraphAPIError, SendMismatchError
-from outlook_mcp.intents import keys
+from outlook_mcp.intents import keys, shapes
 from outlook_mcp.intents.envelope import is_domain, utc
 from outlook_mcp.intents.people import (
     SentTable,
@@ -194,6 +205,95 @@ def marker_body(value: str) -> dict:
     return {"singleValueExtendedProperties": [{"id": SEND_PROPERTY_ID, "value": value}]}
 
 
+# ── The handle (§9.3; decided after P-UI1) ────────────────────────────────
+
+# As a plan: 15 minutes (plans.PLAN_TTL) and at most 64 (store.MAX_ENTRIES), the oldest
+# dropped. Not imported from there, which would tie this module to the plan store.
+HANDLE_TTL = timedelta(minutes=15)
+HANDLES_MAX = 64
+
+
+def is_handle(value: object) -> bool:
+    """A handle's shape: 22 URL-safe characters, ``secrets.token_urlsafe(16)``'s, as a
+    plan id's. A Graph id is far longer, so one passed by habit is a bad argument."""
+    return shapes.is_plan_id(value)
+
+
+@dataclass(frozen=True)
+class _Handed:
+    draft_id: str
+    account: str
+    until: datetime
+
+
+class DraftHandles:
+    """compose's handles to the drafts it made, for ``outlook_send`` (§9.3): a random
+    handle to the draft's Graph id and the account that made it, in this process only.
+    Action state, not mailbox data: ids and the user's own address. Never written to
+    disk, logged or pickled; a restart or a fork starts empty, so an older handle is
+    unknown (``not_composed``), as the draft's seal no longer verifies either."""
+
+    def __init__(self, *, max_entries: int = HANDLES_MAX, ttl: timedelta = HANDLE_TTL) -> None:
+        self._max = max_entries
+        self._ttl = ttl
+        self._lock = threading.Lock()
+        self._handed: OrderedDict[str, _Handed] = OrderedDict()
+
+    def __repr__(self) -> str:
+        return f"<DraftHandles: {len(self._handed)}>"
+
+    def __getstate__(self) -> Any:
+        raise TypeError("send handles never leave this process")
+
+    def __len__(self) -> int:
+        return len(self._handed)
+
+    def _prune(self, now: datetime) -> None:
+        for handle, handed in list(self._handed.items()):
+            if now >= handed.until:
+                del self._handed[handle]
+
+    def issue(self, account: str, draft_id: str, now: datetime) -> str:
+        """A new handle for ``draft_id``, made by compose for ``account`` at ``now``."""
+        handle = secrets.token_urlsafe(16)
+        with self._lock:
+            self._prune(now)
+            self._handed[handle] = _Handed(
+                draft_id=draft_id, account=account.strip().casefold(), until=now + self._ttl
+            )
+            while len(self._handed) > self._max:
+                self._handed.popitem(last=False)
+        return handle
+
+    def draft_for(self, handle: str, account: str, now: datetime) -> str | None:
+        """The draft ``handle`` stands for, or None: unknown, expired (it is then
+        forgotten) or handed to another account."""
+        with self._lock:
+            self._prune(now)
+            handed = self._handed.get(handle)
+        if handed is None or handed.account != account.strip().casefold():
+            return None
+        return handed.draft_id
+
+    def clear(self) -> None:
+        with self._lock:
+            self._handed.clear()
+
+
+# The process's handles. Module level, as the plan store, so a draft composed in one
+# stateless HTTP request is sent in another.
+HANDLES = DraftHandles()
+
+
+def _forget_handles_after_fork() -> None:
+    """A forked child starts with none: its key is new, so no seal would verify."""
+    HANDLES.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_handles_after_fork)
+
+
 # ── The draft as read ─────────────────────────────────────────────────────
 
 
@@ -322,6 +422,10 @@ def send_time_of(value: str | None) -> datetime | None:
 # ── The summary (§9.3) ────────────────────────────────────────────────────
 
 WIDTH = PROMPT_WIDTH
+# A send's summary is one line shorter than a plan's (§9.3; decided after P-UI1): its
+# approval in Claude Code 2.1.340 also shows a "don't ask again" option and folds the
+# tool's description behind a hint, so 9 lines are what fit 80×24 beside the handle.
+SUMMARY_MAX_LINES = SAYS_MAX_LINES - 1
 # The parts of a summary, in the order a refusal names them (§9.3's check table).
 PARTS = ("recipients", "subject", "files", "send time", "sender", "replies", "marks", "text")
 FIRST_TIME = " (first time)"
@@ -336,7 +440,7 @@ CANT_UNDO_NOW = "Can't be undone: send this email now"
 WHICH_YOU_WRITE_TO = ", which you write to"
 
 # Why a draft can't be shown whole (`send_unshowable`): server words, no address.
-TOO_MANY_LINES = "its summary needs {n} lines, and an approval shows 10"
+TOO_MANY_LINES = "its summary needs {n} lines, and an approval shows 9"
 ADDRESS_TOO_WIDE = "an address is wider than a summary line"
 LOOKALIKE_TOO_WIDE = "a lookalike's lines are wider than a summary line"
 LOOKALIKE_UNNAMED = "what a lookalike address looks like can't be shown"
@@ -516,7 +620,7 @@ def send_summary(
 
     ``zone`` is the configured zone a send time is shown in; ``account`` the signed-in
     address, whose own ``from`` needs no line. Raises ``Unshowable`` when the draft
-    can't be shown whole in 10 lines of 62 columns.
+    can't be shown whole in 9 lines of 62 columns.
     """
     tagged: list[tuple[str, str]] = []
     if draft.send_time is None:
@@ -562,11 +666,13 @@ def send_summary(
     preview = _slot_text(draft.preview, NO_TEXT)
     check = text_check(draft.body, draft.files)
     text = slot_line("Text ", preview, f" check {check}", width=WIDTH)
-    if second is not None and len(tagged) + 2 <= SAYS_MAX_LINES:
+    # The second file's name only when it and the text line both fit: the files
+    # aggregate, the names of people never do.
+    if second is not None and len(tagged) + 2 <= SUMMARY_MAX_LINES:
         tagged.append(("files", second))
     tagged.append(("text", text))
 
-    if len(tagged) > SAYS_MAX_LINES:
+    if len(tagged) > SUMMARY_MAX_LINES:
         raise Unshowable(TOO_MANY_LINES.format(n=len(tagged)))
     lines = [line for _, line in tagged]
     try:
@@ -683,14 +789,14 @@ _OTHER = "lines that aren't part of this draft's summary"
 
 
 def summary_argument(summary: object) -> list[str]:
-    """The agent's ``summary``: 1 to 10 lines of text, compared after NFC."""
+    """The agent's ``summary``: 1 to 9 lines of text, compared after NFC."""
     if (
         not isinstance(summary, list)
-        or not 1 <= len(summary) <= SAYS_MAX_LINES
+        or not 1 <= len(summary) <= SUMMARY_MAX_LINES
         or not all(isinstance(line, str) for line in summary)
     ):
         raise ValueError(
-            "summary must be 1 to 10 lines: ready_to_send.summary from outlook_compose, unchanged."
+            "summary must be 1 to 9 lines: ready_to_send.summary from outlook_compose, unchanged."
         )
     return [unicodedata.normalize("NFC", line) for line in summary]
 

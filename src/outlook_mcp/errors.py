@@ -565,8 +565,9 @@ _SEND_REFUSALS: dict[str, tuple[str, str | None]] = {
     # Never the classic outlook_send_draft, which would go around the summary check
     # (review of #309, R2-1).
     "not_composed": (
-        "This draft wasn't made by outlook_compose in this run of the server (a restart "
-        "is the usual reason), so outlook_send can't vouch for its summary. Nothing was sent.",
+        "This draft wasn't made by outlook_compose in this run of the server, or its "
+        "handle is unknown or more than 15 minutes old (a restart is the usual reason), so "
+        "outlook_send can't vouch for its summary. Nothing was sent.",
         "Make the draft again with outlook_compose and show the person its summary, or the "
         "person sends this one from Outlook.",
     ),
@@ -600,7 +601,7 @@ _SEND_REFUSALS: dict[str, tuple[str, str | None]] = {
     # call and nothing waits, so the next call reads and checks the draft again.
     "throttled": (
         "Microsoft Graph is throttling requests for this mailbox, so nothing was sent{wait}.",
-        "Call outlook_send again later with the same summary and draft_id: it reads the draft "
+        "Call outlook_send again later with the same summary and handle: it reads the draft "
         "again and checks everything before sending.",
     ),
     "send_changed_while_sending": (

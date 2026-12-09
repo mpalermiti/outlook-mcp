@@ -2692,13 +2692,13 @@ async def outlook_carry_out(
 @mcp.tool()
 @_compact_answer
 @_wrap_tool_errors
-async def outlook_send(ctx: Context, summary: list[str], draft_id: str) -> dict:
+async def outlook_send(ctx: Context, summary: list[str], handle: str) -> dict:
     """Send one draft outlook_compose made. summary: its ready_to_send.summary, unchanged;
     refused if the draft no longer matches it."""
     return await intent_send.send(
         _get_graph_client(ctx),
         summary=summary,
-        draft_id=draft_id,
+        handle=handle,
         config=_get_config(ctx),
         signed_in=auth.saved_username(),
     )

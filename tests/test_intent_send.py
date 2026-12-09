@@ -4,6 +4,10 @@ What these hold, row by row of §9.3 and §12.7's test list:
 
 - **The gates** come before any request: ``read_only``, ``mail_send``, the arguments
   and the sign-in. The fake records nothing.
+- **The handle** (decided after P-UI1): ``outlook_send`` takes compose's short handle,
+  never the Graph id. One unknown, expired, of another account or from before a restart
+  is ``not_composed`` before any request; one for another draft sends only that draft,
+  through every check.
 - **Each row of the check table** refuses before anything is written: not a draft in
   Drafts, not compose's (no seal, a copy, a restart, another account), being sent,
   not sendable, not showable whole, and a summary that differs, named by its parts
@@ -14,7 +18,7 @@ What these hold, row by row of §9.3 and §12.7's test list:
   and takes the mark off; a mark that isn't this call's is never taken off.
 - **The send** goes once: a 429 is sent again, a 5xx or no answer never is, and says
   the message may have gone, leaving the mark; a 4xx takes the mark off.
-- **The summary**: 62 columns, 10 lines, every recipient by address with its mark,
+- **The summary**: 62 columns, 9 lines (after P-UI1), every recipient by address with its mark,
   a lookalike's two lines, a send time and its zone, the files, and the text's check.
 - **compose and send agree**: ``ready_to_send`` round-trips.
 """
@@ -22,6 +26,8 @@ What these hold, row by row of §9.3 and §12.7's test list:
 from __future__ import annotations
 
 import asyncio
+import pickle
+import secrets
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -37,7 +43,7 @@ from outlook_mcp.errors import (
     SendMismatchError,
 )
 from outlook_mcp.intents import draft_summary as drafts
-from outlook_mcp.intents import ids, keys, receipts, transport
+from outlook_mcp.intents import ids, keys, plans, receipts, shapes, transport
 from outlook_mcp.intents import send as send_module
 from outlook_mcp.intents.budget import RequestBudget
 from outlook_mcp.intents.compose import compose
@@ -46,6 +52,7 @@ from outlook_mcp.intents.people import build_sent_table
 from outlook_mcp.intents.resolver import open_lookup
 from outlook_mcp.intents.says import display_width
 from outlook_mcp.intents.send import send
+from outlook_mcp.intents.store import MAX_ENTRIES
 from outlook_mcp.intents.undo import plan_undo
 from tests.intent_fakes import ME, FakeGraph, Mailbox, error, letter
 from tests.intent_send_fakes import (
@@ -81,6 +88,7 @@ def fake(monkeypatch):
     monkeypatch.setattr(ids, "ID_FAMILY", IdFamily())
     monkeypatch.setattr(send_module, "_SENDING", set())
     monkeypatch.setattr(send_module, "_UNSENT", {})
+    monkeypatch.setattr(drafts, "HANDLES", drafts.DraftHandles())
     graph.box = Mailbox(
         sent=[
             letter(["pat@example.org"], sent="2026-11-20T10:00:00Z"),
@@ -93,11 +101,17 @@ def fake(monkeypatch):
     return graph
 
 
-async def call(fake, summary=None, draft_id=DRAFT, *, config=CONFIG, signed_in=ME, now=NOW):
+async def call(
+    fake, summary=None, draft_id=DRAFT, *, handle=None, config=CONFIG, signed_in=ME, now=NOW
+):
+    """A send of ``draft_id`` under the handle compose would have handed out for it, or
+    under ``handle`` as given."""
+    if handle is None:
+        handle = drafts.HANDLES.issue(ME, draft_id, NOW)
     return await send(
         fake.graph_client(),
         summary=PLAIN if summary is None else summary,
-        draft_id=draft_id,
+        handle=handle,
         config=config,
         signed_in=signed_in,
         now=now,
@@ -169,21 +183,23 @@ async def test_a_withheld_mail_send_refuses_before_any_request(fake):
 
 
 @pytest.mark.parametrize(
-    ("summary", "draft_id"),
+    ("summary", "handle"),
     [
-        ("Can't be undone: send this email now", DRAFT),
-        ([], DRAFT),
-        (["x"] * 11, DRAFT),
-        ([7], DRAFT),
-        (PLAIN, "not an id"),
+        ("Can't be undone: send this email now", None),
+        ([], None),
+        (["x"] * 10, None),  # 9 lines at most (after P-UI1)
+        ([7], None),
+        (PLAIN, "not a handle"),
         (PLAIN, 7),
         (PLAIN, ""),
+        (PLAIN, DRAFT),  # the Graph id is no longer the argument
     ],
 )
 @pytest.mark.asyncio
-async def test_bad_arguments_refuse_before_any_request(fake, summary, draft_id):
+async def test_bad_arguments_refuse_before_any_request(fake, summary, handle):
+    fake.drafts.add(draft_row())
     with pytest.raises(ValueError):
-        await call(fake, summary, draft_id)
+        await call(fake, summary, handle=handle)
     assert fake.seen == []
 
 
@@ -192,6 +208,111 @@ async def test_no_sign_in_refuses_before_any_request(fake):
     with pytest.raises(AuthRequiredError):
         await call(fake, signed_in=None)
     assert fake.seen == []
+
+
+# ── The handle (decided after P-UI1) ──────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_handle_is_refused_before_any_request(fake):
+    fake.drafts.add(draft_row())
+    refusal = await refused(fake, "not_composed", handle=secrets.token_urlsafe(16))
+    assert "outlook_compose" in str(refusal) and "outlook_send_draft" not in str(refusal)
+    assert fake.seen == []
+
+
+@pytest.mark.asyncio
+async def test_an_expired_handle_is_refused_before_any_request(fake):
+    """A handle lasts as long as a plan: 15 minutes from compose's answer."""
+    fake.drafts.add(draft_row())
+    handle = drafts.HANDLES.issue(ME, DRAFT, NOW)
+    almost = NOW + drafts.HANDLE_TTL - timedelta(seconds=1)
+    assert drafts.HANDLES.draft_for(handle, ME, almost) == DRAFT
+    refusal = await refused(fake, "not_composed", handle=handle, now=NOW + drafts.HANDLE_TTL)
+    assert "15 minutes" in str(refusal)
+    assert fake.seen == []
+    assert drafts.HANDLES.draft_for(handle, ME, almost) is None  # gone, not just late
+
+
+@pytest.mark.asyncio
+async def test_a_handle_sends_only_the_draft_it_was_made_for(fake):
+    """A handle for another draft: every read, the mark and the send go to that draft,
+    and every check runs on it. Its summary isn't the one given, so nothing is sent,
+    and the draft the summary describes is never touched."""
+    fake.drafts.add(draft_row())
+    fake.drafts.add(draft_row(OTHER, subject="Dinner"))
+    other = drafts.HANDLES.issue(ME, OTHER, NOW)
+    refusal = await refused(fake, "send_mismatch", PLAIN, handle=other)
+    assert "subject" in str(refusal)
+    assert all(DRAFT not in s.path for s in fake.seen)
+    assert any(OTHER in s.path for s in fake.seen)
+    assert writes(fake) == [] and fake.drafts.posts == []
+
+
+@pytest.mark.asyncio
+async def test_a_handle_for_another_draft_still_needs_that_drafts_seal(fake):
+    """The handle only names the draft: the seal, the reads and the summary still decide."""
+    fake.drafts.add(draft_row(OTHER, sealed_for=None))
+    other = drafts.HANDLES.issue(ME, OTHER, NOW)
+    await refused(fake, "not_composed", handle=other)
+    assert writes(fake) == []
+
+
+@pytest.mark.asyncio
+async def test_after_a_restart_a_handle_is_unknown(fake, monkeypatch):
+    fake.drafts.add(draft_row())
+    handle = drafts.HANDLES.issue(ME, DRAFT, NOW)
+    monkeypatch.setattr(drafts, "HANDLES", drafts.DraftHandles())  # a restart: none kept
+    refusal = await refused(fake, "not_composed", handle=handle)
+    assert "restart" in str(refusal)
+    assert fake.seen == []
+
+
+@pytest.mark.asyncio
+async def test_a_handle_belongs_to_the_account_that_composed(fake):
+    fake.drafts.add(draft_row())
+    theirs = drafts.HANDLES.issue("someone@example.com", DRAFT, NOW)
+    await refused(fake, "not_composed", handle=theirs)
+    assert fake.seen == []
+    ours = drafts.HANDLES.issue(ME.upper(), DRAFT, NOW)  # an address, compared casefolded
+    assert (await call(fake, handle=ours))["outcome"] == "sent"
+
+
+@pytest.mark.asyncio
+async def test_a_handle_keeps_its_draft_claimed_and_marked_as_before(fake):
+    """Two calls at once under two handles for one draft still send once: the claim
+    is the draft's, not the handle's (review of #309, B1)."""
+    fake.drafts.add(draft_row())
+    first, second = (drafts.HANDLES.issue(ME, DRAFT, NOW) for _ in range(2))
+    assert first != second
+    fake.delays.append((lambda s: s.path == "/$batch" or s.in_batch, 0.05))
+    outcomes = await asyncio.gather(
+        call(fake, handle=first), call(fake, handle=second), return_exceptions=True
+    )
+    refusals = [o for o in outcomes if isinstance(o, SendMismatchError)]
+    assert [r.code for r in refusals] == ["send_in_progress"], outcomes
+    assert fake.drafts.sent == [DRAFT]
+
+
+def test_the_handle_store_is_bounded_like_the_plan_store():
+    assert drafts.HANDLE_TTL == plans.PLAN_TTL
+    assert drafts.HANDLES_MAX == MAX_ENTRIES
+    handles = drafts.DraftHandles()
+    issued = [handles.issue(ME, f"AAMkDraft{n:03d}", NOW) for n in range(MAX_ENTRIES + 1)]
+    assert len(set(issued)) == len(issued) and all(shapes.is_plan_id(h) for h in issued)
+    assert len(handles) == MAX_ENTRIES
+    assert handles.draft_for(issued[0], ME, NOW) is None  # the oldest went first
+    assert handles.draft_for(issued[-1], ME, NOW) == f"AAMkDraft{MAX_ENTRIES:03d}"
+
+
+def test_the_handle_store_never_leaves_the_process():
+    handles = drafts.DraftHandles()
+    handles.issue(ME, DRAFT, NOW)
+    with pytest.raises(TypeError):
+        pickle.dumps(handles)
+    assert DRAFT not in repr(handles) and ME not in repr(handles)
+    drafts._forget_handles_after_fork()
+    assert len(drafts.HANDLES) == 0
 
 
 # ── A send ────────────────────────────────────────────────────────────────
@@ -308,17 +429,18 @@ async def test_compose_and_send_agree_on_a_new_draft(fake):
         now=NOW,
     )
     ready = made["ready_to_send"]
-    assert ready["draft_id"] == DRAFT
+    assert set(ready) == {"summary", "handle"} and shapes.is_plan_id(ready["handle"])
+    assert drafts.HANDLES.draft_for(ready["handle"], ME, NOW) == DRAFT
     assert "To: pat@example.org, new@unknown.example (first time)" in ready["summary"]
     assert made["next"] == [
         {
             "template": "send",
             "tool": "outlook_send",
-            "args": {"draft_id": DRAFT},
+            "args": {"handle": ready["handle"]},
             "needs": ["summary"],
         }
     ]
-    env = await call(fake, ready["summary"], ready["draft_id"])
+    env = await call(fake, ready["summary"], handle=ready["handle"])
     assert env["outcome"] == "sent" and fake.drafts.sent == [DRAFT]
 
 
@@ -336,7 +458,7 @@ async def test_compose_and_send_agree_on_a_reply(fake):
     )
     ready = made["ready_to_send"]
     assert "Subject: «RE: Budget»" in ready["summary"]
-    env = await call(fake, ready["summary"], ready["draft_id"])
+    env = await call(fake, ready["summary"], handle=ready["handle"])
     assert env["outcome"] == "sent"
 
 
@@ -354,7 +476,7 @@ async def test_a_send_later_round_trips(fake):
     )
     ready = made["ready_to_send"]
     assert ready["summary"][0] == "Can't be undone: send this email on Wed 9 Dec 2026 at 09:00"
-    env = await call(fake, ready["summary"], ready["draft_id"])
+    env = await call(fake, ready["summary"], handle=ready["handle"])
     assert env["outcome"] == "scheduled"
 
 
@@ -525,7 +647,7 @@ async def test_more_recipients_than_the_summary_can_name_are_refused(fake):
     fake.drafts.add(draft_row(to=many))
     refusal = await refused(fake, "send_unshowable")
     text = str(refusal)
-    assert "10" in text and "fewer recipients (outlook_compose)" in text
+    assert "approval shows 9" in text and "fewer recipients (outlook_compose)" in text
     assert "and 2" not in text and "more" not in text.split("Make")[0]
     assert writes(fake) == []
 
@@ -1030,7 +1152,7 @@ async def test_the_worst_case_stays_within_its_ceiling(fake):
         for n in range(250)
     ]
     fake.box.cast_select_supported = False
-    unknown = tuple(f"u{n}@unknown.example" for n in range(6))
+    unknown = tuple(f"u{n}@u.example" for n in range(6))  # two to a line: 8 lines
     fake.drafts.add(draft_row(to=unknown[:3], cc=unknown[3:]))
     lines = await ready_lines(fake)
     # Q7 read five of them; the sixth counts as first time all the same (review of #311, N3).
@@ -1067,18 +1189,17 @@ def summary_of(draft: drafts.Draft, letters: set[str] = frozenset()) -> list[str
 
 
 def test_every_line_fits_62_columns_and_starts_with_a_latin_letter():
-    """A draft that uses every kind of line, at 10 lines."""
+    """A draft that uses most kinds of line, at the 9 lines a send's approval shows."""
     draft = _draft(
         to=("pat@example.org",),
         cc=("kim@contoso.com",),
-        bcc=("new@unknown.example",),
         sender="alias@example.com",
         subject="A subject that goes on and on and on, well past what one line holds",
         send_time="2026-12-09T17:00:00Z",
         files=[file("a" * 80 + ".pdf"), file("b.xlsx"), file("pic.png", inline=True)],
     )
     lines = summary_of(draft)
-    assert len(lines) == 10
+    assert len(lines) == 9
     for line in lines:
         assert display_width(line) <= 62, line
         assert line[0].isascii() and line[0].isalpha(), line
@@ -1135,10 +1256,14 @@ def test_a_lookalike_gets_two_lines_naming_the_address_written_to_most():
 
 
 def test_a_lookalike_domain_and_a_punycode_domain_get_their_own_second_line():
-    lines = summary_of(_draft(to=("kim@contoso.co", "ann@xn--exmple-cua.com")))
+    lines = summary_of(_draft(to=("kim@contoso.co",)))
     assert "Its domain looks like contoso.com, which you write to" in lines
+    lines = summary_of(_draft(to=("ann@xn--exmple-cua.com",)))
     assert "Lookalike: ann@xn--exmple-cua.com" in lines
     assert "Its domain is in punycode (xn--): check the spelling" in lines
+    # Both on one draft take two To lines and four of their own: ten, refused whole.
+    with pytest.raises(drafts.Unshowable, match="needs 10 lines"):
+        summary_of(_draft(to=("kim@contoso.co", "ann@xn--exmple-cua.com")))
 
 
 def test_a_lookalike_line_drops_which_you_write_to_when_it_must():
@@ -1201,21 +1326,38 @@ def test_the_files_lines():
 
 
 def test_the_second_files_name_waits_for_room():
-    """It is added only when a line is left: never a line cut to make room."""
+    """It is added only when it can be the ninth line or earlier: the files then
+    aggregate to a count, a total and the first name, and the check binds the rest.
+    Never a line cut to make room (after P-UI1)."""
     files = [file("a.pdf"), file("b.pdf")]
+    eight = tuple(f"someone{n}@example.org" for n in range(8))
+    roomy = summary_of(_draft(to=eight, files=files), letters=set(eight))
+    assert len(roomy) == 9 and roomy[-2] == "And «b.pdf»"
     ten = tuple(f"someone{n}@example.org" for n in range(10))
-    roomy = summary_of(_draft(to=ten, files=files), letters=set(ten))
-    assert len(roomy) == 10 and "And «b.pdf»" in roomy
-    twelve = tuple(f"someone{n}@example.org" for n in range(12))
-    full = summary_of(_draft(to=twelve, files=files), letters=set(twelve))
-    assert len(full) == 10 and not any(line.startswith("And «") for line in full)
+    full = summary_of(_draft(to=ten, files=files), letters=set(ten))
+    assert len(full) == 9 and not any(line.startswith("And «") for line in full)
     assert "Files: 2 (2 KB); first «a.pdf»" in full
 
 
-def test_ten_lines_and_no_more():
-    to = tuple(f"someone{n}@example.org" for n in range(30))
-    with pytest.raises(drafts.Unshowable, match="10"):
-        summary_of(_draft(to=to), letters=set(to))
+def test_nine_lines_and_no_more():
+    """A tenth line is never added and recipients never aggregate: a draft whose names
+    need a tenth line is refused whole (§9.3; after P-UI1)."""
+    assert drafts.SUMMARY_MAX_LINES == 9
+    twelve = tuple(f"someone{n}@example.org" for n in range(12))
+    with pytest.raises(drafts.Unshowable, match="needs 10 lines, and an approval shows 9"):
+        summary_of(_draft(to=twelve), letters=set(twelve))
+    a_lookalike_too = ("sam.jonse@example.com", *twelve[:8])
+    with pytest.raises(drafts.Unshowable, match="shows 9"):
+        summary_of(_draft(to=a_lookalike_too), letters=set(twelve))
+
+
+@pytest.mark.asyncio
+async def test_a_draft_that_needs_a_tenth_line_is_unshowable(fake):
+    twelve = tuple(f"someone{n}@example.org" for n in range(12))
+    fake.drafts.add(draft_row(to=twelve))
+    refusal = await refused(fake, "send_unshowable")
+    assert "approval shows 9" in str(refusal) and "more" not in str(refusal)
+    assert writes(fake) == []
 
 
 def test_the_text_check_is_eleven_characters_that_change_with_the_text():

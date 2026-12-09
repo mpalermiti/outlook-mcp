@@ -2,7 +2,7 @@
 
 Changelog: 2026-12-08, step 7b's step 0.
 - Full pages for 7b's tools, §12.7 to §12.13: `outlook_send`, `outlook_carry_out_far_reaching`, `outlook_change_meeting`, `outlook_answer_invites`, `outlook_clear_time`, and the extensions of compose, tidy, undo and schedule.
-- §9.3 is rewritten to amendment P-UI1: `send` takes only `summary` and `draft_id`.
+- §9.3 is rewritten to amendment P-UI1: `send` takes only `summary` and `draft_id`. After P-UI1's run on 7b step 1 (2026-12-09), `handle` replaces `draft_id` and a send summary is at most 9 lines (**decided after P-UI1**).
 - Every 7b summary line holds to 62 columns.
 - An item with people to `notify` needs `mail_send` (§16 D5; `plans.needs`).
 - §14 and §18 say which probes and open items each 7b step owns.
@@ -254,7 +254,7 @@ These lists are exhaustive. A test fails on any other code.
 | `answer` | outlook_answer_invites | `event_ids: [id]` | `answer` |
 | `choose` | the same tool | the ambiguous input set to a candidate's id or address | — |
 | `carry_out` | outlook_carry_out or outlook_carry_out_far_reaching, as `plan.route` says (§5.2) | `plan_id` | `summary` (copy the plan's `says`) |
-| `send` (7b) | outlook_send, from compose when `ready_to_send` isn't null (§12.12) | `draft_id` | `summary` (copy `ready_to_send.summary`) |
+| `send` (7b) | outlook_send, from compose when `ready_to_send` isn't null (§12.12) | `handle` (decided after P-UI1; was `draft_id`) | `summary` (copy `ready_to_send.summary`) |
 | `set_follow_up` | outlook_follow_up | `message_id` | `by` |
 | `brief_meeting` | outlook_brief | `meeting: <event id>` | — |
 | `undo` | outlook_undo | `{"receipt": {"$ref": "/receipt"}}` | — |
@@ -1556,16 +1556,22 @@ To Do mirrors flagged mail into the built-in list with `wellknownListName = flag
 
 ### 9.3 `send`
 
-**Rewritten in 7b step 0 to amendment P-UI1** (item 1; evals `design/amendment-p-ui1.md`), **and revised after the review of #309** (B1, S1, S6, S10, S11). At 80×24, eleven arguments pushed the top of Claude Code's approval prompt off the screen (P-UI1: `outlook_send` FAIL). So `send` takes only `summary` and `draft_id`. What used to be arguments (the recipients, the subject, the files, the send time, the change key and the body hash) are now lines of the summary. The server reads the draft again, recomputes the summary from what it reads and refuses any difference. The tool's page is §12.7.
+**Rewritten in 7b step 0 to amendment P-UI1** (item 1; evals `design/amendment-p-ui1.md`), **and revised after the review of #309** (B1, S1, S6, S10, S11). At 80×24, eleven arguments pushed the top of Claude Code's approval prompt off the screen (P-UI1: `outlook_send` FAIL). So `send` takes only `summary` and `draft_id`. What used to be arguments (the recipients, the subject, the files, the send time, the change key and the body hash) are now lines of the summary. The server reads the draft again, recomputes the summary from what it reads and refuses any difference. The tool's page is §12.7. **After P-UI1's run on the build** (2026-12-09, §12.7 "As run"), `handle` replaces `draft_id` and the summary is at most 9 lines (**decided after P-UI1**; "The handle" below).
 
 **Arguments,** `summary` first:
 
 ```
-summary: list[string][1..10]      the draft's summary, exactly as compose's `ready_to_send` gave it
-draft_id: id
+summary: list[string][1..9]       the draft's summary, exactly as compose's `ready_to_send` gave it
+handle: string                    compose's handle for the draft (22 characters), `ready_to_send.handle`
 ```
 
-There is nothing else: no addresses, no subject, no hash. `outlook_compose` returns `ready_to_send = {summary, draft_id}`, with the summary computed by the same function `send` uses (§12.12). The agent shows the person `summary`, and passes both unchanged once they approve. **Compose's answer is the only place a summary comes from.** No refusal hands one back (S10), so no approval prompt ever carries a summary the agent made up.
+There is nothing else: no addresses, no subject, no hash, and no Graph id. `outlook_compose` returns `ready_to_send = {summary, handle}`, with the summary computed by the same function `send` uses (§12.12). The agent shows the person `summary`, and passes both unchanged once they approve. **Compose's answer is the only place a summary comes from.** No refusal hands one back (S10), so no approval prompt ever carries a summary the agent made up.
+
+**The handle** (**decided after P-UI1**). P-UI1 on the build (Claude Code 2.1.340, 80×24) drew `draft_id`, a 152-character Graph id, on three rows under its label. With the "don't ask again" option 2.1.340 now offers and the tool's description folded behind a hint, the dialog took 17 rows beside the summary, so a summary over 6 lines lost its first lines off the screen. So `send` takes a handle in place of the id:
+- **What it is:** 22 random characters (`secrets.token_urlsafe(16)`, a plan id's shape) that compose hands out with the summary, for the draft it just made. It stands for the draft's id in this process only (`draft_summary.HANDLES`): never written to disk, logged or pickled, at most 64, each for 15 minutes from compose's answer, the oldest dropped first, as plans are (§5.5).
+- **What it maps to:** only a draft compose made in this run, for the account that made it.
+- **Refused before any request:** a value not shaped like a handle (a Graph id passed by habit) is `ToolInputError`; one that is unknown (a restart, a fork, a handle the store dropped), expired, or handed to another account is `not_composed`, with the one instruction a restart already gives.
+- **What it changes:** nothing else. The seal, both reads, the summary compared, the claim and the marker all run on the draft the handle stands for. The claim is the draft's, so two handles to one draft still send once. The handle adds no trust: the seal still says whether compose made the draft, and the summary decides what goes.
 
 **Only a draft compose made** (the approved plan: "send sends one draft that compose made"; review of #309, S1). `outlook_compose` marks every draft it writes with a hidden property:
 - **Where:** `String {51f1f359-76ee-427e-ac52-22691bf5b2f8} Name IntentCompose`.
@@ -1579,7 +1585,7 @@ There is nothing else: no addresses, no subject, no hash. `outlook_compose` retu
 
 The refusal points to compose, never to a classic send, which has no summary check (review R2-1). The seal is a marker of where the draft came from, not a secret: code in the server process could make one (§5.5). **Sending any draft in Drafts** is a possible later extension. It needs the owner's OK, and is not specified here (§18).
 
-**The summary** (`send_summary`, a pure function of what step 3 reads). The §5.1 rules hold, at the schedule and undo width: at most 10 lines of 62 columns (`says.PROMPT_WIDTH`). Every line starts with a Latin letter. Other people's words appear only in a line's one «…» slot, and server text after a slot starts with a Latin letter. Addresses are shown, never display names: an address is what mail goes to, and a name is someone else's text.
+**The summary** (`send_summary`, a pure function of what step 3 reads). The §5.1 rules hold, at the schedule and undo width, one line shorter: at most **9 lines** of 62 columns (`says.PROMPT_WIDTH`; `draft_summary.SUMMARY_MAX_LINES`, **decided after P-UI1**). Send's approval shows two rows a plan's didn't on 7a step 4's Claude Code: the "don't ask again" option and the description's fold hint. With the handle on one row, 9 lines take the 23 rows 7a step 4's 10 did. Every line starts with a Latin letter. Other people's words appear only in a line's one «…» slot, and server text after a slot starts with a Latin letter. Addresses are shown, never display names: an address is what mail goes to, and a name is someone else's text.
 
 | Line, in this order | When | Example |
 | --- | --- | --- |
@@ -1594,6 +1600,7 @@ The refusal points to compose, never to a classic send, which has no summary che
 | The text, and its check | always | "Text «Hi Sam, thanks for the invoice…» check Ab3dE5fG7hJ" |
 
 - **Every recipient is named in full** (**decided in step 0**). A send never says "and 3 more". An address injected into the Bcc line would hide behind such a line, and a recipient can't be un-sent. Warnings about a display name don't apply, since no name is shown.
+- **At 9 lines, only the files aggregate** (**decided after P-UI1**). A draft whose recipients, lookalike lines or reply-to addresses would need a tenth line is `send_unshowable`, never shortened: those are names, and the rule above holds. The files already aggregate (a count, a total and the first name), and the second file's name is added only when it can be line 9 or earlier; the text check binds every file either way.
 - **The marks after an address, and their precedence** (decided in step 0; review S6):
   - "(first time)" when the reads below show no letter to it (§2.5 `first_time`).
   - "(lookalike)" for `lookalike_address`, `lookalike_domain` or `idn_domain`. A lookalike is unknown, so it is always first time too: "(lookalike)" wins, and only it is shown.
@@ -1620,9 +1627,9 @@ The refusal points to compose, never to a classic send, which has no summary che
 - **What the summary doesn't show:** importance, read and delivery receipt requests, categories, sensitivity, and headers another tool set. None of them changes who receives the mail. They are a residual (§18).
 
 **Steps:**
-1. **Gates,** before any request: `read_only` raises `ReadOnlyError`. Then a literal `check_permission(config, CATEGORY_MAIL_SEND, "outlook_send")`, so the send scan finds it (§9.4). `summary` must be 1 to 10 strings and `draft_id` a Graph id (`validate_graph_id`), or `ToolInputError`.
+1. **Gates,** before any request: `read_only` raises `ReadOnlyError`. Then a literal `check_permission(config, CATEGORY_MAIL_SEND, "outlook_send")`, so the send scan finds it (§9.4). `summary` must be 1 to 9 strings and `handle` shaped like one (22 URL-safe characters), or `ToolInputError`. Then the handle: one unknown, expired or handed to another account is `not_composed`, still before any request (**decided after P-UI1**).
 2. **Claim the draft** (review of #309, B1).
-   - In one synchronous block, before the first `await`: a `draft_id` already in the process's set of drafts being sent is refused with `send_in_progress`; otherwise it is added. A `finally` removes it whatever happens.
+   - In one synchronous block, before the first `await`, with the handle's lookup: the draft the handle stands for, already in the process's set of drafts being sent, is refused with `send_in_progress`; otherwise it is added. A `finally` removes it whatever happens. The set holds drafts, not handles, so two handles to one draft can't both pass.
    - So two concurrent calls on one draft in one server can't both pass: a client's retry while the first call still reads, or an agent's parallel calls.
    - The set holds ids only, in memory, as action state (§0).
    - Two servers on one mailbox are left to the marker (step 5) and to Graph: P-S2 settles whether Graph alone sends once (§14, §18).
@@ -1638,10 +1645,10 @@ The refusal points to compose, never to a classic send, which has no summary che
 | Finding | Code |
 | --- | --- |
 | 404; `isDraft` false; or the draft is not in Drafts (`parentFolderId` ≠ Drafts' id). An undo of compose moves the draft to Deleted Items, where it is still a draft (§6.2), and it must not be sent from there (**decided in step 0**) | `not_a_draft` |
-| No `IntentCompose` seal that verifies for this account and this id (review S1) | `not_composed` (**decided in step 0**, a new code): "This draft wasn't made by outlook_compose in this run of the server (a restart is the usual reason), so outlook_send can't vouch for its summary. Nothing was sent." / "Make the draft again with outlook_compose and show the person its summary, or the person sends this one from Outlook." (review R2-1: never the classic `outlook_send_draft`, which would go around the summary check) |
+| No `IntentCompose` seal that verifies for this account and this id (review S1); or, before any request, a handle unknown, expired or handed to another account (step 1, **decided after P-UI1**) | `not_composed` (**decided in step 0**, a new code): "This draft wasn't made by outlook_compose in this run of the server, or its handle is unknown or more than 15 minutes old (a restart is the usual reason), so outlook_send can't vouch for its summary. Nothing was sent." / "Make the draft again with outlook_compose and show the person its summary, or the person sends this one from Outlook." (review R2-1: never the classic `outlook_send_draft`, which would go around the summary check) |
 | `IntentSend` is already set, or the draft is claimed (step 2) | `send_in_progress`: "This draft is already being sent, or an earlier send ended with an unknown outcome. Check Sent Items before trying again. If it is stuck, the person sends or deletes it in Outlook." |
 | No recipient; an address that fails `validate_email` (`invalid_address`: never acted on, §2.5); or a send time less than a minute away or past. With a past time, Exchange would send at once what the person approved for later | `not_sendable` (**decided in step 0**, a new code), naming which: "Nothing was sent." |
-| The summary would pass 10 lines; an address or a lookalike's line is wider than its line; or the files don't fit one page of 50 | `send_unshowable` (**decided in step 0**, a new code): "This draft can't be shown whole in one approval: <why>. Nothing was sent." / "Make a new draft with fewer recipients (outlook_compose), or the person sends this one from Outlook." (review S11) |
+| The summary would pass 9 lines (**decided after P-UI1**; was 10); an address or a lookalike's line is wider than its line; or the files don't fit one page of 50 | `send_unshowable` (**decided in step 0**, a new code): "This draft can't be shown whole in one approval: <why>. Nothing was sent." / "Make a new draft with fewer recipients (outlook_compose), or the person sends this one from Outlook." (review S11) |
 | `summary` ≠ the summary recomputed from the draft as read | `send_mismatch`, naming **which parts** differ (recipients, subject, files, send time, sender, replies, marks, text), never the lines as they are now (**decided in step 0**; review S10). When the text differs: "The draft's text changed since compose wrote it. Nothing was sent." / "Read the draft (outlook_read_message) and show the person its text; to send it, make the draft again with outlook_compose." Otherwise: "The draft changed since compose showed it: <parts>. Nothing was sent." / "Make the draft again with outlook_compose and show the person its summary." |
 
 5. **The marker.** One PATCH sets `IntentSend = "<16 random bytes, base64url>:<utc now>"` and nothing else.
@@ -1652,7 +1659,7 @@ The refusal points to compose, never to a classic send, which has no summary che
 
    That narrows the window in which another write could change the draft to the one request before `/send`. It doesn't close it: `/send` takes no `If-Match`, and P-B2 hasn't shown one works on messages (§18).
 7. **Send.** POST `/me/messages/{id}/send` once, counted, through `IntentGraph.send_once`: **never sent again, not after a 429 and not after a 5xx, and nothing in the call waits** (**decided in 7b step 1**; review of #311, S1, which replaced "sent again only after a 429"). A wait inside the call let a draft changed during Graph's `Retry-After`, up to three times over, go out with no read between: the one request step 6 leaves became as long as Graph's wait.
-   - **A 429**, here or on any read or on the marker's PATCH, refuses with `throttled`: "Microsoft Graph is throttling requests for this mailbox, so nothing was sent: Graph asked to wait N seconds." / "Call outlook_send again later with the same summary and draft_id: it reads the draft again and checks everything before sending." The `Retry-After` is information only. This call's marker comes off first when it put one on, and the claim is released, so the next call reads and checks everything again. The call's `IntentGraph` hands every 429 back at once (`wait_when_throttled=False`): no read waits either.
+   - **A 429**, here or on any read or on the marker's PATCH, refuses with `throttled`: "Microsoft Graph is throttling requests for this mailbox, so nothing was sent: Graph asked to wait N seconds." / "Call outlook_send again later with the same summary and handle: it reads the draft again and checks everything before sending." The `Retry-After` is information only. This call's marker comes off first when it put one on, and the claim is released, so the next call reads and checks everything again. The call's `IntentGraph` hands every 429 back at once (`wait_when_throttled=False`): no read waits either.
    - **A 5xx, a 404, a 408 or no answer** raises `MESSAGE_MAY_HAVE_BEEN_SENT`, and the marker stays. A 404 one request after the draft read as there means it was sent, moved or deleted in that moment, and a 408 only that something timed out (review of #311, N1).
    - **Any other 4xx** fails for certain: the marker comes off.
 8. **Result:** `sent`, or `scheduled` when the draft holds a send time. The receipt's `cannot_undo` lists the send (§6.1). `understood` holds `draft_id`, and the send time with a fixed line that the person can still stop a scheduled send by deleting it in Outlook before then.
@@ -1660,7 +1667,7 @@ The refusal points to compose, never to a classic send, which has no summary che
 **Why the marker.** Microsoft says a sent draft's copy in Sent Items "is not created until the message successfully sends". So during that window, and during a deferred send's whole wait, a GET can still show `isDraft: true` **[doc, outlook-immutable-id]**. The marker makes a second `send` from another call or another server refuse in that window. P-S2 tests whether Graph alone would have sent twice. The marker stays either way: it costs one PATCH.
 
 **When the marker is cleared.** If `/send` fails for certain (a 4xx other than 404 and 408, or a 429), one PATCH removes the marker, so the draft can be fixed, or simply sent again, later. After a 5xx or a timeout the outcome is unknown, so the marker stays, and `send_in_progress` tells the person to check Sent Items first.
-- **A marker that can't come off** (**decided in 7b step 1**; review of #311, R2-1, which replaced "the draft answers `send_in_progress` until the person sends or deletes it in Outlook"). When the send certainly didn't go and this call's marker can't be taken off (the PATCH is refused, often throttled right after a 429), or can't be confirmed as this call's (the read after the PATCH failed or was throttled: with two servers on one mailbox it could be the other's, R2-3), the marker is left and the server remembers, in process, the draft's id and the marker value it wrote (ids and random values only, at most 256, the oldest dropped). A later call in the same run that reads exactly that value treats it as no marker, and goes on through every read and check, writing its own. Another server's marker never matches it. The refusal then gives one instruction, the one that works: "call outlook_send again later with the same summary" for `throttled`, or the refusal's own for a draft that changed. After a restart the memory and the key are gone, and the draft's seal no longer verifies, so the next call is `not_composed`: make the draft again with compose, or the person sends it from Outlook. A marker on a send whose outcome is unknown is never remembered: it stays until someone checks Sent Items.
+- **A marker that can't come off** (**decided in 7b step 1**; review of #311, R2-1, which replaced "the draft answers `send_in_progress` until the person sends or deletes it in Outlook"). When the send certainly didn't go and this call's marker can't be taken off (the PATCH is refused, often throttled right after a 429), or can't be confirmed as this call's (the read after the PATCH failed or was throttled: with two servers on one mailbox it could be the other's, R2-3), the marker is left and the server remembers, in process, the draft's id and the marker value it wrote (ids and random values only, at most 256, the oldest dropped). A later call in the same run that reads exactly that value treats it as no marker, and goes on through every read and check, writing its own. Another server's marker never matches it. The refusal then gives one instruction, the one that works: "call outlook_send again later with the same summary" for `throttled`, or the refusal's own for a draft that changed. After a restart the memory, the handles and the key are gone, so the next call is `not_composed`: make the draft again with compose, or the person sends it from Outlook. A marker on a send whose outcome is unknown is never remembered: it stays until someone checks Sent Items.
 
 **Ceiling: 17 counted requests** (**decided in step 0**, revised after the review of #309: was 12, then 15). The most a call makes is 16:
 - 3 reads in the first batch;
@@ -2457,7 +2464,7 @@ Sections:
 | `outlook_answer_invites` | `event_ids`, or `from` (a person), or `all_known`; `answer`, `note`, `unless_clash`, `tell_organizer` | a plan | strangers always skipped; D5. **Full page: §12.10** (`from` is an address) | 7b-2 step 4 |
 | `outlook_tidy` | `selection` (§4), `action`, `target`, `from_now_on` (`"rule"`, `"other"` or none) | a plan, plus `ids_preview` | 5.4 and 5.9; the oldest 100 | step 7 |
 | `outlook_undo` | `receipt` | a plan | §6.2 | step 6 |
-| `outlook_send` | `summary`, `draft_id` (amendment P-UI1: the other eight are summary lines now) | sent or scheduled; receipt | §9.3, and its page §12.7 | 7b-1 step 1 |
+| `outlook_send` | `summary`, `handle` (amendment P-UI1: the other eight are summary lines now; `handle` in place of `draft_id` after P-UI1's run) | sent or scheduled; receipt | §9.3, and its page §12.7 | 7b-1 step 1 |
 | `outlook_carry_out` | `summary`, `plan_id`, `skip` | ItemResults; receipt | §5.10; route `mailbox`. As built (7a step 3, `intents/act.py`): gates `read_only` and every needed category before any request, and refuses again any need for `mail_send` or `mail_rules`, or a setting, even past the route check; writes in `$batch`es of 20, each item marked in flight first; a 5xx or no answer is `unknown_outcome` and never resent; a 401 or 403 stops the run | — |
 | `outlook_carry_out_far_reaching` | `summary`, `plan_id`, `skip` | ItemResults; receipt | §5.10; route `far_reaching`. **Full page: §12.8** | 7b-1 step 2 |
 
@@ -2510,7 +2517,7 @@ Step 7b ships everything 7a refused as far-reaching: anything that emails someon
 The pages below come before any 7b build step (§18). Each is a contract to build and test against. When a step builds a tool, its PR adds an "As built" note where it differs, as 7a's did.
 
 **What every 7b page holds to:**
-- **Summary width.** Every 7b `says` line, and every `send` summary line, is at most 62 columns (`says.PROMPT_WIDTH`), as schedule's and undo's are. That includes a tidy plan with `from_now_on` (§12.12). A plan or summary has at most 10 lines. One that would need more is **refused, never cut**: every effect gets its line (7a step 4's P-UI1 finding).
+- **Summary width.** Every 7b `says` line, and every `send` summary line, is at most 62 columns (`says.PROMPT_WIDTH`), as schedule's and undo's are. That includes a tidy plan with `from_now_on` (§12.12). A plan has at most 10 lines, and a `send` summary 9 (**decided after P-UI1**, §9.3). One that would need more is **refused, never cut**: every effect gets its line (7a step 4's P-UI1 finding).
 - **Line budgets.** Each page counts its type's lines in the worst case, and shows they fit 10.
 - **Who gets mail** (**decided in step 0**; revised after the review of #309):
   - A **new recipient** is always named in full by address, never as "and N more". That covers send's recipients, schedule's invitees and change_meeting's added and removed attendees. A plan or send that can't show them all is refused.
@@ -2527,8 +2534,8 @@ The pages below come before any 7b build step (§18). Each is a contract to buil
 
 | Parameter | Type | Default | Rules |
 | --- | --- | --- | --- |
-| `summary` | list[str] | required | 1–10 lines: `ready_to_send.summary` from `outlook_compose`, unchanged |
-| `draft_id` | str | required | a Graph id: a draft compose made (its `IntentCompose` seal verifies), in Drafts, and not already being sent |
+| `summary` | list[str] | required | 1–9 lines: `ready_to_send.summary` from `outlook_compose`, unchanged |
+| `handle` | str | required | `ready_to_send.handle`: 22 characters standing, for 15 minutes in this process, for a draft compose made for this account (its `IntentCompose` seal verifies), in Drafts, and not already being sent (**decided after P-UI1**; was `draft_id`) |
 
 **Output:**
 - `outcome`: `sent` or `scheduled`.
@@ -2553,6 +2560,7 @@ The pages below come before any 7b build step (§18). Each is a contract to buil
 - the gates before any request (the fake records none);
 - a draft in Deleted Items is refused;
 - `not_composed`: a classic tool's draft, a copy of a compose draft (another id), and a draft made before a restart (a new key);
+- (after P-UI1) the handle: one unknown, expired, another account's or from before a restart is `not_composed` before any request; a Graph id or another shape is `ToolInputError`; a handle for another draft reads, checks and would send only that draft; two handles to one draft send once; the store holds 64, for 15 minutes, as the plan store;
 - two concurrent calls on one draft, on a fake that yields between the read and the PATCH: exactly one `/send`, the other `send_in_progress` (review B1);
 - a file added, or a recipient changed, between the first read and the PATCH: the second read refuses and the marker is removed;
 - the marker goes on before `/send`, and the draft and its files are read again after it (not the PATCH's reply);
@@ -2560,7 +2568,7 @@ The pages below come before any 7b build step (§18). Each is a contract to buil
 - a 4xx clears the marker; a 5xx or no answer keeps it and raises `MESSAGE_MAY_HAVE_BEEN_SENT`, and `/send` is never posted twice;
 - (review of #311) a 429 is never sent again and refuses `throttled`, at once even with an hour's `Retry-After`; a Bcc added while Graph throttled is caught by the next call; a third file swapped by removing one and attaching another of the same name and size is refused;
 - `ready_to_send` round-trips: compose's summary equals send's on the same fake draft;
-- the summary rules: 62 columns, 10 lines, a right-to-left subject, an address wider than its line, Bcc continuation lines, the marks and their precedence, a lookalike's two lines and which known address they name, a send time and its zone, the files line with cloud links and a second name, and the text check's 11 characters, which change when one character of the body does;
+- the summary rules: 62 columns, 9 lines (a tenth refused, never aggregated, but for the second file's name), a right-to-left subject, an address wider than its line, Bcc continuation lines, the marks and their precedence, a lookalike's two lines and which known address they name, a send time and its zone, the files line with cloud links and a second name, and the text check's 11 characters, which change when one character of the body does;
 - `send_mismatch` names the parts that differ and carries no summary line; a text-only difference says to read the draft and show its text;
 - the refusal texts pass `test_refusals_leave_settings_to_the_user.py` and `test_error_text_reaches_client.py`.
 
@@ -2591,8 +2599,9 @@ The pages below come before any 7b build step (§18). Each is a contract to buil
 - **Round 2 of the review of #311:** a marker that can't come off, or can't be confirmed as this call's, is remembered in process instead of leaving the draft stuck (R2-1, R2-3; §9.3). The never-send file scan also flags a sending tool imported or used by name from any module, `from outlook_mcp.server import outlook_send` included (R2-2). Two test gaps closed: a file's name in the check, and Q7's strict mode in a send (R2-4). The two-servers-on-one-mailbox case stays P-S2's (§18).
 - **After the review of #311:** S1 and S2 as in §9.3 (the send goes once and nothing waits; the check binds every file). A failed files read after the marker, on a draft that read back carrying this call's marker, now takes the marker off (N6). Mail to the user's own address is no longer marked "(first time)" (N8). The live tier's file scan (`tests/test_live_tiers_never_send.py`) flags `outlook_mcp.intents.send` under any name and `outlook_send` by name in a `live`, `integration` or `live_write` file (S3). Not taken: N5, making the classic draft writers refuse a draft `outlook_send` holds; it would tie the classic tools to the intent group's state, for the in-process half of the one-request window only.
 - **The live tier** (`tests/live_guard.SendGuard`) reads a draft's recipients and Reply-To just before its `/send` and holds them to the pair rule; before this, any draft's send was refused there. The live tests are `tests/test_live_intent_send.py`.
-- **As run: P-UI1, Claude Code half (2026-12-09; Claude Code 2.1.340 at 80×24, the real `outlook_send` and summarizer, no accounts): FAIL over 6 lines.** A plain send (5 lines) and a send later (6) show the whole summary; a reply to 3 people with 2 files (7) hides line 1, and the 10-line summary with a right-to-left subject and a lookalike hides lines 1–4. Beside the summary the dialog takes 17 rows: the 152-character `draft_id` wraps to 4, the description folds behind an expand hint, and Claude Code now offers "don't ask again". Results and options: evals `probes/p-ui1/send-1208.results.md`.
-- **Not done here:** P-UI1's re-run against the real tool, and the live run (P-S2, P-F7). Both come before this step merges (§9.2, §18).
+- **As run: P-UI1, Claude Code half: PASS on the second run** (2026-12-09; Claude Code 2.1.340 at 80×24, the real `outlook_send` and summarizer, no accounts). The first, with the 152-character `draft_id` and 10 lines, failed over 6 lines; with the handle and 9 lines (**decided after P-UI1**), a plain send, a reply to 3 people with 2 files, the 9-line summary with a right-to-left subject and a lookalike, a send later and 9 lines of 62 columns all show whole, the longest in exactly 23 rows. Claude Code offers "don't ask again" at the prompt (SECURITY.md). Results: evals `probes/p-ui1/send-1208.results.md` and `send-1209.results.md`.
+- **After P-UI1** (**decided after P-UI1**): `handle` replaces `draft_id`. `draft_summary.HANDLES` (`DraftHandles`, beside the seal) maps 22 random characters to a draft id and the casefolded account, under a lock, at most 64 and 15 minutes each, pruned on every issue and lookup, never pickled, emptied in a forked child. compose issues one only when `ready_to_send` isn't null, and `next` passes it. `send` checks its shape after `summary`, then the sign-in, then looks it up and claims the draft in the same synchronous block. `throttled` says "the same summary and handle", and `not_composed` names an unknown or expired handle. The summary is at most 9 lines (`SUMMARY_MAX_LINES`); the second file's name needs line 9 or earlier. The docstring is unchanged.
+- **Not done here:** the live run (P-S2, P-F7), before this step merges (§18); P-UI1's Claude Desktop half, optional since 2026-11-26.
 
 ### 12.8 `outlook_carry_out_far_reaching`
 
@@ -2939,9 +2948,9 @@ To carry out, 2 × events + 2, plus 2 for a move's view (§12.8). Working hours 
   - A new draft gets it in one PATCH after the create, since its id comes from the create. A reply or forward gets it in the PATCH that writes its body.
   - The receipt's `etag_after` is read after that PATCH, so undo still matches.
   - A seal that can't be written leaves `ready_to_send` null (`understood.not_ready: "unsealed"`). The draft stays, and the person can send it from Outlook.
-- **`ready_to_send: {summary, draft_id} | null`** goes beside the draft in compose's answer. `summary` is §9.3's `send_summary` over compose's read-back. That read-back gains the fields `send` reads: `parentFolderId`, `from`, `replyTo`, `body` (HTML), `bodyPreview` and the two hidden properties. It also reads the draft's files (a forward copies the original's) and Drafts' id.
+- **`ready_to_send: {summary, handle} | null`** goes beside the draft in compose's answer (`handle` in place of `draft_id`, **decided after P-UI1**: §9.3's handle, issued only when the summary is ready; the draft's own id stays in its item). `summary` is §9.3's `send_summary` over compose's read-back. That read-back gains the fields `send` reads: `parentFolderId`, `from`, `replyTo`, `body` (HTML), `bodyPreview` and the two hidden properties. It also reads the draft's files (a forward copies the original's) and Drafts' id.
 - **It is `null`** when the draft can't be sent as it is (no recipient, an `invalid_address`, a summary that can't be shown whole), with `understood.not_ready` saying why (**decided in step 0**).
-- **`next`** gains `send` when `ready_to_send` isn't null and `outlook_send` is loaded: `{template: "send", tool: "outlook_send", args: {draft_id}, needs: ["summary"]}` (§1.7).
+- **`next`** gains `send` when `ready_to_send` isn't null and `outlook_send` is loaded: `{template: "send", tool: "outlook_send", args: {handle}, needs: ["summary"]}` (§1.7).
 - **`send_at`** (an instant, §3, at least 5 minutes ahead and at most 30 days) is written onto the new draft as `PR_DEFERRED_SEND_TIME`, through `mail_drafts.create_draft`'s `deferred_send_datetime` (reuse). This is **decided in step 0**: `send` takes no time, so the draft must hold it. For a reply or forward it goes in the same PATCH as the body. It isn't a send. Exchange holds a draft's send time until `/send`, and the person can still send or delete the draft in Outlook.
 - **Ceiling:** stays 40. The write reserve grows by 3: the files, Drafts' id and the seal's PATCH.
 - **Stays out:** `finish`, editing a draft, `files` and `importance` (§12.13).
@@ -3173,7 +3182,7 @@ About 47 sends in all (step 2's check rose from 4 to 10, with its positive contr
 | --- | --- | --- | --- |
 | C1 | `read_attachment` and the rule tools join the core automatically | Name `intents,documents` and `intents,rules` | §10.6 |
 | C2 | `carry_out` refuses a plan it has already done | Plans are single-use through the store; a rerun only finishes a `partly` run | §5.6 |
-| C3 | `send` checks recipients | Plus the subject, the files, the send time, the sender and reply-to addresses, and a check of the body, all as summary lines recomputed from the draft as read (amendment P-UI1: `send` takes only `summary` and `draft_id`), and a send marker | §9.3 |
+| C3 | `send` checks recipients | Plus the subject, the files, the send time, the sender and reply-to addresses, and a check of the body, all as summary lines recomputed from the draft as read (amendment P-UI1: `send` takes only `summary` and a handle for the draft), and a send marker | §9.3 |
 | C4 | — | Intent plans need `mail_send` whenever anyone is emailed, with a `send_response: false` path. The classic tools are unchanged (Appendix A) | §5.4, §9.5 |
 | C5 | catch_up example `+24h` | A look-back is `24h`; a future-only window is refused | §3, §12.2 |
 | C6 | Plan tools "work under read-only" and "say so and stop" | `blocked`, not stored, with `says[0]` saying so | §5.8 |
@@ -3269,7 +3278,7 @@ This lands in the same commit as the first tool that uses the plan store. It rep
 | **7b-owned items** (from step 0) | | |
 | `notify` and `needs` (the nit #295's review parked) | An item with a non-empty `notify` now needs `mail_send`, whatever else it says: `plans._sends` for an answer, and undo items in `plans.needs`. Tests: `test_intent_plans.py::test_notify_alone_needs_mail_send` | **done in 7b step 0** |
 | A plan whose type isn't built for its route | `plans.BUILT`, per route, checked when planning (blocked), by `store.issue` and by both act tools before any request (`plan_not_built`). An unknown type is never built (§12.8; review of #309, S2) | 7b-1 step 2 |
-| P-UI1 against the real 7b act tools | amendment item 5: `outlook_send` (step 1), `outlook_carry_out_far_reaching` with a rule (step 2), a one-item cancel (step 3) | each before its step merges |
+| P-UI1 against the real 7b act tools | amendment item 5: `outlook_send` (step 1), `outlook_carry_out_far_reaching` with a rule (step 2), a one-item cancel (step 3). `outlook_send`, Claude Code half: failed with `draft_id` and 10 lines, **passed** with the handle and 9 lines (2026-12-09, §12.7). Claude Code 2.1.340 showed send a "don't ask again" row that 7a step 4 (2.1.335) didn't show; `outlook_carry_out`'s 10-line prompts used all 23 rows there, so they want a re-run on 2.1.340 (not done here) | each before its step merges |
 | P-S2, P-F7 | §14's 7b table. P-S2 also settles the cross-process case: two servers on one mailbox sending one draft, which the in-process claim can't see (§9.3) | 7b-1 step 1 |
 | Sending any draft in Drafts | send takes only a draft compose sealed (§9.3; the approved plan; review of #309, S1). Widening it to any draft in Drafts would need a read path that returns `ready_to_send` for an existing draft, so no prompt carries a made-up summary. **Not specified; needs the owner's OK** | a possible later extension |
 | A forged invitation's organizer (§2.5) | the organizer's address comes from the invitation's ICS. An invitation naming someone the person writes to passes the stranger test, so `all_known` can accept a forged event onto the calendar. No answer ever goes to anyone but that named organizer (tested offline, §12.10). A later version could also require the meeting request's sender to equal the organizer, with a passing sender check | open; recorded |
@@ -3278,7 +3287,7 @@ This lands in the same commit as the first tool that uses the plan store. It rep
 | P-EC1, P-B1 (b), P-E1, P-SI1 (a)'s Sent Items half, the no-response check | §14's 7b table. P-SI1 (a) is a release gate for 1.38; the no-response check gates step 3's merge | 7b-2 step 3, and before 1.38 is tagged |
 | P-LAT1's response half, P-MK1, P-T1 | §14's 7b table | 7b-2 |
 | INSTRUCTIONS at 3,968 of 4,000 characters (measured with every group loaded; `test_intent_guidance.py`); 3,979 after 7b step 1 | 7b's guidance (send only what compose returned; a far-reaching plan needs the person's yes) replaces text rather than adding it (§12.7). Step 1's is in (§12.7, As built) | each 7b step that adds a bullet |
-| Schema budget | the 13 intent tools use 2,289 proxy tokens. The 5 new tools come to about 800, at about 200 each, and each PR raises the ceiling by what it adds, naming it in `test_tool_surface_budget.py`. Step 1: `outlook_send` 104, the 14 at 2,394 | each 7b step |
+| Schema budget | the 13 intent tools use 2,289 proxy tokens. The 5 new tools come to about 800, at about 200 each, and each PR raises the ceiling by what it adds, naming it in `test_tool_surface_budget.py`. Step 1: `outlook_send` 104, the 14 at 2,394; 103 and 2,393 once `handle` replaced `draft_id` (after P-UI1) | each 7b step |
 | Send residuals (§9.3) | not shown in send's summary: importance, receipt requests, categories, sensitivity, headers set by another tool. A write to the draft in the one request between the second read and `/send` is not caught: `/send` takes no `If-Match`, and P-B2 is unproven for messages. Two servers on one mailbox: P-S2 | open; recorded |
 | A tidy rule's `senderContains` | `@example.com` also matches `@example.com.au` and similar longer domains; it doesn't match `notexample.com`, which a bare domain would (§12.12). Graph documents the condition as matching the `from` property. Whether a display name holding "@example.com" also matches is unknown: the probe can't give the pair such a name without a settings write | open; recorded |
 | Counting people told of a meeting change | counts are of distinct addresses. How many the person hasn't written to is in `understood.new_to_you`, not the summary, which hasn't the columns (the rule above §12.7) | recorded |

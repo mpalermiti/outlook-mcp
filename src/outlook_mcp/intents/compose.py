@@ -30,10 +30,12 @@ one the live-test guard counts as a send. ``outlook_send`` is the tool that send
   exists, with ``draft_summary.seal_of``: the only way ``outlook_send`` knows a draft
   is compose's. A seal that can't be written leaves ``ready_to_send`` null
   (``not_ready: "unsealed"``); the draft stays, for the person to send from Outlook.
-- **``ready_to_send``** (§12.12): ``{summary, draft_id}``, the summary
+- **``ready_to_send``** (§12.12): ``{summary, handle}``, the summary
   ``outlook_send`` will accept, computed by the same function from a read-back of the
-  fields send reads, or null with ``understood.not_ready`` saying why. ``next`` then
-  offers ``outlook_send``. Compose's answer is the only place a summary comes from.
+  fields send reads, and the handle send takes in place of the draft's id (22 random
+  characters, kept in this process for 15 minutes: ``draft_summary.HANDLES``; decided
+  after P-UI1), or null with ``understood.not_ready`` saying why and no handle. ``next``
+  then offers ``outlook_send``. Compose's answer is the only place a summary comes from.
 - **Receipt** (§6.1). The draft (undo moves it to Deleted Items) and, for a reply or
   a forward, the original's read state when making the draft marked it read:
   Exchange does that as part of the create. Its version is read after the seal.
@@ -398,14 +400,16 @@ async def compose(
         lines, not_ready, why = drafts.readiness(
             read, table, letters, draft_id=draft_id, account=account, zone=zone, now=moment
         )
-    ready = None if lines is None else {"summary": lines, "draft_id": draft_id}
+    ready = None
+    if lines is not None:
+        ready = {"summary": lines, "handle": drafts.HANDLES.issue(account, draft_id, moment)}
     if not_ready is not None:
         understood["not_ready"] = not_ready
         if why is not None:
             understood["not_ready_why"] = why
     offers = []
     if ready is not None:
-        offers.append(suggestion("send", "outlook_send", {"draft_id": draft_id}, ["summary"]))
+        offers.append(suggestion("send", "outlook_send", {"handle": ready["handle"]}, ["summary"]))
     env = private.answer(
         TOOL,
         "done",

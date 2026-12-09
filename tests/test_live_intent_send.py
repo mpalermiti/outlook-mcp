@@ -107,7 +107,9 @@ def _clean_up(mailbox, marker: str) -> None:
 
 
 async def _ready(client, config, me, marker: str, **extra) -> dict:
-    """A draft to the pair, written by compose: its `ready_to_send`."""
+    """A draft to the pair, written by compose: its `ready_to_send` (the summary and the
+    handle send takes), with the draft's Graph id from compose's draft item added as
+    `draft_id` for the checks and P-S2's classic sends."""
     env = await compose(
         client,
         body=BODY,
@@ -121,7 +123,11 @@ async def _ready(client, config, me, marker: str, **extra) -> dict:
     assert env["outcome"] == "done"
     ready = env["ready_to_send"]
     assert ready is not None, f"compose has no summary to send: {env['understood']}"
-    return ready
+    (section,) = env["sections"]
+    draft_id = section["items"][0]["id"]
+    now = datetime.now(timezone.utc)
+    assert draft_summary.HANDLES.draft_for(ready["handle"], me, now) == draft_id
+    return {**ready, "draft_id": draft_id}
 
 
 async def _read(client, path: str, params: dict) -> dict:
@@ -166,7 +172,7 @@ async def test_send_now_reaches_the_pair_once_and_reads_as_sent(
         assert draft_summary.seal_verifies(seal, me, draft_id)
 
         env = await send(
-            client, summary=ready["summary"], draft_id=draft_id, config=config, signed_in=me
+            client, summary=ready["summary"], handle=ready["handle"], config=config, signed_in=me
         )
         assert env["outcome"] == "sent"
         assert sends.reserved == 0, "the guard did not count the send"
@@ -194,7 +200,7 @@ async def test_send_later_holds_the_mail_until_its_time(client, config, me, send
         env = await send(
             client,
             summary=ready["summary"],
-            draft_id=ready["draft_id"],
+            handle=ready["handle"],
             config=config,
             signed_in=me,
         )

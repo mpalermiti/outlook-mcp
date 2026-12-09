@@ -101,7 +101,8 @@ The live tiers run against two throwaway Outlook.com accounts the project owns: 
   - The intent tools' process-wide action state, never mailbox data: the id-family word and
     the request limiter in `intents/`, the process key, the shown-once tip flag, and
     `outlook_send`'s claim and its memory of drafts it certainly didn't send (draft ids and
-    the mark values it wrote, at most 256).
+    the mark values it wrote, at most 256), and compose's send handles (`draft_summary.HANDLES`:
+    a random handle to a draft id and the signed-in address, at most 64, 15 minutes each).
   - The intent tools' **plan store** (`intents/store.py`) keeps **content**: the plans the
     server proposed (ids, addresses, times, the agent's own text, and subjects and folder or
     category names shown for approval) and their run state and receipts. It is in memory

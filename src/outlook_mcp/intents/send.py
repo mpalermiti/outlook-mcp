@@ -1,8 +1,10 @@
 """``outlook_send``: send one draft ``outlook_compose`` made, exactly as its summary reads.
 
-Contracts §9.3 and §12.7. The tool takes only ``summary`` and ``draft_id`` (amendment
-P-UI1): the recipients, subject, files, send time and a check of the text are lines
-of the summary, which compose returned as ``ready_to_send``. The server reads the
+Contracts §9.3 and §12.7. The tool takes only ``summary`` and ``handle`` (amendment
+P-UI1; the handle decided after P-UI1's run): the recipients, subject, files, send time
+and a check of the text are lines of the summary, which compose returned as
+``ready_to_send`` with the handle, 22 random characters standing for the draft's id in
+this process (``draft_summary.HANDLES``). The server reads the
 draft again, recomputes the summary (``draft_summary``) and refuses any difference,
 so what the person approved is what goes. It is the act tool for sending: marked
 destructive, gated on ``mail_send`` as the classic sends are.
@@ -11,7 +13,9 @@ The steps:
 
 1. **Gates,** before any request: ``read_only``, then a literal
    ``check_permission(config, CATEGORY_MAIL_SEND, "outlook_send")`` (the send scan finds
-   it, §9.4), then the arguments and the saved sign-in.
+   it, §9.4), then the arguments and the saved sign-in. Then the handle: one this run's
+   compose didn't hand to this account, or one past its 15 minutes, is
+   ``not_composed``. Every step below runs on the draft it stands for.
 2. **Claim** the draft, in one synchronous block before the first ``await``: a draft a
    call in this process is already sending is refused (``send_in_progress``), and a
    ``finally`` lets it go whatever happens. Two calls on one draft in one server, a
@@ -69,7 +73,6 @@ from outlook_mcp.intents.envelope import build_envelope, utc
 from outlook_mcp.intents.resolver import open_lookup
 from outlook_mcp.intents.transport import IntentGraph
 from outlook_mcp.permissions import CATEGORY_MAIL_SEND, check_permission
-from outlook_mcp.validation import validate_graph_id
 
 TOOL = "outlook_send"
 OUTCOMES = ("sent", "scheduled")
@@ -102,24 +105,29 @@ async def send(
     graph_client: Any,
     *,
     summary: object,
-    draft_id: object,
+    handle: object,
     config: Any,
     signed_in: str | None,
     now: datetime | None = None,
 ) -> dict:
-    """§9.3: send the draft ``draft_id`` exactly as ``summary`` reads, or refuse."""
+    """§9.3: send the draft ``handle`` stands for exactly as ``summary`` reads, or refuse."""
     check_permission(config, CATEGORY_MAIL_SEND, "outlook_send")
     given = drafts.summary_argument(summary)
-    if not isinstance(draft_id, str):
-        raise ValueError("draft_id must be the draft's id: ready_to_send.draft_id.")
-    draft_id = validate_graph_id(draft_id)
+    if not drafts.is_handle(handle):
+        raise ValueError("handle must be ready_to_send.handle from outlook_compose, unchanged.")
+    assert isinstance(handle, str)
     account = private.require_account(signed_in)
-    # The claim: one synchronous block, before the first await (review of #309, B1).
+    moment = now or _now()
+    # The handle and the claim: one synchronous block, before the first await (review
+    # of #309, B1). The claim is the draft's, so two handles to one draft send once.
+    draft_id = drafts.HANDLES.draft_for(handle, account, moment)
+    if draft_id is None:
+        raise SendMismatchError("not_composed")
     if draft_id in _SENDING:
         raise SendMismatchError("send_in_progress")
     _SENDING.add(draft_id)
     try:
-        return await _send(graph_client, given, draft_id, config, account, now or _now())
+        return await _send(graph_client, given, draft_id, config, account, moment)
     finally:
         _SENDING.discard(draft_id)
 

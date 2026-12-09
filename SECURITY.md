@@ -139,7 +139,9 @@ outlook-mcp is designed with security in mind:
   intent tool that sends (`outlook_send`, not yet in a release) sends only a draft
   `outlook_compose` made in this run of the server, under the summary the user approved,
   recomputed from the draft at the send and compared line for line; it needs `mail_send`, as
-  the classic sends do.
+  the classic sends do. Claude Code 2.1.340 offers "Yes, and don't ask again" at
+  `outlook_send`'s approval prompt; choosing it removes the per-send approval this design
+  relies on.
 - **Input validation:** All Graph IDs, emails, dates, KQL queries, folder names and event keys are validated before use
 - **Atomic writes:** Config files are written atomically to prevent corruption
 - **Symlink rejection:** Config loader refuses symlinked files
