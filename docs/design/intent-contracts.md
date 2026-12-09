@@ -1505,8 +1505,9 @@ To Do mirrors flagged mail into the built-in list with `wellknownListName = flag
 - **A step-6 gate: P-UI1** (§14), a client-prompt probe:
   - Screenshots of the `send`, `carry_out` and `carry_out_far_reaching` prompts in **Claude Code and Claude Desktop**: a 100-item tidy, a 1-item cancel, and a tidy that adds a rule.
   - Recorded for each: whether `summary` is visible in full without expanding anything, whether the tool name is shown, and whether "always allow" is offered and at what scope (tool, server or session).
-  - **Gate:** both clients show the whole summary without a click. If not, step 6 stops, and MCP elicitation is reconsidered (§15.3).
-  - Cursor and OpenClaw are recorded when available, but aren't part of the gate.
+  - **Gate:** Claude Code shows the whole summary without a click. If not, step 6 stops, and MCP elicitation is reconsidered (§15.3).
+  - Claude Desktop was a gate too until 2026-11-26, when the owner dropped it. The design has to be safe whatever a client's approval card shows, so the summary rules of this section are the safeguard, not any one client. Desktop, Cursor and OpenClaw are spot-checks when available.
+  - **As run: passed in Claude Code.** 7a step 3 ran it against the real tools at 80×24 and 200×50, and step 4 ran it again (the 62-column rule above). Desktop has not been run.
 
 ### 9.3 `send`
 
@@ -2400,7 +2401,7 @@ Fetched 2026-11-26. "Allowed" means the "Delegated (personal Microsoft account)"
 
 | id | Kind | Call | What decides it | Blocks |
 | --- | --- | --- | --- | --- |
-| **P-UI1** | client | In **Claude Code and Claude Desktop**, against the test server, reach the approval prompt of `outlook_send`, `outlook_carry_out` (100-item tidy) and `outlook_carry_out_far_reaching` (a 1-item cancel, and a tidy that adds a rule); decline at the prompt. Screenshot each. Record Cursor and OpenClaw when available | `summary` is visible in full without expanding anything; the tool name is shown; whether "always allow" is offered and at what scope | **step-6 gate** (§9.2) |
+| **P-UI1** | client | In **Claude Code and Claude Desktop**, against the test server, reach the approval prompt of `outlook_send`, `outlook_carry_out` (100-item tidy) and `outlook_carry_out_far_reaching` (a 1-item cancel, and a tidy that adds a rule); decline at the prompt. Screenshot each. Record Cursor and OpenClaw when available | `summary` is visible in full without expanding anything; the tool name is shown; whether "always allow" is offered and at what scope | **step-6 gate** (§9.2), Claude Code only since 2026-11-26. **Passed** in 7a steps 3 and 4 |
 | **P-LAT1** | WRITE | On a seeded mailbox of 20,000+ messages: time Q1 (300 sent), Q5 for a recent sender, catch_up end to end, carry_out with 100 and 200 moves, and 20 and 50 responses (between the accounts) | median and p95 per item | the caps in 5.9; D6; Q5's timeout |
 | **P-SI1** | WRITE | A accepts, and then declines, B's invites with `sendResponse: true`; then answers a third with `sendResponse: false`. GET A's Sent Items with `$top=5`, plus `$select=microsoft.graph.eventMessage/meetingMessageType` | which items land there, and their `@odata.type`; with `sendResponse: false`, B's inbox count must not change. As built, also release-gating: (a) whether responses carry `@odata.type` or the `microsoft.graph.eventMessage/meetingMessageType` cast in Sent Items, since a localized subject with neither is still read as a letter (the English prefixes are only a backstop); (b) that `isOrganizer` stays false on an incoming invitation that names the user as organizer | the sent table's letters-only rule (H4, 2.6). **Live, 2026-11-26:** (b) holds, since the user's own event reads `isOrganizer: true` and a received meeting naming the user as organizer reads `false` (response `organizer`). (a) holds for received meeting messages (`@odata.type` and the cast). Sent Items responses are still unprobed, so this stays a release gate |
 | **P-DL1** | WRITE | Bootstrap an Inbox delta with `changeType=created`. Then on A: mark a message read, flag one, categorize one, move one in from Junk, and have B send one. Run the round | Only B's new message comes back means created-only works; extra items mean the received-time rule must filter (it does either way); a 400 means the fallback | §7.3 |
@@ -2485,7 +2486,7 @@ Fetched 2026-11-26. "Allowed" means the "Delegated (personal Microsoft account)"
 | Option | Outcome | Reason |
 | --- | --- | --- |
 | Ask the person directly through MCP elicitation for far-reaching plans | Deferred until P-UI1 | It's a second consent path to keep consistent, and the stateless HTTP transport sends nothing mid-call. Revisit if P-UI1 shows the summary isn't visible |
-| Gate step 6 on four clients | Claude Code and Claude Desktop gate; Cursor and OpenClaw are recorded when available | the two most-used clients decide; the others inform |
+| Gate step 6 on four clients | Claude Code gates; Claude Desktop, Cursor and OpenClaw are spot-checks when available (Desktop gated too until 2026-11-26) | the design has to be safe whatever a client's approval card shows, so the summary rules (§9.2) are the safeguard; one client's prompt proves they work |
 | Detect a "new install" and write config.json at setup | Not taken | The README template defines a new install. Only the explicit `outlook-mcp toolsets` command writes config.json, and an existing install without config.json must not be switched |
 | config.json's `toolsets` overrides the environment | Not taken: the environment wins | a per-client environment selection is the narrower, more specific instruction |
 | Align the classic calendar tools' `mail_send` checks in the same release | Deferred to a follow-up issue (Appendix A) | it changes behaviour for existing operators, so it's announced a release ahead |
@@ -2558,7 +2559,7 @@ This lands in the same commit as the first tool that uses the plan store. It rep
 
 | Item | Tracked as | Before |
 | --- | --- | --- |
-| Proof that real approval prompts show the action | **P-UI1**: Claude Code and Claude Desktop must show the full `summary` without a click, or step 6 stops (§9.2, §14) | step 6 |
+| Proof that real approval prompts show the action | **P-UI1**: Claude Code must show the full `summary` without a click, or step 6 stops (§9.2, §14). **Passed** in 7a steps 3 and 4. Claude Desktop has been an optional spot-check since 2026-11-26 | done |
 | Per-tool contracts | full pages for the 13 stub tools (§12.6), each written and reviewed before that tool's build step starts | steps 5–7 |
 | Undo's deletes and its event PATCH rest on a read, not on `If-Match` (review of #299, finding 10; review of its live fix) | **Probed in 7a step 5**, on the test account, with throwaway items. **P-B1a**: a stale `If-Match` on a single-event PATCH is refused, 412 `ErrorIrresolvableConflict`: undo's PATCH, and the moved-etag rule of §6.2, are held by Graph. **P-B6**: on an event DELETE it is ignored (204), and **P-B4**: on a To Do DELETE too (204). Neither delete can switch to `If-Match`; each keeps the read made just before as its only precondition, with the short gap between that read and the DELETE. P-B4's stale PATCH is not run (no 7a write PATCHes a task) | done |
 | A deleted To Do task reads back as 400, not 404 (7a step 5) | `GET` of a task deleted since answers **400** `invalidRequest`, inner `ParentFolderDoesNotContainTaskWithGivenId`. **Fixed in #301:** `transport.not_found` takes that 400 as gone on a task read only (exact inner code; any other 400, or that code on another read, is still a failure), and `undo.read_items` uses it, so the task is left out as `gone` | done |
