@@ -117,6 +117,8 @@ _DOING = {
 _INVITE = "invite attendees"
 _ANSWER = "answer invitations"
 _SOMEONE_ELSES = "write to someone else's calendar"
+# An item with people to notify that no other rule words (an undo item, say).
+_NOTIFY = "email the people this plan names"
 
 _HEADER = (
     "plan_id",
@@ -424,7 +426,8 @@ def _sends(kind: str, item: Mapping[str, Any]) -> Iterable[tuple[str, bool]]:
 
     The same facts ``route`` reads: an answer emails its organizer unless
     ``send_response`` is explicitly false; any other write emails the event's
-    attendees.
+    attendees; and an item with people to ``notify`` emails them, whatever else it
+    says (7b step 0: the nit parked by #295's review).
     """
     if kind == "schedule":
         if item.get("attendees") or item.get("notify") or item.get("send_response") is True:
@@ -435,7 +438,11 @@ def _sends(kind: str, item: Mapping[str, Any]) -> Iterable[tuple[str, bool]]:
         own = event.get("own_calendar")
         action = item.get("answer") if kind == "answer_invites" else item.get("action")
         if is_answer(kind, item):
-            if item.get("send_response") is not False or action == "propose_time":
+            if (
+                item.get("send_response") is not False
+                or action == "propose_time"
+                or item.get("notify")
+            ):
                 yield (_ANSWER if kind == "answer_invites" else _DOING[action]), True
         elif (
             item.get("notify")
@@ -473,6 +480,8 @@ def needs(plan: Mapping[str, Any]) -> list[dict]:
                 stored = _mapping(item.get("live"))
                 if stored.get("attendees") or stored.get("calendar_owner_is_user") is not True:
                     add(_need(CATEGORY_MAIL_SEND, _DOING["update"], True))
+            if item.get("notify"):
+                add(_need(CATEGORY_MAIL_SEND, _NOTIFY, True))
     elif kind in CALENDAR_TYPES:
         add(_need(CATEGORY_CALENDAR_WRITE))
         for item in plan["items"]:
