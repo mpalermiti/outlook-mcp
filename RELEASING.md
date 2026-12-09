@@ -104,6 +104,8 @@ A create can succeed while its reply is lost (a dropped connection). The item th
 
 That check also counts marked contacts in Deleted Items, where earlier clean-ups soft-deleted them. While any are there, `live_write` exits 1 after its tests even when they all pass: the first `live_write` after this check arrived does, on an account that holds old ones, until `clean` purges them. Run `clean` first to avoid it.
 
+`clean` has a write cap per account, per run: the main account's is `--max-writes N`, else `OUTLOOK_MCP_LIVE_CLEAN_MAX_WRITES` from the env file, else 25; the pair's is `--pair-max-writes N`, else `OUTLOOK_MCP_LIVE_CLEAN_MAX_WRITES_PAIR`, else 20. Set each to that account's booked `clean` estimate: 30 for the main account and 20 for the pair in this project's traffic limits. A value that isn't a whole number of writes, 1 or more, is refused. Past an account's cap, `clean` stops before the next write, says so, and exits 1; run it again for the rest. A purged contact goes to Recoverable Items' Purges folder (`recoverableitemspurges`), where Graph keeps it readable by its id until retention removes it; `clean` counts it purged only when it is positively there, and a contact already there is left alone with nothing sent.
+
 ## 1e. Send tier (mail and invitations between the two accounts)
 
 ```bash
