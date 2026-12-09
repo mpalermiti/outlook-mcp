@@ -233,6 +233,39 @@ def test_notify_alone_routes_far_reaching():
     assert make("clear_time", [told])["route"] == FAR
 
 
+def _emails(plan) -> list[dict]:
+    return [n for n in plan["needs"] if n["category"] == "mail_send" and n["emails"]]
+
+
+@pytest.mark.parametrize(
+    "kind, item",
+    [
+        ("clear_time", clear_item(role="attendee", action="decline", notify=("host@example.com",))),
+        (
+            "change_meeting",
+            meeting_item(role="attendee", action="tentative", notify=("host@example.com",)),
+        ),
+        ("answer_invites", {**invite_item(send_response=False), "notify": ["host@example.com"]}),
+        ("undo", reverse_op(notify=["sam@example.com"])),
+    ],
+    ids=["clear_time", "change_meeting", "answer_invites", "undo"],
+)
+def test_notify_alone_needs_mail_send(kind, item):
+    """The parked nit of #295's review (7b step 0): what `route` reads as emailing
+    people, `needs` gates as emailing people. An item whose `notify` list isn't empty
+    needs mail_send, even an answer that says send_response: false."""
+    quiet = {**item, "notify": []}
+    assert make(kind, [quiet])["route"] == MAILBOX
+    assert _emails(make(kind, [quiet])) == []
+    told = make(kind, [item])
+    assert told["route"] == FAR
+    assert len(_emails(told)) == 1
+    # So withholding mail_send blocks it, as for any other plan that emails people.
+    every_other = sorted(set(VALID_CATEGORIES) - {"mail_send"})
+    blocked = plans.blocked_for(Config(allow_categories=every_other), told)
+    assert [n["category"] for n in blocked["missing"]] == ["mail_send"]
+
+
 def test_live_attendees_alone_make_an_organizer_item_far_reaching():
     plan = make("clear_time", [clear_item()])
     assert plans.route(plan, {0: {"attendees": [], "own_calendar": True}}) == MAILBOX
