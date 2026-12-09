@@ -188,6 +188,7 @@ def test_the_argument_matrix_is_the_contracts():
         "has_file": ("message", "thread"),
         "folder": ("message", "thread", "file"),
         "task_list": ("task",),
+        "tab": ("message",),
     }
 
 
@@ -199,6 +200,7 @@ _VALUES = {
     "has_file": True,
     "folder": "inbox",
     "task_list": "Tasks",
+    "tab": "other",
 }
 
 
@@ -229,6 +231,18 @@ async def test_an_argument_that_does_not_apply_is_refused_before_any_request(fak
         {"kind": "event", "window": "tomorrow at 3"},
         {"kind": "message", "sender": "sam\nx"},
         {"kind": "message", "folder": " "},
+        # A listing (no words) is mail or rules only, up to 25 (1.36.1).
+        {"kind": "event", "words": None},
+        {"kind": "person", "words": "  "},
+        {"kind": "thread", "words": None},
+        {"kind": "file", "words": None},
+        {"kind": "message", "words": None, "limit": 26},
+        {"kind": "rule", "words": None, "limit": 0},
+        {"kind": "message", "words": "budget", "limit": 25},
+        # tab: the Inbox's Focused or Other mail, and nothing else.
+        {"kind": "message", "words": None, "tab": "junk"},
+        {"kind": "message", "words": None, "tab": "other", "folder": "archive"},
+        {"kind": "message", "tab": "focused", "folder": "Projects"},
     ],
 )
 async def test_bad_arguments_are_refused_before_any_request(fake, args):
@@ -496,6 +510,332 @@ async def test_next_args_carry_no_free_text(fake):
     assert env["next"]
 
 
+# ── A listing: no words (1.36.1) ──────────────────────────────────────────
+#
+# The 7a eval (B078, B106, H029, H030): agents asked find for a folder's mail, the
+# newest mail before a date, or the Inbox's Other mail, with `words=""` and limits of
+# 25 or 50. Every such call was refused, and H030's agents spent up to 14 searches on
+# "example" or "the" to list the Other tab a day at a time. With no words, find lists
+# by filter: newest first, counted, at most 25, and the coverage line names the
+# `before` that lists the rest.
+
+FLOOR = "receivedDateTime ge 1900-01-01T00:00:00Z"
+
+
+def listing_box(n: int = 7, *, folder: str = "receipts-id") -> Mailbox:
+    """``mailbox()`` with a Receipts folder holding ``n`` messages, a day apart."""
+    box = mailbox()
+    box.folders.append({"id": "receipts-id", "displayName": "Receipts", "childFolderCount": 0})
+    box.received += [
+        received(
+            f"r{k}",
+            f"shop{k}@example.com",
+            f"Receipt {k}",
+            when=f"2026-11-{10 + k:02d}T09:00:00Z",
+            folder=folder,
+            attachments=k % 2 == 0,
+            headers=auth_header("pass", "example.com"),
+        )
+        for k in range(n)
+    ]
+    return box
+
+
+def listing(fake) -> list:
+    """The listing requests sent: every read with a `$filter` and no `$search`."""
+    return [s for s in fake.operations if s.filter and not s.search and "isDraft" in s.filter]
+
+
+async def test_no_words_lists_a_folder_newest_first(fake):
+    env = await run(fake, listing_box(), kind="message", words=None, folder="Receipts", limit=25)
+    assert env["outcome"] == "answered"  # an answer, not candidates to choose from
+    assert ids_of(env) == [f"r{k}" for k in range(6, -1, -1)]
+    sec = env["sections"][0]
+    assert sec["cap"] == 25 and sec["total"] == 7 and sec["total_exact"] is True
+    (sent,) = listing(fake)
+    assert sent.path == "/me/mailFolders/receipts-id/messages"
+    assert sent.filter == f"{FLOOR} and isDraft eq false"
+    assert sent.params["$orderby"] == "receivedDateTime desc"
+    assert sent.params["$top"] == "26" and sent.params["$count"] == "true"
+    assert "internetMessageHeaders" in sent.params["$select"]
+    assert fake.searches() == []
+    # A list hands back immutable ids already: nothing to translate.
+    assert not any(s.path == "/me/translateExchangeIds" for s in fake.operations)
+    u = env["understood"]
+    assert u["listed"] == "newest first" and "words" not in u
+    assert u["selection"]["mode"] == "filter"
+    assert u["selection"]["query"] == sent.filter
+    assert "next_before" not in u
+    for item in sec["items"]:
+        assert item["kind"] == "message" and item["folder"] == "Receipts"
+        # Chosen by a filter, not ranked by a search.
+        assert not {"search_match"} & {w["code"] for w in item["why"]}
+        assert not {"search_ranked", "index_lag_possible"} & {w["code"] for w in item["warnings"]}
+    assert env["coverage"].startswith("Listed mail in that folder, newest first. Complete")
+    assert env["partial"] is False
+
+
+async def test_a_listing_past_its_limit_names_the_before_that_lists_the_rest(fake):
+    box = listing_box()
+    env = await run(fake, box, kind="message", words=None, folder="Receipts", limit=3)
+    assert ids_of(env) == ["r6", "r5", "r4"]
+    assert env["sections"][0]["total"] == 7
+    assert env["understood"]["next_before"] == "2026-11-14T09:00:00Z"
+    assert (
+        "Shown in part: matches lists 3 of 7 (raise limit, up to 25, or call again with "
+        "before=2026-11-14T09:00:00Z)"
+    ) in env["coverage"]
+    assert env["partial"] is False  # listed to its cap is not partial
+    fake.routes.clear()
+    fake.seen.clear()
+    rest = await run(
+        fake,
+        box,
+        kind="message",
+        words=None,
+        folder="Receipts",
+        limit=3,
+        before="2026-11-14T09:00:00Z",
+    )
+    assert ids_of(rest) == ["r3", "r2", "r1"]
+    assert rest["understood"]["next_before"] == "2026-11-11T09:00:00Z"
+    (sent,) = listing(fake)
+    assert sent.filter == (
+        f"{FLOOR} and receivedDateTime lt 2026-11-14T09:00:00Z and isDraft eq false"
+    )
+    fake.routes.clear()
+    full = await run(fake, box, kind="message", words=None, folder="Receipts", limit=25)
+    assert "next_before" not in full["understood"]
+
+
+async def test_at_the_limit_the_rest_is_only_the_before(fake):
+    box = listing_box(30)
+    env = await run(fake, box, kind="message", words=None, folder="Receipts", limit=25)
+    assert len(ids_of(env)) == 25 and env["sections"][0]["total"] == 30
+    assert "lists 25 of 30 (call again with before=" in env["coverage"]
+    assert "raise limit" not in env["coverage"]
+
+
+async def test_a_page_that_ends_inside_one_second_repeats_rather_than_skips(fake):
+    box = listing_box(4)
+    box.received[-2]["receivedDateTime"] = box.received[-1]["receivedDateTime"]  # r2, r3
+    env = await run(fake, box, kind="message", words=None, folder="Receipts", limit=1)
+    assert ids_of(env) in (["r3"], ["r2"])
+    # A second past the shared time: the next page shows both again, never neither.
+    assert env["understood"]["next_before"] == "2026-11-13T09:00:01Z"
+
+
+async def test_a_listing_is_filtered_by_every_field_find_takes(fake):
+    box = listing_box()
+    box.received[-1]["from"] = {"emailAddress": {"address": "sam.jones@example.com", "name": "Sam"}}
+    env = await run(
+        fake,
+        box,
+        kind="message",
+        words=None,
+        sender="sam.jones@example.com",
+        after="2026-11-01T00:00:00Z",
+        before="2026-11-20T00:00:00Z",
+        has_file=True,
+        limit=10,
+    )
+    (sent,) = listing(fake)
+    assert sent.path == "/me/messages"  # no folder: all mail
+    assert sent.filter == (
+        "receivedDateTime ge 2026-11-01T00:00:00Z and receivedDateTime lt 2026-11-20T00:00:00Z"
+        " and isDraft eq false and from/emailAddress/address eq 'sam.jones@example.com'"
+        " and hasAttachments eq true"
+    )
+    assert ids_of(env) == ["r6"]
+    assert env["coverage"].startswith("Listed mail in every folder, newest first.")
+
+
+async def test_a_listing_never_shows_a_draft(fake):
+    box = listing_box()
+    box.received.append(
+        received(
+            "d9", ME, "Receipt draft", draft=True, folder="receipts-id", when="2026-11-30T00:00:00Z"
+        )
+    )
+    env = await run(fake, box, kind="message", words=None, folder="Receipts", limit=25)
+    assert "d9" not in ids_of(env) and env["sections"][0]["total"] == 7
+
+
+async def test_the_other_tab_lists_only_the_inboxs_other_mail(fake):
+    box = mailbox()
+    box.received += [
+        received(f"o{k}", f"news{k}@example.com", f"Offer {k}", when=f"2026-11-2{k}T08:00:00Z")
+        for k in range(3)
+    ]
+    for row in box.received:
+        if row["id"].startswith("o"):
+            row["inferenceClassification"] = "other"
+    env = await run(
+        fake, box, kind="message", words=None, tab="other", after="2026-11-19", limit=25
+    )
+    (sent,) = listing(fake)
+    assert sent.path == "/me/mailFolders/inbox/messages"  # no folder named: the Inbox
+    assert sent.filter == (
+        "receivedDateTime ge 2026-11-19T00:00:00Z and isDraft eq false"
+        " and inferenceClassification eq 'other'"
+    )
+    assert ids_of(env) == ["o2", "o1", "o0"]
+    assert env["understood"]["filters"]["tab"] == "other"
+    assert env["understood"]["selection"]["focused"] == "other"
+    assert env["coverage"].startswith("Listed the Inbox's Other mail, newest first. Complete")
+    fake.routes.clear()
+    focused = await run(fake, box, kind="message", words=None, tab="focused", folder="Inbox")
+    assert "o0" not in ids_of(focused) and "m1" in ids_of(focused)
+
+
+async def test_tab_narrows_a_search_on_what_came_back(fake):
+    box = mailbox()
+    box.received[1]["inferenceClassification"] = "other"  # m2, "Budget offer"
+    env = await run(fake, box, kind="message", words="budget", tab="other")
+    assert ids_of(env) == ["m2"]
+    (search,) = [s for s in fake.operations if s.search]
+    assert search.path == "/me/mailFolders/inbox/messages"  # KQL has no tab: checked here
+    fake.routes.clear()
+    env = await run(fake, box, kind="message", words="budget", tab="focused")
+    assert ids_of(env) == ["m1"]
+
+
+async def test_an_empty_folder_is_a_complete_answer(fake):
+    env = await run(fake, kind="message", words=None, folder="junkemail", limit=25)
+    assert env["outcome"] == "answered" and ids_of(env) == []
+    assert env["sections"][0]["total"] == 0
+    assert (
+        env["coverage"] == "Listed mail in that folder, newest first. Complete: nothing is there."
+    )
+    fake.routes.clear()
+    env = await run(fake, kind="message", words="", folder="junkemail", after="7d")
+    assert env["outcome"] == "answered"
+    assert env["coverage"].endswith("Complete: nothing is there that fits.")
+
+
+async def test_a_listing_without_a_count_says_there_may_be_more(fake):
+    box = listing_box()
+    box.count_supported = False
+    env = await run(fake, box, kind="message", words=None, folder="Receipts", limit=3)
+    sec = env["sections"][0]
+    assert sec["total"] == 4 and sec["total_display"] == "4+" and sec["total_exact"] is False
+    assert "call again with before=2026-11-14T09:00:00Z" in env["coverage"]
+    fake.routes.clear()
+    env = await run(fake, box, kind="message", words=None, folder="Receipts", limit=25)
+    sec = env["sections"][0]
+    assert sec["total"] == 7 and sec["total_exact"] is True
+    assert "Complete" in env["coverage"]
+
+
+async def test_a_listing_by_a_senders_name_goes_through_the_light_path(fake):
+    box = listing_box()
+    box.received[-1]["from"] = {"emailAddress": {"address": "sam.jones@example.com", "name": "Sam"}}
+    env = await run(fake, box, kind="message", words=None, sender="jones", folder="Receipts")
+    assert ids_of(env) == ["r6"]
+    assert env["understood"]["sender_resolved"] == "sam.jones@example.com"
+    fake.routes.clear()
+    fake.seen.clear()
+    env = await run(fake, box, kind="message", words=None, sender="nobody at all")
+    assert env["outcome"] == "nothing_found" and listing(fake) == []
+    assert "no mail was searched" in env["coverage"]
+
+
+async def test_no_words_lists_every_rule_in_rule_order(fake):
+    box = mailbox()
+    box.rules = [
+        {"id": "rule-b", "displayName": "Second", "isEnabled": True, "sequence": 2},
+        {"id": "rule-a", "displayName": "First", "isEnabled": False, "sequence": 1},
+    ]
+    env = await run(fake, box, kind="rule", words=None)
+    assert env["outcome"] == "answered"
+    assert ids_of(env) == ["rule-a", "rule-b"]
+    assert env["understood"]["listed"] == "in rule order"
+    assert env["coverage"].startswith("Listed every Inbox rule. Complete")
+    fake.routes.clear()
+    box.rules = []
+    env = await run(fake, box, kind="rule", words=None)
+    assert env["outcome"] == "answered" and ids_of(env) == []
+    assert env["coverage"] == "Listed every Inbox rule. Complete: there are no Inbox rules."
+
+
+async def test_a_listing_that_did_not_finish_is_incomplete_and_says_call_again(fake, monkeypatch):
+    monkeypatch.setitem(budget.CEILINGS, "outlook_find", 1)  # the batch needs two
+    env = await run(fake, listing_box(), kind="message", words=None, folder="inbox")
+    assert env["outcome"] == "incomplete" and env["partial"] is True
+    assert env["sections"][0]["status"] == "skipped_budget"
+    assert env["understood"]["listed"] == "newest first" and "words" not in env["understood"]
+    assert env["coverage"] == "Incomplete (matches did not finish): call again."
+
+
+async def test_rules_past_the_first_page_are_not_claimed(fake):
+    box = mailbox()
+    box.install(fake)
+    fake.on(
+        "/me/mailFolders/inbox/messageRules",
+        lambda seen, m: {
+            "value": [{"id": "rule-1", "displayName": "One", "sequence": 1}],
+            "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messageRules?$skiptoken=2",
+        },
+    )
+    env = await find_items(
+        fake.graph_client(), kind="rule", zone="UTC", signed_in=ME, loaded_tools=ALL_TOOLS, now=NOW
+    )
+    assert "Complete" not in env["coverage"] and env["partial"] is True
+
+
+async def test_listed_mail_from_others_stays_under_others_wrote(fake):
+    env = await run(fake, mailbox(MARK), kind="message", words=None, folder="inbox", limit=25)
+    found = list(_marker_paths(env))
+    assert found
+    for path in found:
+        assert "others_wrote" in path, f"Graph text outside others_wrote at {path}"
+
+
+async def test_a_listing_offers_to_open_the_newest_three(fake):
+    env = await run(fake, listing_box(), kind="message", words=None, folder="Receipts")
+    assert [s["args"]["message_id"] for s in env["next"]] == ["r6", "r5", "r4"]
+
+
+async def test_a_full_listing_of_long_messages_fits_the_size_cap(fake):
+    """The cap of 25 is what fits §1.5's 24,000 characters: 25 messages with every
+    free-text field at its cap and Outlook.com-length ids, untrimmed."""
+    box = Mailbox(sent=[letter(["someone@example.com"])])
+    box.received = [
+        received(
+            f"AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0AYsYbrFErFkOvoxDE1_POXwAAAAF{k:03d}A",
+            f"a.rather.long.sender.address.{k}@subdomain.example.com",
+            "S" * 300,
+            name="N" * 100,
+            conversation="AQQkADAwATNiZmYAZS1iZjNkLTliMzAtMDACLTAwCgAQAL57qFQswzpHofODn9k_bw"
+            + f"{k:03d}=",
+            when=f"2026-11-{1 + k:02d}T09:00:00Z",
+            headers=auth_header("pass", "subdomain.example.com"),
+        )
+        for k in range(26)
+    ]
+    for row in box.received:
+        row["bodyPreview"] = "P" * 255
+    env = await run(fake, box, kind="message", words=None, folder="inbox", limit=25)
+    assert len(ids_of(env)) == 25
+    assert env["trimmed"] is False
+
+
+async def test_a_trimmed_listing_names_a_before_that_skips_nothing(fake, monkeypatch):
+    from outlook_mcp.intents import envelope
+
+    trim = envelope.trim_to_cap
+    monkeypatch.setattr(envelope, "trim_to_cap", lambda env, cap=6_000: trim(env, cap))
+    env = await run(fake, listing_box(20), kind="message", words=None, folder="Receipts", limit=20)
+    assert env["trimmed"] is True
+    kept = ids_of(env)
+    assert 0 < len(kept) < 20
+    # The newest message left out, plus a second: the next page starts at it.
+    oldest_kept = int(kept[-1][1:])
+    first_dropped = f"2026-11-{10 + oldest_kept - 1:02d}T09:00:01Z"
+    assert env["understood"]["next_before"] == first_dropped
+    assert f"before={first_dropped}" in env["coverage"]
+
+
 # ── next ──────────────────────────────────────────────────────────────────
 
 
@@ -584,6 +924,30 @@ async def test_each_kind_stays_within_its_worst_case(fake, args, most):
     assert env["graph_requests"] == fake.counted
     assert env["graph_requests"] <= most
     assert env["graph_requests"] <= budget.CEILINGS["outlook_find"]
+
+
+async def test_a_listing_stays_within_its_worst_case(fake):
+    """A sender's name (the light path, 6), a folder path (2), the list (1), and the
+    sender check read one by one where a list has no headers (P-F5, 5): 14."""
+    box = _crowded()
+    box.headers_on_lists = False
+    box.received += [
+        received(
+            f"j{n}",
+            "sam.jones@example.com",
+            f"note {n}",
+            folder="f-budget-2",
+            when=f"2026-11-{n + 1:02d}T09:00:00Z",
+            headers=auth_header("pass", "example.com"),
+        )
+        for n in range(26)
+    ]
+    env = await run(
+        fake, box, kind="message", words=None, sender="jones", folder="Projects/Budget", limit=25
+    )
+    assert env["outcome"] == "answered" and len(ids_of(env)) == 25
+    assert env["graph_requests"] == fake.counted
+    assert env["graph_requests"] <= 14
 
 
 # ── Where Graph's behaviour is not yet probed ─────────────────────────────

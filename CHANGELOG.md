@@ -6,6 +6,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed (preview)
+- `outlook_find` (intents preview) lists without search words. Leave `words` out and it lists mail newest first: one folder, or all mail, narrowed by `sender`, `after`, `before` and `has_file`, up to 25 at a time (a search still shows at most 10). The answer is `answered` rather than candidates to choose from, and its count is exact. When more remain, the `coverage` line names the `before` value that lists the next 25, skipping none. A new `tab` argument picks the Inbox's Focused or Other mail, in a listing or a search, so "anything I shouldn't miss in my Other inbox?" takes one call. With `kind="rule"` and no words it lists every Inbox rule. In the project's eval, agents had tried `words=""` for Junk, the Other mail, all mail before a date and every rule, and every such call was refused; one run spent 14 searches listing the Other mail a day at a time. The tool's description was cut to make room, so the per-turn cost is unchanged.
+
 ## [1.36.0] — 2026-12-08
 
 The intent tools, still an opt-in preview, can now act: in your own mailbox only, and never

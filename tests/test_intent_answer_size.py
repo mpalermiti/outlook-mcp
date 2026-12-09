@@ -55,6 +55,16 @@ SCENARIOS = {
         2,
     ),
     "find task": (lambda f: find_t.run(f, kind="task", words="report"), 537, 2, 2),
+    # 1.36.1: a folder listed with no words, 25 of 30: the folder's name looked up, then
+    # the list and the sent table in one batch; senders checked off the rows' own headers.
+    "find listing": (
+        lambda f: find_t.run(
+            f, find_t.listing_box(30), kind="message", words=None, folder="Receipts", limit=25
+        ),
+        11000,
+        2,
+        3,
+    ),
     "agenda week": (lambda f: agenda_t.run(f, window="this_week"), 6932, 4, 5),
     "open_loops": (lambda f: open_loops_t.run(f), 3903, 6, 14),
     # #294's flagged-first path: three flagged threads ahead of thirty waits.

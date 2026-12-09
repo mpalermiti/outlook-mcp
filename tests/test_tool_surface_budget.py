@@ -551,6 +551,15 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # or catch_up", without "Changes nothing" (agents had called it to list mail), 225. The
 # thirteen are 2,289; default + intents is 84 / 13,495; `intents` alone 22 / 3,493; all
 # groups 91 / 14,649. No raise: the wording was cut to fit.
+#
+# 1.36.1, find lists with no words (the 7a eval's B078, B106, H029, H030): `words` is
+# optional and `tab` (an enum of two) is new, +12 for the schema. The description pays
+# for it and the listing's sentence. Gone: the first line's list of kinds (the `kind`
+# enum lists them), "else ranked `candidates`" (the instructions' candidates bullet),
+# the window examples (the instructions give the grammar) and "sender, after, before
+# and folder narrow mail" (a refusal names the kinds an argument applies to). find is
+# 245, a 353-character description, as before; the thirteen 2,289; default + intents
+# 84 / 13,495; `intents` alone 22 / 3,493; all groups 91 / 14,649. No raise.
 INTENT_TOOLS_CEILING = 2_290
 INTENTS_SELECTION_CEILING = 13_600
 

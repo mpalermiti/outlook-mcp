@@ -11,6 +11,9 @@ outcome and ranked candidates, and the outcome is what makes acting safe:
   returns these; a read tool may go on with a single unknown one;
 - **nothing_found**.
 
+With no words, ``list_items`` answers what is there instead (``find``, 1.36.1): a
+folder's mail newest first, or every Inbox rule. Its outcome is ``answered``.
+
 Ranking uses only Sent Items and saved contacts (``people``); received mail only
 discovers people, at no score. Every Graph request is counted (``transport``).
 
@@ -67,6 +70,7 @@ from outlook_mcp.intents.people import (
 )
 from outlook_mcp.intents.selection import (
     MailSelection,
+    filter_query,
     kql_words,
     matches_locally,
     search_kql,
@@ -85,6 +89,10 @@ KINDS = ("person", "message", "thread", "file", "event", "task", "draft", "rule"
 PURPOSES = ("read", "act")
 WORDS_MAX = 200
 LIMIT_MAX = 10
+# A listing (no words, 1.36.1): mail newest first, or rules. Its most items: 25 messages
+# with every free-text field at its cap fit the 24,000-character answer (§1.5).
+LISTS = ("message", "rule")
+LIST_MAX = 25
 
 # §2.6, Q1: the newest letters, 100 a page, at most 3 pages.
 SENT_PATH = "/me/mailFolders/sentitems/messages"
@@ -170,6 +178,7 @@ class Filters:
     has_file: bool | None = None
     folder: str | None = None
     task_list: str | None = None
+    tab: str | None = None  # the Inbox's "focused" or "other" mail
 
 
 @dataclass
@@ -204,6 +213,9 @@ class Resolution:
     # What the search could not reach (a capped list, a calendar past the limit), in
     # fixed server words. Non-empty means the answer may be missing matches.
     not_searched: list[str] = field(default_factory=list)
+    # A listing's count may be a floor (no `$count`); and where its next page starts.
+    total_exact: bool = True
+    next_before: datetime | None = None
 
     def proceed(self, purpose: str) -> Candidate | None:
         """What a tool of ``purpose`` goes on with (§2.2 step 4), or ``None`` to return
@@ -349,6 +361,20 @@ async def resolve(
     return _finish(lookup, kind, words, filters, limit, found)
 
 
+async def list_items(lookup: Lookup, kind: str, filters: Filters, limit: int = 5) -> Resolution:
+    """What is there, with no words (``find``, 1.36.1): ``message``, the mail a filter
+    selects, newest first; ``rule``, every Inbox rule in rule order. ``answered``, or
+    ``candidates`` and ``nothing_found`` when a sender's name is not one person."""
+    if kind not in LISTS:
+        raise ValueError(f"A listing is of kind {' or '.join(LISTS)}.")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= LIST_MAX:
+        raise ValueError(f"limit must be a whole number from 1 to {LIST_MAX}.")
+    if filters.sender is not None:
+        check_words(filters.sender, "sender")
+    found = await (_rules(lookup, None) if kind == "rule" else _listed_mail(lookup, filters, limit))
+    return _finish(lookup, kind, None, filters, limit, found)
+
+
 @dataclass
 class _Found:
     """What one kind's search found, before the act-on-match rule is applied."""
@@ -360,14 +386,21 @@ class _Found:
     kind: str | None = None
     notes: dict = field(default_factory=dict)
     not_searched: list[str] = field(default_factory=list)
+    # A listing: its order in words, its count when Graph gave one, and the next page.
+    listed: str | None = None
+    total: int | None = None
+    total_exact: bool = True
+    next_before: datetime | None = None
 
 
 def _finish(
-    lookup: Lookup, kind: str, words: str, filters: Filters, limit: int, found: _Found
+    lookup: Lookup, kind: str, words: str | None, filters: Filters, limit: int, found: _Found
 ) -> Resolution:
     ranked = sorted(found.ranked, key=lambda c: c.sort_key)
     only = ranked[0] if len(ranked) == 1 else None
-    if found.exact and ranked:
+    if found.listed is not None and found.kind is None:
+        outcome, target = "answered", None  # what is there: nothing to choose between
+    elif found.exact and ranked:
         outcome, target, ranked = "exact", ranked[0], ranked[:1]
     elif (
         only is not None
@@ -386,7 +419,7 @@ def _finish(
         outcome, target = "nothing_found", None
     understood = {
         "kind": kind,
-        "words": sanitize_output(words),
+        **({"words": sanitize_output(words)} if words is not None else {}),
         "filters": _filters_echo(filters),
         "queries": list(lookup.graph.queries),
         **found.notes,
@@ -401,10 +434,12 @@ def _finish(
         outcome=outcome,
         target=target,
         candidates=ranked[:limit],
-        total=len(ranked),
+        total=found.total if found.total is not None else len(ranked),
         understood=understood,
         sources=found.sources,
         not_searched=list(found.not_searched),
+        total_exact=found.total_exact,
+        next_before=found.next_before,
     )
 
 
@@ -416,6 +451,7 @@ def _filters_echo(filters: Filters) -> dict:
         "has_file": filters.has_file,
         "folder": sanitize_output(filters.folder) if filters.folder else None,
         "task_list": sanitize_output(filters.task_list) if filters.task_list else None,
+        "tab": filters.tab,
     }
 
 
@@ -1098,22 +1134,9 @@ async def _mail(
         ranked = [_mail_candidate(r, table, verdicts, words, None, search=False) for r in rows]
         return _Found(ranked=ranked, exact=len(rows) == 1, sources=["mail"])
 
-    # The sender, through the light path unless it's an address.
-    senders: list[str] = []
-    if filters.sender:
-        if is_valid_address(filters.sender.strip()):
-            senders = [filters.sender.strip().lower()]
-        else:
-            # A name narrows through the light path (§2.6). An ambiguous sender is
-            # answered with the people, so the next call can pass one address.
-            light = await _people(lookup, filters.sender, limit, light=True)
-            people = _finish(lookup, "person", filters.sender, Filters(), limit, light)
-            if people.outcome == "nothing_found":
-                return _Found(sources=people.sources, notes={"sender_resolved": None})
-            chosen = people.proceed(purpose)
-            if chosen is None:
-                return _Found(ranked=people.candidates, sources=people.sources, kind="person")
-            senders = [chosen.item["address"]]
+    senders = await _sender_addresses(lookup, filters, purpose, limit)
+    if isinstance(senders, _Found):
+        return senders
 
     path = "/me/messages"
     if kind == "draft":
@@ -1129,6 +1152,7 @@ async def _mail(
         newer_than=filters.after,
         older_than=filters.before,
         has_attachments=True if kind == "file" else filters.has_file,
+        focused=filters.tab,
     )
     query = {"$search": search_kql(selection), "$select": select, "$top": SEARCH_TOP}
     if kind == "draft":
@@ -1212,6 +1236,113 @@ async def _mail(
     verdicts = await _verdicts(lookup, _others(rows, table))
     ranked = [_mail_candidate(r, table, verdicts, words, filters.folder) for r in rows]
     return _Found(ranked=ranked, sources=sources, notes=notes, not_searched=not_searched)
+
+
+async def _sender_addresses(
+    lookup: Lookup, filters: Filters, purpose: str, limit: int
+) -> list[str] | _Found:
+    """The sender filter's addresses, through the light path unless it's an address; or
+    the answer when a name is not one person (nothing, or the people to choose from)."""
+    if not filters.sender:
+        return []
+    if is_valid_address(filters.sender.strip()):
+        return [filters.sender.strip().lower()]
+    # A name narrows through the light path (§2.6). An ambiguous sender is answered
+    # with the people, so the next call can pass one address.
+    limit = min(limit, LIMIT_MAX)
+    light = await _people(lookup, filters.sender, limit, light=True)
+    people = _finish(lookup, "person", filters.sender, Filters(), limit, light)
+    if people.outcome == "nothing_found":
+        return _Found(sources=people.sources, notes={"sender_resolved": None})
+    chosen = people.proceed(purpose)
+    if chosen is None:
+        return _Found(ranked=people.candidates, sources=people.sources, kind="person")
+    return [chosen.item["address"]]
+
+
+def listing_query(selection: MailSelection, limit: int) -> dict:
+    """A listing's query (§4.3 filter mode): newest first, counted, and one row past
+    ``limit``, to tell where the next page starts."""
+    return {
+        "$filter": filter_query(selection),
+        "$orderby": "receivedDateTime desc",
+        "$select": MESSAGE_SELECT,
+        "$top": limit + 1,
+        "$count": "true",
+    }
+
+
+def next_page(shown: list[dict], beyond: dict | None, more: bool) -> datetime | None:
+    """The ``before`` that lists what comes after ``shown`` (newest first), or ``None``.
+
+    ``before`` is exclusive, so the last shown time is enough when the next row is
+    older. When the next row shares that second, or is not known, it is a second later:
+    the next page then shows those again rather than skip one.
+    """
+    if not more or not shown:
+        return None
+    last = parse_time(shown[-1].get("receivedDateTime"))
+    if last is None:
+        return None
+    following = parse_time(beyond.get("receivedDateTime")) if beyond else None
+    return last if following is not None and following < last else last + timedelta(seconds=1)
+
+
+async def _listed_mail(lookup: Lookup, filters: Filters, limit: int) -> _Found:
+    """The mail a filter selects in one folder, or in all mail, newest first (§4.3
+    filter mode): no words, so no ranking, no search caveats and no id translation."""
+    senders = await _sender_addresses(lookup, filters, "read", limit)
+    if isinstance(senders, _Found):
+        return senders
+    path = "/me/messages"
+    if filters.folder:
+        folder_id = await resolve_folder_id(lookup.sdk, filters.folder)
+        path = f"/me/mailFolders/{quote(folder_id, safe='')}/messages"
+    selection = MailSelection(
+        folder=filters.folder,
+        from_=senders,
+        newer_than=filters.after,
+        older_than=filters.before,
+        has_attachments=filters.has_file,
+        focused=filters.tab,
+    )
+    body = await lookup.get_with_sent_table(path, listing_query(selection, limit))
+    rows = [
+        r for r in body.get("value") or [] if isinstance(r, dict) and r.get("isDraft") is not True
+    ]
+    shown = rows[:limit]
+    more = len(rows) > limit or bool(body.get("@odata.nextLink"))
+    total, exact = len(shown) + (1 if more else 0), not more
+    count = body.get("@odata.count")
+    if isinstance(count, int) and not isinstance(count, bool) and count >= len(shown):
+        total, exact = count, True  # P-F1: exact
+    table = await lookup.sent_table()
+    verdicts = await _verdicts(lookup, _others(shown, table))
+    ranked = []
+    for at, row in enumerate(shown):
+        candidate = _mail_candidate(row, table, verdicts, "", filters.folder, search=False)
+        candidate.sort_key = (at,)  # Graph's order: newest first
+        ranked.append(candidate)
+    notes: dict = {
+        "selection": selection.echo(),
+        "sender_resolved": senders[0] if senders else None,
+        "listed": "newest first",
+    }
+    next_before = next_page(shown, rows[limit] if len(rows) > limit else None, more)
+    if next_before is not None:
+        notes["next_before"] = utc(next_before)
+    unchecked = sum(1 for c in ranked if c.check_missing)
+    if unchecked:
+        notes["senders_not_checked"] = unchecked
+    return _Found(
+        ranked=ranked,
+        sources=["mail"],
+        notes=notes,
+        listed="newest first",
+        total=total,
+        total_exact=exact,
+        next_before=next_before,
+    )
 
 
 def _from_owner(row: dict, table: SentTable) -> bool:
@@ -1787,9 +1918,10 @@ def _task_candidate(
 # ── Rules and folders ─────────────────────────────────────────────────────
 
 
-async def _rules(lookup: Lookup, words: str) -> _Found:
-    """Inbox rules, matched on their names. Some personal mailboxes refuse rules (403):
-    that is reported as not supported, not as a failure."""
+async def _rules(lookup: Lookup, words: str | None) -> _Found:
+    """Inbox rules, matched on their names, or every one in rule order when there are
+    no words. Some personal mailboxes refuse rules (403): that is reported as not
+    supported, not as a failure."""
     try:
         body = await lookup.graph.get("/me/mailFolders/inbox/messageRules", ids=False)
     except GraphAPIError as error:
@@ -1797,26 +1929,41 @@ async def _rules(lookup: Lookup, words: str) -> _Found:
             raise NotSupported(error) from None
         raise
     rows = [r for r in body.get("value") or [] if isinstance(r.get("id"), str)]
-    exact = [r for r in rows if r["id"] == words]
-    chosen = exact or [r for r in rows if label_score(words, r.get("displayName"))]
+    # Graph has not been seen to page rules; if it does, the rest is not claimed.
+    unread = ["rules after the first page"] if body.get("@odata.nextLink") else []
+    if words is None:
+        exact, chosen = [], rows
+    else:
+        exact = [r for r in rows if r["id"] == words]
+        chosen = exact or [r for r in rows if label_score(words, r.get("displayName"))]
     ranked = []
     for row in chosen:
-        score = 100 if exact else label_score(words, row.get("displayName"))
+        score = 0 if words is None else 100 if exact else label_score(words, row.get("displayName"))
         sequence = row.get("sequence")
+        sequence = (
+            sequence if isinstance(sequence, int) and not isinstance(sequence, bool) else None
+        )
         item = {
             "kind": "rule",
             "id": row["id"],
             "enabled": row.get("isEnabled") is True,
-            "sequence": sequence
-            if isinstance(sequence, int) and not isinstance(sequence, bool)
-            else None,
+            "sequence": sequence,
             "signals": {"score": score, "name_match": None, "saved_contact": False},
             "why": [],
             "warnings": [],
             "others_wrote": others_wrote(title=row.get("displayName")),
         }
-        ranked.append(Candidate(item=item, known=True, sort_key=(-score, row["id"])))
-    return _Found(ranked=ranked, exact=bool(exact), sources=["inbox rules"])
+        order = (math.inf if sequence is None else sequence,) if words is None else (-score,)
+        ranked.append(Candidate(item=item, known=True, sort_key=(*order, row["id"])))
+    if words is None:
+        return _Found(
+            ranked=ranked,
+            sources=["inbox rules"],
+            notes={"listed": "in rule order"},
+            not_searched=unread,
+            listed="in rule order",
+        )
+    return _Found(ranked=ranked, exact=bool(exact), sources=["inbox rules"], not_searched=unread)
 
 
 def _folder_item(folder_id: str, path: str, score: int) -> Candidate:

@@ -107,7 +107,7 @@ Reason / Warning
 | Tool kind | Values |
 | --- | --- |
 | Read: catch_up, open_loops, agenda, brief | `answered`; brief and open_loops can also return `candidates` when a person or meeting is ambiguous (§2.5). As built, also `incomplete`: a section was skipped for budget or time, or failed, so the answer is not the whole of it; `failed_sections` names which |
-| find | `exact`, `single`, `candidates`, `nothing_found`; and, as built, `incomplete`: the search ran out of requests or time, or a list it read was cut at its cap, and it matched nothing in what it read. `understood.not_searched` says what was left out. `nothing_found` is only for a finished search, and a capped search is never `single` |
+| find | `exact`, `single`, `candidates`, `nothing_found`; and, as built, `incomplete`: the search ran out of requests or time, or a list it read was cut at its cap, and it matched nothing in what it read. `understood.not_searched` says what was left out. `nothing_found` is only for a finished search, and a capped search is never `single`. As built (1.36.1), a listing (no words) answers `answered`, even when empty (§12.1) |
 | Private: compose, capture_task, follow_up, save_contact | `done`, `candidates` (a name was ambiguous: nothing written) |
 | Plan: schedule, change_meeting, clear_time, answer_invites, tidy, undo | `planned`, `blocked` (5.8), `candidates`, `nothing_to_do` |
 | send | `sent`, `scheduled` |
@@ -158,7 +158,7 @@ Text the agent supplied and the server echoes back sits under **`agent_wrote`**,
 | open_loops | `waiting_on_me` (25), `waiting_on_them` (25) |
 | agenda | `days` (1 item per day, ≤ 31 days; each day holds ≤ 30 events and its free blocks), `overlaps` (20), `invites` (20), `tasks_due` (30) |
 | brief | person: `who` (1), `recent` (10), `open_loops` (10), `upcoming` (10), `files` (10), `tasks` (10). Meeting: `meeting` (1), `attendees` (50), `recent` (10), `files` (10). Topic: `mail` (15), `events` (10), `files` (10), `tasks` (10) |
-| find | `matches` (`limit`, 1–10, default 5) |
+| find | `matches` (`limit`, 1–10, default 5; a listing 1–25, §12.1 as built 1.36.1) |
 | plan tools | `conflicts` (20) and `skipped` (50), next to `plan` |
 
 What goes in each read tool's sections, item by item, is defined on its page in §12.
@@ -1896,17 +1896,18 @@ Every page uses the same conventions:
 | Parameter | Type | Default | Applies to | Rules |
 | --- | --- | --- | --- | --- |
 | `kind` | `"person" \| "message" \| "thread" \| "file" \| "event" \| "task" \| "draft" \| "rule" \| "folder"` | required | all | |
-| `words` | str | required | all | 1–200 characters, no control characters; an exact id, address or Message-ID short-circuits (2.2) |
+| `words` | str | — (a listing, as built 1.36.1) | all | 1–200 characters, no control characters; an exact id, address or Message-ID short-circuits (2.2). Left out or blank: a listing, kind message or rule only (below) |
 | `sender` | str | — | message, thread, file | a person reference, through the light path (2.6) unless it's an exact address |
 | `after`, `before` | str | — | message, thread, file, draft | instants (§3) |
 | `window` | str | event: now−30d/now+180d; task: any due date | event, task | a window (§3), at most 400 days |
 | `has_file` | bool | — | message, thread | |
 | `folder` | str | all mail | message, thread, file | a folder reference |
 | `task_list` | str | all lists except `flaggedEmails` | task | |
-| `limit` | int | 5 | all | 1–10 |
+| `tab` | `"focused" \| "other"` | — | message | as built 1.36.1: the Inbox's Focused or Other mail (§4.1 `focused`); folder left out or `inbox` |
+| `limit` | int | 5 | all | 1–10; a listing 1–25 |
 
 **Output:**
-- `outcome`: `exact`, `single`, `candidates` or `nothing_found`.
+- `outcome`: `exact`, `single`, `candidates` or `nothing_found`; a listing `answered` (below).
 - One section, `matches`, of Candidates (2.4).
 - `understood`: kind, words, the resolved filters, and the queries sent.
 
@@ -1930,6 +1931,39 @@ Maximum **23**, under a ceiling of 30. As built since step 7a step 0, a mail sea
 **Docstring** (at most 450 characters): what each kind finds; that words are names or search words, never roles; that a single match is acted on only when it's an exact id or address or someone you've written to, and otherwise candidates come back.
 
 **Tests:** as §2.8, plus the argument matrix and the per-kind worst cases.
+
+**As built (1.36.1): a listing, with no words.** In the 7a eval (B078, B106, H029, H030), agents asked find for what is in a folder: `words=""` with limits of 25 or 50, for Junk, the Inbox, all mail before a date, every rule. Every such call was refused, and in H030 ("my Other inbox") the agents spent up to 14 searches for "example" or "the", a day at a time, to list the Other mail that catch_up only counts.
+- **`words` is optional.** Left out, or blank, find lists instead of searching: `kind="message"`, the mail a filter selects in `folder` (all mail without one); `kind="rule"`, every Inbox rule. Any other kind without words is refused, naming the two.
+- **Filter mode (§4.3), one `$filter`:**
+  - date clauses first, with the floor when nothing bounds the start (InefficientFilter);
+  - then `isDraft eq false`: a draft is not a message, and left out by the filter it is left out of the count too;
+  - then `from` (a name goes through the light path, as for a search), `hasAttachments` and `inferenceClassification`.
+  - `$orderby=receivedDateTime desc`, `$count=true`, `$top` = `limit` + 1. The list and the sent table share one `$batch` (1.8).
+  - No `$search`: no id translation, no `search_match` reason, no `search_ranked` or `index_lag_possible` warning.
+- **Cap 25** (`LIST_MAX`); the default stays 5. 25 messages with every free-text field at its cap (1.3) and Outlook.com-length ids fit the 24,000-character cap untrimmed (`test_a_full_listing_of_long_messages_fits_the_size_cap`). On the eval mailbox a message item is 650–850 characters, so 25 make about 18,000. A search stays at 1–10; its refusal says a listing takes 25.
+- **Order:** newest first by received time, in Graph's order; rules by `sequence`. Nothing is ranked: a listing answers what is there.
+- **Outcome `answered`**, as the read tools answer, even when the listing is empty. It is `incomplete` when the listing did not finish. A sender's name that is not one person answers as a search does: `candidates` (the people) or `nothing_found`. A listing is never `candidates`: the instructions' bullet ("call again only with a candidate offered in `next`; if none is, ask the user") would stop an agent from reading it.
+- **Total:** `@odata.count`, exact (P-F1). Without it, the shown count plus one, shown as "N+", with `total_exact` false.
+- **Paging: `before`, no cursor.** find has no cursor (§7 is catch_up's), and a new argument costs every turn. The next page is the same call with `before`, an instant find already takes.
+  - `understood.next_before` holds it, and the coverage line names it.
+  - `before` is exclusive. So it is the last shown message's time when the next one is older.
+  - When the next one shares that second, it is a second later: the next page repeats those rather than skip one.
+  - When the size cap trims a listing, it moves to a second past the newest message left out.
+- **`tab`** (`focused` or `other`, kind message): the Inbox's Focused or Other mail, §4.1's `focused`. With no folder it is the Inbox; another folder is refused. A listing sends it as the `inferenceClassification` clause. With words it is checked on what the search returned, like the sender and the dates: KQL can't name it.
+- **The coverage line:**
+  - Read clause: "Listed mail in that folder, newest first." Also "mail in every folder", "the Inbox's Other mail" or "every Inbox rule".
+  - Past the cap: "Shown in part: matches lists 25 of 143 (call again with before=…)". When `limit` is lower, "raise limit, up to 25, or" comes first.
+  - Empty: "Complete: nothing is there." With any filter, "… that fits"; for rules, "there are no Inbox rules".
+  - Unfinished: "call again".
+  - `senders_not_checked` counts shown messages whose sender check was due and missing (Partial).
+  - Built from fixed words and the server's own UTC time.
+- **Rules:** a rules reply with a nextLink is not claimed whole ("only the first page of rules was read"), with words or without.
+- **Counted requests, worst case:** a folder path (2), a sender's name (the light path, 6), the list (1), and header reads where a list lacks headers (5): 14. A folder by name is typically 3: the folder lookup, then the list and the sent table in one batch.
+- **Docstring:** 353 characters; the 13 tools' surface is unchanged at 2,289 proxy tokens. To make room, the first line's list of kinds went (the `kind` enum lists them), as did "else ranked `candidates`" (the instructions' candidates bullet says it), the window examples (the instructions give the grammar) and "sender, after, before and folder narrow mail" (a refusal names the kinds an argument applies to). The instructions are unchanged.
+- **Live guards** (read-only, `tests/test_live_intent_queries.py`):
+  - the listing's `$filter` with `$count` and `$orderby` desc, in the Inbox and over all mail;
+  - both date bounds, each tab, and the `from` and `hasAttachments` clauses;
+  - find end to end through the batch: the batched `$count` and a next page that skips nothing.
 
 ### 12.2 `outlook_catch_up`
 

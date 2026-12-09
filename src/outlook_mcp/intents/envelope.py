@@ -41,9 +41,12 @@ _UNCAPPED_KEYS = ("plan", "receipt", "cursor", "coverage")
 # `nothing_found`, which only a finished search may say (review S4).
 # The read tools answer `answered`, and `incomplete` when a section was skipped for
 # budget or time, or failed: the same deviation, so an answer that could not finish
-# never reads as an empty one.
+# never reads as an empty one. find answers `answered` too when it lists (no words,
+# 1.36.1): what is there, not candidates to choose from.
 OUTCOMES = {
-    "outlook_find": frozenset({"exact", "single", "candidates", "nothing_found", "incomplete"}),
+    "outlook_find": frozenset(
+        {"exact", "single", "candidates", "nothing_found", "incomplete", "answered"}
+    ),
     "outlook_agenda": frozenset({"answered", "incomplete"}),
     "outlook_open_loops": frozenset({"answered", "incomplete", "candidates"}),
     "outlook_catch_up": frozenset({"answered", "incomplete"}),

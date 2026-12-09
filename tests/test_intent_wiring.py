@@ -173,10 +173,13 @@ def test_the_advertised_tool(processes):
         "has_file",
         "folder",
         "task_list",
+        "tab",
         "limit",
     }
     assert properties["kind"]["enum"] == list(intent_find.KINDS)
-    assert set(find["inputSchema"]["required"]) == {"kind", "words"}
+    assert properties["tab"]["enum"] == ["focused", "other"]
+    # No words lists mail or rules (1.36.1), so only the kind is required.
+    assert set(find["inputSchema"]["required"]) == {"kind"}
     assert len(find["description"]) <= 450
 
 

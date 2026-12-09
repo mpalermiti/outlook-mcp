@@ -12,8 +12,9 @@ roughly is checked again on what comes back (``matches_locally``):
 - the sender and attachments: applied locally too, so a search Graph evaluates
   loosely cannot return mail the selection excludes.
 
-The filter and scan modes, for selections without words, arrive with the first
-tool that needs them (``tidy``).
+Without words it is a listing (``find``, 1.36.1): filter mode, one ``$filter``
+(``filter_query``), newest first and counted. ``tidy`` builds its own filter and
+scan listings.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from outlook_mcp.intents.people import parse_time, sender_of
+from outlook_mcp.tools.mail_read import RECEIVED_FLOOR, VALID_CLASSIFICATIONS
 from outlook_mcp.validation import sanitize_kql, validate_email
 
 # KQL's operators are uppercase words; lowercase "and" and "or" are ordinary words.
@@ -61,20 +63,22 @@ class MailSelection:
     newer_than: datetime | None = None  # receivedDateTime ≥
     older_than: datetime | None = None  # receivedDateTime <
     has_attachments: bool | None = None
+    focused: str | None = None  # the Inbox's "focused" or "other" mail (§4.1)
 
     def echo(self) -> dict:
         """``understood.selection``: the normalized selection, its mode and the query sent."""
         from outlook_mcp.intents.envelope import utc
 
         return {
-            "mode": "search",
+            "mode": "search" if self.words else "filter",
             "words": self.words,
             "folder": self.folder,
             "from": list(self.from_),
             "newer_than": utc(self.newer_than) if self.newer_than else None,
             "older_than": utc(self.older_than) if self.older_than else None,
             "has_attachments": self.has_attachments,
-            "query": search_kql(self),
+            "focused": self.focused,
+            "query": search_kql(self) if self.words else filter_query(self),
         }
 
 
@@ -92,6 +96,38 @@ def search_kql(selection: MailSelection) -> str:
             "brackets and the KQL operators AND, OR, NOT and NEAR are taken out."
         )
     return '"' + " ".join([words, *_field_parts(selection)]) + '"'
+
+
+def filter_query(selection: MailSelection) -> str:
+    """The ``$filter`` for a selection without words (§4.2): a listing, newest first.
+
+    Date clauses first, the floor when nothing bounds the start (InefficientFilter:
+    the ``$orderby`` property leads), then the rest. ``isDraft eq false`` always: a
+    draft is not a message anyone sent (``find(kind="draft")`` finds drafts), and left
+    out by the filter it is left out of the count too.
+    """
+    from outlook_mcp.intents.envelope import utc
+
+    if selection.words:
+        raise ValueError("A selection with words is a search.")
+    start = utc(selection.newer_than) if selection.newer_than else RECEIVED_FLOOR
+    clauses = [f"receivedDateTime ge {start}"]
+    if selection.older_than is not None:
+        clauses.append(f"receivedDateTime lt {utc(selection.older_than)}")
+    clauses.append("isDraft eq false")
+    senders = [validate_email(a).replace("'", "''") for a in selection.from_]
+    if len(senders) == 1:
+        clauses.append(f"from/emailAddress/address eq '{senders[0]}'")
+    elif senders:
+        terms = " or ".join(f"from/emailAddress/address eq '{a}'" for a in senders)
+        clauses.append(f"({terms})")
+    if selection.has_attachments is not None:
+        clauses.append(f"hasAttachments eq {'true' if selection.has_attachments else 'false'}")
+    if selection.focused is not None:
+        if selection.focused not in VALID_CLASSIFICATIONS:
+            raise ValueError("focused must be 'focused' or 'other'.")
+        clauses.append(f"inferenceClassification eq '{selection.focused}'")
+    return " and ".join(clauses)
 
 
 def _field_parts(selection: MailSelection) -> list[str]:
@@ -136,4 +172,6 @@ def matches_locally(row: dict, selection: MailSelection) -> bool:
     if selection.has_attachments is not None:
         if bool(row.get("hasAttachments")) is not selection.has_attachments:
             return False
+    if selection.focused is not None and row.get("inferenceClassification") != selection.focused:
+        return False  # KQL can't name the tab: a search checks it here (§4.2)
     return True

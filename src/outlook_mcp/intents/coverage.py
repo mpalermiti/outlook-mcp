@@ -44,9 +44,11 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 
 from outlook_mcp.intents.envelope import cut
+from outlook_mcp.intents.resolver import LIST_MAX
 
 COVERAGE_MAX = 600
 
+LIST_RULES = "outlook_list_rules"
 READ_MESSAGES = "outlook_read_messages"
 READ_MESSAGE = "outlook_read_message"
 LIST_INBOX = "outlook_list_inbox"
@@ -695,6 +697,8 @@ def find(
             f"the sender {who}, so no mail was searched (pass the sender's address, or one "
             "offered in `next`)"
         )
+    elif u.get("listed"):
+        return _find_listing(env, loaded, facts)
     elif kind == "person":
         facts.reads.append((", ".join(list(sources) or ["sent mail"]), ("matches",)))
         if "received mail" not in sources and env["outcome"] != "exact":
@@ -746,3 +750,49 @@ def find(
     body = _bodies(env, loaded) if kind in ("message", "thread") else ""
     facts.after = " ".join(p for p in (facts.after, body) if p)
     return _compose(env, facts)
+
+
+# What a listing (no words, 1.36.1) narrows by: any of these makes an empty one
+# "nothing that fits" rather than "nothing there".
+_NARROWED = ("sender", "after", "before", "has_file", "tab")
+
+
+def _find_listing(env: dict, loaded: Collection[str], facts: Facts) -> str:
+    """A listing's line: what it listed, in what order, and the `before` (or the higher
+    limit) that lists the rest. The `before` is the server's own UTC time."""
+    u = env["understood"]
+    filters = u.get("filters") or {}
+    facts.lead = "Listed"
+    facts.retry = "call again"
+    facts.cuts = {**_common_cuts(loaded), **facts.cuts}
+    if u.get("kind") == "rule":
+        facts.reads.append(("every Inbox rule", ("matches",)))
+        facts.whole = "Complete: there are no Inbox rules." if _none(env) else facts.whole
+        more = _tool(loaded, LIST_RULES, f"{LIST_RULES} lists them all") or NO_ROUTE
+    else:
+        if filters.get("tab"):
+            where = f"the Inbox's {'Other' if filters['tab'] == 'other' else 'Focused'} mail"
+        else:
+            where = "mail in that folder" if filters.get("folder") else "mail in every folder"
+        facts.reads.append((f"{where}, newest first", ("matches",)))
+        if _none(env):
+            narrowed = any(filters.get(k) is not None for k in _NARROWED)
+            facts.whole = f"Complete: nothing is there{' that fits' if narrowed else ''}."
+        before = u.get("next_before")
+        more = f"call again with before={before}" if before else NO_ROUTE
+        facts.trimmed = more
+        facts.after = _bodies(env, loaded)
+    if u.get("not_searched") and env["sections"][0]["status"] == "ok":
+        facts.bounds.append("only the first page of rules was read")
+    limit = u.get("limit")
+    raise_limit = f"raise limit, up to {LIST_MAX}"
+    facts.rest = {"matches": more if limit == LIST_MAX else f"{raise_limit}, or {more}"}
+    if more == NO_ROUTE and limit != LIST_MAX:
+        facts.rest = {"matches": raise_limit}
+    return _compose(env, facts)
+
+
+def _none(env: dict) -> bool:
+    """A finished listing that holds nothing."""
+    first = env["sections"][0]
+    return first["status"] == "ok" and first.get("total") == 0
