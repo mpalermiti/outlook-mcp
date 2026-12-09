@@ -10,7 +10,7 @@ Changelog: 2026-12-08, step 7b's step 0.
 - Revised after the review of #309 (1 blocker, 11 should-fix):
   - send claims a draft in process and reads it again after its marker, and sends only a draft compose made;
   - the act tools refuse an unbuilt plan type at carry-out too;
-  - one definition of a stranger;
+  - one act-side test for a stranger;
   - clear_time shows each meeting's new time and keeps to working hours;
   - answer_invites' series, `skipped` cap and calendar are set;
   - a lookalike is named with what it looks like;
@@ -487,9 +487,9 @@ Known names, addresses and domains come from the sent table (letters only, 2.2).
 | `idn_domain` | any label starts with `xn--`. A raw non-ASCII domain can't pass `validate_email`; that case is `invalid_address` |
 | `invalid_address` | the address fails `validate_email`. It appears only as `others_wrote.address_text` and can never be acted on |
 | `first_time` | the address has no written_to hit by scan or search. Set on compose recipients, plan attendees and person candidates |
-| `stranger_invite` | the user doesn't organize the event, and its organizer is a **stranger** (below). Until 7b step 0 the response also had to be `none` or `notResponded`; it no longer matters |
+| `stranger_invite` | not organizer; the organizer isn't written_to (sent letters only: **contacts don't count**, 2.2); the response is `none` or `notResponded`. As built, also `organizer`: a received meeting naming the user as organizer reads that response (P-SI1 (b); `reading.py`, `resolver.py`). This read-side warning is unchanged by 7b: an accepted meeting from someone never written to carries no blocking warning in agenda, brief or find |
 
-**Who is a stranger: one definition** (7b step 0; review of #309, S3). Every tool that asks uses this, with this source of truth:
+**The act tools' stranger test** (7b step 0; review of #309, S3 and R2-2). It is stated apart from the `stranger_invite` warning above, which keeps its shipped definition, so no read tool's answer changes. answer_invites, clear_time and change_meeting apply it to the organizer of every invitation they would answer, whatever its response. The skip reason or refusal they give for it is `stranger_invite`. The test and its source of truth:
 - **The test:** the organizer's address, as the event gives it, is matched in full, casefolded, against the letters in Sent Items: the sent table (Q1) and Q7's exact-address check.
 - **A stranger** is an address with no letter.
 - **What never counts:**
@@ -497,9 +497,9 @@ Known names, addresses and domains come from the sent table (letters only, 2.2).
   - a saved contact (2.2, D4);
   - a meeting response or request: the sent table drops them (2.6);
   - the invitation's own word.
-- **The answer doesn't matter:** an invitation already accepted from a stranger is still a stranger's, so answer_invites and clear_time never send it a decline either.
+- **The answer doesn't matter here:** an invitation already accepted from a stranger is still a stranger's to the act tools, so answer_invites and clear_time never send it a decline either. That is the one difference from the read-side warning, which looks only at open invitations.
 - **Past the Q7 reads** a call can make, an organizer the sent table doesn't hold is a stranger: fails closed.
-- **What changes:** catch_up's `invites` section lists only unanswered invitations anyway, and the resolver's known test for events (2.2) is the same test, so no read tool's answer changes. The code follows in 7b-2 step 3, where the act tools first rely on it.
+- **Where it lives:** in the act tools' planning (7b-2 steps 3 and 4), not in `reading.py` or the resolver. The read tools, and their pinned tests, don't change.
 
 **What it guarantees, and what it doesn't.** The organizer's address comes from the invitation itself (its ICS), not from whoever sent it. So an invitation that names someone the person writes to as its organizer passes the test.
 - **Guaranteed:** an answer goes to that named organizer, never to the sender. No response, decline or note ever goes to an address the person hasn't written to, and an offline test pins that (§12.10).
@@ -1577,7 +1577,7 @@ There is nothing else: no addresses, no subject, no hash. `outlook_compose` retu
 - a copy of a compose draft: a copy has another id, which is why the seal covers the id rather than being a constant;
 - a draft compose made before the server restarted, since a restart draws a new key, as for receipts (D9).
 
-The refusal points to the classic tools. The seal is a marker of where the draft came from, not a secret: code in the server process could make one (§5.5). **Sending any draft in Drafts** is a possible later extension. It needs the owner's OK, and is not specified here (§18).
+The refusal points to compose, never to a classic send, which has no summary check (review R2-1). The seal is a marker of where the draft came from, not a secret: code in the server process could make one (§5.5). **Sending any draft in Drafts** is a possible later extension. It needs the owner's OK, and is not specified here (§18).
 
 **The summary** (`send_summary`, a pure function of what step 3 reads). The §5.1 rules hold, at the schedule and undo width: at most 10 lines of 62 columns (`says.PROMPT_WIDTH`). Every line starts with a Latin letter. Other people's words appear only in a line's one «…» slot, and server text after a slot starts with a Latin letter. Addresses are shown, never display names: an address is what mail goes to, and a name is someone else's text.
 
@@ -1637,7 +1637,7 @@ The refusal points to the classic tools. The seal is a marker of where the draft
 | Finding | Code |
 | --- | --- |
 | 404; `isDraft` false; or the draft is not in Drafts (`parentFolderId` ≠ Drafts' id). An undo of compose moves the draft to Deleted Items, where it is still a draft (§6.2), and it must not be sent from there (**decided in step 0**) | `not_a_draft` |
-| No `IntentCompose` seal that verifies for this account and this id (review S1) | `not_composed` (**decided in step 0**, a new code): "This draft wasn't made by outlook_compose in this run of the server, so outlook_send can't vouch for its summary. Nothing was sent." / "Send it with outlook_send_draft where the classic tools are loaded, or the person sends it from Outlook." |
+| No `IntentCompose` seal that verifies for this account and this id (review S1) | `not_composed` (**decided in step 0**, a new code): "This draft wasn't made by outlook_compose in this run of the server (a restart is the usual reason), so outlook_send can't vouch for its summary. Nothing was sent." / "Make the draft again with outlook_compose and show the person its summary, or the person sends this one from Outlook." (review R2-1: never the classic `outlook_send_draft`, which would go around the summary check) |
 | `IntentSend` is already set, or the draft is claimed (step 2) | `send_in_progress`: "This draft is already being sent, or an earlier send ended with an unknown outcome. Check Sent Items before trying again. If it is stuck, the person sends or deletes it in Outlook." |
 | No recipient; an address that fails `validate_email` (`invalid_address`: never acted on, §2.5); or a send time less than a minute away or past. With a past time, Exchange would send at once what the person approved for later | `not_sendable` (**decided in step 0**, a new code), naming which: "Nothing was sent." |
 | The summary would pass 10 lines; an address or a lookalike's line is wider than its line; or the files don't fit one page of 50 | `send_unshowable` (**decided in step 0**, a new code): "This draft can't be shown whole in one approval: <why>. Nothing was sent." / "Make a new draft with fewer recipients (outlook_compose), or the person sends this one from Outlook." (review S11) |
@@ -1955,7 +1955,7 @@ The repo's rules hold. Errors are `OutlookMCPError` subclasses, and `__str__` ca
 | | `receipt_unverified` | the receipt's seal doesn't verify (6.1) | "This receipt can't be verified. Nothing was planned. Either the server has restarted since it made the receipt (undo works only until the server restarts), or the receipt was changed." / "Tell the person; the changes it lists can still be reversed by hand." |
 | | `plan_needs_setting` (7b step 0) | `outlook_carry_out_far_reaching`: the plan needs a setting that is off now (`mailbox_settings_write`, for a rule; §12.8) | "Carrying out this plan needs the <setting> setting, which is off. Nothing was done." / `LEAVE_SETTINGS_TO_THE_USER` |
 | | `plan_not_built` (7b step 0; review of #309, S2) | an act tool is given a stored plan whose type this version can't carry out on that tool's route (`plans.BUILT`, §12.8). Checked before any request; a plan tool never stores one | "This version can't carry out a <type> plan that <effect>. Nothing was done." / "It needs a later version of the server." |
-| `SendMismatchError` | `send_mismatch`, `not_a_draft`, `send_in_progress`; and from 7b step 0, `not_composed`, `not_sendable` and `send_unshowable` | §9.3 | as in 9.3. `send_mismatch` names which parts of the draft differ and never gives the lines as they are now (review S10); `not_composed` points to the classic tools |
+| `SendMismatchError` | `send_mismatch`, `not_a_draft`, `send_in_progress`; and from 7b step 0, `not_composed`, `not_sendable` and `send_unshowable` | §9.3 | as in 9.3. `send_mismatch` names which parts of the draft differ and never gives the lines as they are now (review S10); `not_composed` points to compose again, or to the person sending it from Outlook, never to a classic send |
 | `NoMatchError` | `no_match` | nothing matched for an `act` tool, or a read tool other than find | "Nothing matched <kind> '<words, sanitized>' (searched: <sources>)." / "Pass an exact address or id, or different words." |
 
 A blocked plan is never stored, so no act call can find it (5.8).
@@ -2512,7 +2512,7 @@ The pages below come before any 7b build step (§18). Each is a contract to buil
   - An event's **existing participants** who are told of a change, a cancellation or an answer are counted ("emailing 7 people"). A count is of distinct addresses, casefolded, without the user's own. How many of them the person hasn't written to goes in `understood.new_to_you`: the summary hasn't the columns. Organizers of invitations are named as room allows. The approval concerns their meeting, and they already know the person. Mail to someone who isn't already in it is where injected instructions would send content.
   - An address carries "(first time)" when the sent table and Q7 show no letter to it, or "(lookalike)" for §2.5's `lookalike_address`, `lookalike_domain` or `idn_domain`. "(lookalike)" wins, since a lookalike is always first time too. That is checked for up to five unknown addresses, in sorted order, with the same reads everywhere. Past five, an address not in the sent table counts as first time: the warning over-reports, never under-reports.
   - **A lookalike is named with what it looks like** (review S6). It gets two lines: "Lookalike: <address>", then the line §9.3 gives for its highest warning ("It looks like <known address>, which you write to", then the domain and punycode forms). That holds for send's recipients, schedule's invitees and change_meeting's added people alike. A plan whose lookalike lines don't fit is refused.
-- **Strangers** are §2.5's, one definition everywhere, already-answered invitations included (review S3).
+- **Strangers** are those of §2.5's act-side test, one test for every 7b tool that answers an invitation, already-answered invitations included (review S3). The read-side `stranger_invite` warning keeps its shipped definition (R2-2).
 - **"Can't be undone"** opens the line of every effect that undo can't reverse (§5.1): a send, an invitation, a response, a proposal, a cancellation, a hard delete, a series ended. In 7b these are often line 1.
 - **Plans never gate** (§9.1); the act tools gate before any request (§5.10 step 3).
 
@@ -2656,7 +2656,7 @@ The pages below come before any 7b build step (§18). Each is a contract to buil
 
 An event read without an `attendees` list counts as having attendees (7a nit 7).
 
-**A stranger's invitation** (§2.5's one definition: the organizer's full address has no letter in Sent Items, whatever the invitation was answered before) is answered only with `tell_organizer: false` (**decided in step 0**). Otherwise it is refused: "You haven't written to this organizer: answering tells them this address reads its mail. Answer without telling them (tell_organizer: false), or in Outlook." This holds the 7b plan's rule that no outward action answers a stranger's invitation. answer_invites and clear_time skip such invitations altogether.
+**A stranger's invitation** (§2.5's act-side test: the organizer's full address has no letter in Sent Items, whatever the invitation was answered before) is answered only with `tell_organizer: false` (**decided in step 0**). Otherwise it is refused: "You haven't written to this organizer: answering tells them this address reads its mail. Answer without telling them (tell_organizer: false), or in Outlook." This holds the 7b plan's rule that no outward action answers a stranger's invitation. answer_invites and clear_time skip such invitations altogether.
 
 **Proposals:** with `allowNewTimeProposals` false, `propose_time` is planned as `decline` with the note, and the warning `no_new_time_proposals` (§5.4, **[doc E1]**).
 
@@ -2745,22 +2745,24 @@ An event read without an `attendees` list counts as having attendees (7a nit 7).
   - An unanswered occurrence of a series that is otherwise answered is an exception, and is answered alone.
   - With `event_ids`, an occurrence's id answers that occurrence, and a master's id the whole series.
 - **`event_ids`** reads each event in one `$batch`, with `$expand=calendar($select=id)`, and the primary calendar's id once (`GET /me/calendar?$select=id`).
+  - That `$expand` on an event read is unproven on Outlook.com, so it gets a read-only live guard (`live` tier) in step 4 (review nit).
+  - An event whose calendar can't be read is skipped `not_your_calendar`: fails closed.
 - **Whose calendar** (**decided in step 0**; review S5): only the primary calendar, where invitations land. An event elsewhere (a shared or secondary calendar) is skipped, `not_your_calendar` (a new reason).
   - So every planned item has `own_calendar: true`: the default calendar is the user's own by schedule's rule (§5.4), and no owner read is needed.
   - `needs` then adds no "someone else's calendar" need.
 - **Left out, into `skipped`:**
-  - a stranger's invitation, by §2.5's one definition (the organizer's full address has no letter in Sent Items; never a name or a contact), always, whatever `tell_organizer` says and whatever it was answered before (`stranger_invite`);
+  - a stranger's invitation, by §2.5's act-side test (the organizer's full address has no letter in Sent Items; never a name or a contact), always, whatever `tell_organizer` says and whatever it was answered before (`stranger_invite`);
   - an organizer with a blocking warning (§2.5), under that warning's code;
   - an invitation already answered as planned (`already_so`);
   - one the user organizes (`yours`, a new reason);
   - on another calendar (`not_your_calendar`);
-  - with `unless_clash`, one that overlaps an event the user is busy with (`clash`; the item's `clashes_with` lists them). Such an event shows busy, away or working elsewhere, or shows tentative and is not itself an unanswered invitation (**decided in step 0**; review nit). So the tentative block Outlook places for the invitation itself is never a clash, and two unanswered invitations never skip each other;
+  - with `unless_clash`, one that overlaps an event the user is busy with (`clash`; the item's `clashes_with` lists them). Such an event shows busy, away or working elsewhere, or shows tentative and is not itself an unanswered invitation (**decided in step 0**; review nit). So the tentative block Outlook places for the invitation itself is never a clash. Planned invitations are also tested **against each other**, in start order: one that overlaps an invitation already kept is skipped `clash`, so two invitations for the same hour are never both accepted (review R2-4);
   - past the first 20, earliest first, `over_cap`.
 - **`skipped` holds at most 50** (review S5; `validate_plan` refuses more).
   - It lists the first 50 left out, in start order.
   - `understood.left_out` counts every one by reason, as undo's `not_undone` does, so two pages with 60 strangers still make a plan.
 - `yours` and `not_your_calendar` join `shapes.SKIPPED_REASONS` in step 4, with clear_time's.
-- **Who counts as known:** §2.5's one definition. The sent table, and Q7 for up to five organizers it doesn't hold, in sorted order. Past five, an organizer the table doesn't hold is a stranger: fails closed.
+- **Who counts as known:** §2.5's act-side test. The sent table, and Q7 for up to five organizers it doesn't hold, in sorted order. Past five, an organizer the table doesn't hold is a stranger: fails closed.
 
 **The plan:** §5.4's answer_invites item, which gains **`notify`** (**decided in step 0**): `[organizer]` when `send_response` is true, otherwise `[]`. That is the field `route` reads, and from 7b step 0 `needs` reads it too (§16, the nit of #295's review). Every item has the same `answer` and `send_response`.
 
@@ -2773,7 +2775,7 @@ An event read without an `attendees` list counts as having attendees (7a nit 7).
 4. "Between Mon 8 Dec and Fri 19 Dec 2026" (local dates), ending ", and later" when a series it answers goes on past the last date shown (review S5).
 5. "Includes 1 series: every occurrence is answered", when an item is a series master.
 6. "Note: «…»".
-7. What was left out, in fixed short words and a fixed order, packed into at most two lines ("Left out: …", then "Also left out: …"). The words are "3 from strangers", "1 flagged" (a blocking warning), "2 already answered", "1 yours", "1 on other calendars", "2 clashing" and "30 past 20". When they don't fit, one line takes their place: "Left out: 35 invitations, listed in the answer" (review S5). A long list of what was left out never refuses a plan.
+7. What was left out, in fixed short words and a fixed order, packed into at most two lines ("Left out: …", then "Also left out: …"). The words are "3 from strangers", "1 with a warning" (a blocking warning), "2 already answered", "1 yours", "1 on other calendars", "2 clashing" and "30 past 20". When they don't fit, one line takes their place: "Left out: 35 invitations, listed in the answer" (review S5). A long list of what was left out never refuses a plan.
 
 **Line budget:** 1 + 1 + organizers + 1 + 1 + 1 + left out 2 = 7 + organizers, so the organizers get 3 lines, the last ending "And N more organizers" when needed. That fits 10.
 
@@ -2799,7 +2801,8 @@ With `unless_clash` and `event_ids`, the invitations must lie within 31 days of 
 - the guarantee of §2.5: on a fixture where an invitation's organizer is an address the person writes to and its sender another, the answer's only recipient is that organizer, and an invitation whose organizer is unknown gets no answer at all;
 - a series: occurrences collapse to one master item, an exception is answered alone, and the dates line ends ", and later";
 - 60 strangers: `skipped` holds 50, `understood.left_out` counts 60, and the plan is made;
-- an event on another calendar is skipped; `unless_clash` ignores the invitation's own block and other unanswered invitations, and is refused with `decline`;
+- an event on another calendar, or one whose calendar can't be read, is skipped;
+- `unless_clash` ignores the invitation's own block, skips the later of two planned invitations that overlap each other, and is refused with `decline`;
 - the "Left out" fallback line;
 - an organizer past the five Q7 checks, not in the sent table, skipped as a stranger;
 - the cap;
@@ -2834,7 +2837,7 @@ With `unless_clash` and `event_ids`, the invitations must lie within 31 days of 
 Declining never cancels a meeting the user organizes: that is a heavier act, and takes `how: "cancel"`.
 
 **Also into `skipped`:**
-- a stranger's invitation, by §2.5's one definition, always, whatever it was answered before (`stranger_invite`), as answer_invites does;
+- a stranger's invitation, by §2.5's act-side test, always, whatever it was answered before (`stranger_invite`), as answer_invites does;
 - an organizer with a blocking warning;
 - an all-day event (`all_day`): times stay out;
 - past the first 20 in start order, `over_cap`;
@@ -2869,7 +2872,7 @@ Then:
   - Then "Within your working hours; others' time not known";
 - "Times in America/Los_Angeles";
 - "Note: «…»";
-- what was left out, in fixed short words packed into at most two lines ("Left out: 2 yours, 1 all day, 1 from strangers", then "Also left out: …"). The words are "N yours", "N not yours", "N all day", "N from strangers", "N flagged", "N already so", "N with no free slot" and "N past 20". When they don't fit, one line takes their place: "Left out: 9 events, listed in the answer". A long list of what was left out never refuses a plan.
+- what was left out, in fixed short words packed into at most two lines ("Left out: 2 yours, 1 all day, 1 from strangers", then "Also left out: …"). The words are "N yours", "N not yours", "N all day", "N from strangers", "N with a warning", "N already so", "N with no free slot" and "N past 20". When they don't fit, one line takes their place: "Left out: 9 events, listed in the answer". A long list of what was left out never refuses a plan.
 
 **Line budget:**
 - `cancel`: at most 4 effect lines (cancel, delete, decline, told), window 1, zone 1, note 1, left out 2 = 9.
@@ -2931,14 +2934,17 @@ To carry out, 2 × events + 2, plus 2 for a move's view (§12.8). Working hours 
 - **Read receipts** (**decided in step 0**; revised after the review of #309, S7; tidy's S5). A rule that marks new mail read, or deletes it unread, could answer read-receipt requests on every message it touches, from then on.
   - **The setting it depends on.** Outlook.com answers receipt requests by a per-account setting: Settings, Mail, Message handling, Read receipts, with three choices (ask, always send a response, never send a response). The check that clears such rules must run with the main test account set to **always send a response**, the one setting under which a rule would do harm.
   - **Who sets it.** Graph has no API for that setting, so no live probe can set it, and none tries to. A person sets it by hand in Outlook on the web before the run, and sets it back after. Each change counts as a write on the test account's day.
-  - **The check** (step 2, `live_send`). The pair sends four messages, each asking for a read receipt:
+  - **The check** (step 2, `live_send`). The pair sends five messages, each asking for a read receipt:
     1. one a **mark-read rule** matches (by a header, `X-Intent-Probe-Read`);
     2. one a **delete rule** matches (`X-Intent-Probe-Delete`);
     3. one the main account marks read through Graph;
-    4. one it deletes unread through Graph.
+    4. one it deletes unread through Graph;
+    5. **the positive control** (**decided in step 0**; review R2-3): one the same person opens by hand in Outlook on the web, with the setting on. A receipt **must** arrive for it.
 
-    The two rules settle P-RL1 at the same time: each matches only its own message. Then the pair's inbox is counted. No receipt arriving means none of the four paths answers one.
-  - **Sends:** 4 from the pair, and up to 4 receipts the main account may send by itself. That is 8 budgeted, where the 7b plan had 4 (§14).
+    The two rules settle P-RL1 at the same time: each matches only its own message. Then the pair's inbox is counted.
+    - The control's receipt arriving shows the setting took and the pair's messages asked properly. Only then does no receipt for messages 1 to 4 mean none of those paths answers one.
+    - Without the control's receipt **the run is void**: it clears nothing, and the rules stay refused.
+  - **Sends:** 5 from the pair, and up to 5 receipts from the main account (the control's, and any the other four paths send by themselves). That is **10** budgeted, where the 7b plan had 4 (§14). That is a whole day's cap on its own, so step 2's live run takes a day of its own.
   - **Until it passes** with that setting, `mark_read` and `delete` rules stay refused ("needs a later version"), and §18 says so. If it can't be run with that setting, they stay refused. Archive, move and categorize rules go ahead.
 - **Carry-out** (`outlook_carry_out_far_reaching`, tidy's runner extended):
   1. The messages, exactly as 7a's.
@@ -2992,7 +2998,7 @@ From the 7b plan's "Stays out" list. Each item is enforced where named.
 | An override's undo | `keeps_acting`, by hand (§12.12) |
 | Aligning the classic calendar tools' `mail_send` checks | Appendix A: a separate change, announced a release ahead |
 | MCP elicitation | not taken: P-UI1 passed (§9.2, §15.3) |
-| Sending a draft compose didn't make | refused, `not_composed`, with the classic tools named (§9.3). Sending any draft in Drafts is a possible later extension that needs the owner's OK (§18) |
+| Sending a draft compose didn't make | refused, `not_composed`, pointing to compose again or to Outlook, never to a classic send (§9.3, review R2-1). Sending any draft in Drafts is a possible later extension that needs the owner's OK (§18) |
 
 ---
 
@@ -3108,14 +3114,14 @@ Fetched 2026-11-26. "Allowed" means the "Delegated (personal Microsoft account)"
 | 7b step | Tier (sends) | Settles | Also read there |
 | --- | --- | --- | --- |
 | 1: send, compose's `ready_to_send` | `live_send` (6) | **P-S2** (a) and (b): whether Graph alone prevents a double send. That covers what Graph does itself: two calls in one server are refused by send's in-process claim (§9.3 step 2, tested offline), so P-S2 is what decides two servers on one mailbox. **P-F7**: a sent draft's id reads `isDraft: false` in Sent Items | whether compose's and send's summaries agree on a live draft, and that the seal survives Graph's round trip (§12.7) |
-| 2: `carry_out_far_reaching`, tidy's rules and overrides, undo of a rule | `live_write`, plus `live_send` for the probes (8; the plan had 4) | **P-RL1** and tidy's **S5 read-receipt question**, in one run (§12.12; review of #309, S7). It **needs** the main account's Outlook.com read-receipt setting on "always send a response". Graph can't set that, so a person does, by hand, before the run and back after: each change is a write on the account's day. The pair sends four messages asking for receipts, matched by a mark-read rule, by a delete rule, marked read through Graph and deleted unread through Graph. Its inbox is then counted. 4 sends from the pair, and up to 4 receipts budgeted | without that setting the check isn't run, and `mark_read` and `delete` rules stay refused |
+| 2: `carry_out_far_reaching`, tidy's rules and overrides, undo of a rule | `live_write`, plus `live_send` for the probes (10; the plan had 4) | **P-RL1** and tidy's **S5 read-receipt question**, in one run (§12.12; review of #309, S7). It **needs** the main account's Outlook.com read-receipt setting on "always send a response". Graph can't set that, so a person does, by hand, before the run and back after: each change is a write on the account's day. The pair sends five messages asking for receipts. Four are matched by a mark-read rule, by a delete rule, marked read through Graph and deleted unread through Graph. The fifth, the positive control, is opened by hand in Outlook on the web and must produce a receipt, or the run is void (review R2-3). Its inbox is then counted. 5 sends from the pair, and up to 5 receipts budgeted | without that setting the check isn't run, and `mark_read` and `delete` rules stay refused |
 | 3: change_meeting, schedule with people | `live_send` (11) | **P-EC1**: what a cancelled event reads as. **P-B1 (b)**: a stale `If-Match` on an accept. **P-E1**: a proposal reaches the organizer | **P-SI1 (a)'s Sent Items half**: the main account's Sent Items is read after its accept and decline, GET only, at no extra send (decided in step 0). It stays a release gate for 1.38, since answer_invites' and clear_time's stranger rule rests on the sent table's letters-only rule |
 | 3: **the no-response check** (review of #309, S8) | `live_send` (**0** by design) | P-SI1's no-response half. The main account answers with `send_response: false` and the pair's inbox count must not change: the check is that **nothing arrives**. It uses invitations the pair has already sent for P-LAT1's response half and step 3, and adds no send | a **gate for step 3's merge**: no plan tool may answer anything on the mailbox route (`outlook_carry_out`) before it passes |
 | 4: answer_invites, clear_time | `live_send` (10) | nothing new: the paths are 3's | |
 | P-LAT1's response half | `live_send` (10) | **P-LAT1**, responses: the time per answer, extrapolated to 20 (above). Each answer goes without a response, so the run also asserts that the pair receives none of them (the no-response check) | |
 | Leftovers that send nothing | `live_write` (0) | **P-MK1**: how soon the marker filter finds a new event (0, 1, 5 and 30 s). **P-T1**: one `transactionId` twice never makes two events. Both are schedule's fast-retry guards | |
 
-About 45 sends in all (step 2's check rose from 4 to 8), about 64 with reruns. The plan's own estimate was 41 and about 60: 7b-1 about 18 with reruns, now about 22, and 7b-2 about 45.
+About 47 sends in all (step 2's check rose from 4 to 10, with its positive control), about 66 with reruns. The plan's own estimate was 41 and about 60: 7b-1 about 18 with reruns, now about 24, and 7b-2 about 45.
 
 ---
 
@@ -3236,7 +3242,7 @@ This lands in the same commit as the first tool that uses the plan store. It rep
 | P-S2, P-F7 | §14's 7b table. P-S2 also settles the cross-process case: two servers on one mailbox sending one draft, which the in-process claim can't see (§9.3) | 7b-1 step 1 |
 | Sending any draft in Drafts | send takes only a draft compose sealed (§9.3; the approved plan; review of #309, S1). Widening it to any draft in Drafts would need a read path that returns `ready_to_send` for an existing draft, so no prompt carries a made-up summary. **Not specified; needs the owner's OK** | a possible later extension |
 | A forged invitation's organizer (§2.5) | the organizer's address comes from the invitation's ICS. An invitation naming someone the person writes to passes the stranger test, so `all_known` can accept a forged event onto the calendar. No answer ever goes to anyone but that named organizer (tested offline, §12.10). A later version could also require the meeting request's sender to equal the organizer, with a passing sender check | open; recorded |
-| The read-receipt setting (§12.12, S7) | the check that clears `mark_read` and `delete` rules needs the main test account's Outlook.com read-receipt setting on "always send a response". Graph can't set it; a person does, by hand, as two writes on the account's day | before step 2's live run; until then those rules stay refused |
+| The read-receipt setting (§12.12, S7) | the check that clears `mark_read` and `delete` rules needs the main test account's Outlook.com read-receipt setting on "always send a response". Graph can't set it; a person does, by hand, as two writes on the account's day. The same person opens the positive-control message by hand; without its receipt the run is void (R2-3) | before step 2's live run; until then those rules stay refused |
 | P-RL1, the S5 read-receipt question | §14's 7b table: one run, with the read-receipt setting above. Until the check passes with it, tidy's `mark_read` and `delete` rules stay refused (§12.12) | 7b-1 step 2 |
 | P-EC1, P-B1 (b), P-E1, P-SI1 (a)'s Sent Items half, the no-response check | §14's 7b table. P-SI1 (a) is a release gate for 1.38; the no-response check gates step 3's merge | 7b-2 step 3, and before 1.38 is tagged |
 | P-LAT1's response half, P-MK1, P-T1 | §14's 7b table | 7b-2 |
