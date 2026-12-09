@@ -32,6 +32,7 @@ from tests.live_guard import (
     WriteRefused,
     account_refusal,
     classify,
+    draft_send_target,
     guarding,
     identity_of,
     refusal,
@@ -586,3 +587,134 @@ def test_the_read_only_tiers_admit_the_one_post_that_changes_nothing():
             guard.before("POST", url, body)
     with pytest.raises(WriteRefused, match="live is read-only"):
         guard.before("PATCH", f"{GRAPH}/me/translateExchangeIds", body)
+
+
+# ── A draft's send (outlook_send, 7b step 1) ──────────────────────────────
+#
+# `POST …/messages/{id}/send` names no one: the draft holds who gets it. The send tier
+# reads the draft's recipients and Reply-To just before, and holds them to the pair
+# rule; the other tiers refuse it without reading.
+
+
+class _Drafts:
+    """A Graph endpoint holding drafts: a GET answers who each would mail."""
+
+    def __init__(self, drafts: dict) -> None:
+        self.seen: list[tuple[str, str]] = []
+        self.drafts = drafts
+
+    def __call__(self, request):
+        import httpx
+
+        self.seen.append((request.method, request.url.path))
+        draft_id = request.url.path.split("/messages/", 1)[-1].split("/", 1)[0]
+        if request.method == "GET":
+            people = self.drafts.get(draft_id)
+            if people is None:
+                return httpx.Response(503, json={"error": {"code": "ServiceUnavailable"}})
+            assert "toRecipients" in request.url.params["$select"]
+            return httpx.Response(200, json=people)
+        return httpx.Response(202)
+
+
+def _people(to=(), cc=(), bcc=(), reply_to=()):
+    return {
+        "toRecipients": _who(*to),
+        "ccRecipients": _who(*cc),
+        "bccRecipients": _who(*bcc),
+        "replyTo": _who(*reply_to),
+    }
+
+
+@pytest.mark.parametrize(
+    ("url", "found"),
+    [
+        (f"{GRAPH}/me/messages/d1/send", "d1"),
+        (f"{GRAPH}/users/u1/messages/d1/send", "d1"),
+        (f"{GRAPH}/me/messages('d1')/microsoft.graph.send", "d1"),
+        (f"{GRAPH}/me/messages/d1/reply", None),
+        (f"{GRAPH}/me/sendMail", None),
+        (f"{GRAPH}/me/events/e1/send", None),
+    ],
+)
+def test_a_drafts_send_is_known_by_its_path(url, found):
+    assert draft_send_target("POST", url) == found
+    assert draft_send_target("GET", url) is None
+
+
+def test_a_drafts_send_is_to_the_people_read_from_it():
+    sent = classify("POST", f"{GRAPH}/me/messages/d1/send", None, drafts={"d1": (PAIR,)})
+    assert sent.what == "send a draft" and sent.recipients == (PAIR,)
+    # Another draft's recipients say nothing about this one.
+    unread = classify("POST", f"{GRAPH}/me/messages/d2/send", None, drafts={"d1": (PAIR,)})
+    assert unread.recipients is None
+
+
+@pytest.mark.asyncio
+async def test_the_send_tier_sends_a_draft_only_to_the_pair_and_counts_it():
+    import httpx
+
+    graph = _Drafts(
+        {
+            "ok": _people(to=(PAIR,)),
+            "cc": _people(to=(PAIR,), cc=(STRANGER,)),
+            "bcc": _people(to=(PAIR,), bcc=(STRANGER,)),
+            "replies": _people(to=(PAIR,), reply_to=(STRANGER,)),
+            "nobody": _people(),
+            "flaky": None,
+        }
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(graph))
+    guard = SendGuard(pair=PAIR, budget=2)
+    guard.reserve(1)
+    with guarding(guard):
+        for refused in ("cc", "bcc", "replies", "nobody"):
+            with pytest.raises(SendRefused):
+                await client.post(f"{GRAPH}/me/messages/{refused}/send")
+        with pytest.raises(SendRefused, match="could not read the recipients"):
+            await client.post(f"{GRAPH}/me/messages/flaky/send")
+        assert guard.used == 0
+        await client.post(f"{GRAPH}/me/messages/ok/send")
+        assert guard.used == 1 and guard.log == ["send a draft"]
+        # Beyond the reservation, even to the pair.
+        with pytest.raises(SendRefused, match="did not reserve"):
+            await client.post(f"{GRAPH}/me/messages/ok/send")
+    posted = [path for method, path in graph.seen if method == "POST"]
+    assert posted == ["/v1.0/me/messages/ok/send"]
+    await client.aclose()
+
+
+def test_a_drafts_send_through_requests_is_read_and_held_too():
+    import requests
+
+    def answer(session, request, **kwargs):
+        response = requests.Response()
+        response.status_code = 200 if request.method == "GET" else 202
+        people = _people(to=(PAIR,), bcc=(STRANGER,))
+        response._content = json.dumps(people).encode() if request.method == "GET" else b""
+        return response
+
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    patch = pytest.MonkeyPatch()
+    patch.setattr(requests.Session, "send", answer)
+    try:
+        with guarding(guard), pytest.raises(SendRefused):
+            requests.Session().post(f"{GRAPH}/me/messages/d1/send")
+    finally:
+        patch.undo()
+    assert guard.used == 0
+
+
+@pytest.mark.asyncio
+async def test_the_other_tiers_refuse_a_drafts_send_without_reading_it():
+    import httpx
+
+    graph = _Drafts({"ok": _people(to=(PAIR,))})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(graph))
+    with guarding(NeverSends(tier="live_write")), pytest.raises(SendRefused):
+        await client.post(f"{GRAPH}/me/messages/ok/send")
+    with guarding(ReadOnly(tier="live")), pytest.raises(WriteRefused):
+        await client.post(f"{GRAPH}/me/messages/ok/send")
+    assert graph.seen == []
+    await client.aclose()

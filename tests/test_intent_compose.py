@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import re
 from datetime import datetime, timezone
 
 import pytest
@@ -25,10 +26,19 @@ import pytest
 from outlook_mcp.config import Config
 from outlook_mcp.errors import NoMatchError
 from outlook_mcp.intents import compose as compose_module
-from outlook_mcp.intents import ids, receipts, transport
+from outlook_mcp.intents import draft_summary, ids, receipts, transport
 from outlook_mcp.intents.compose import compose
 from outlook_mcp.intents.ids import IdFamily
-from tests.intent_fakes import GRAPH, ME, FakeGraph, Mailbox, addr, letter, received
+from tests.intent_fakes import (
+    GRAPH,
+    ME,
+    WELL_KNOWN,
+    FakeGraph,
+    Mailbox,
+    addr,
+    letter,
+    received,
+)
 from tests.live_guard import NeverSends, SendRefused, classify
 
 NOW = datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc)
@@ -70,11 +80,18 @@ def fake(monkeypatch):
             "@odata.etag": 'W/"draft-1"',
             "conversationId": "conv-new",
             "isDraft": True,
+            "parentFolderId": WELL_KNOWN["drafts"],
+            "from": addr(ME),
             "subject": seen.body.get("subject"),
             "toRecipients": seen.body.get("toRecipients") or [],
             "ccRecipients": seen.body.get("ccRecipients") or [],
             "bccRecipients": seen.body.get("bccRecipients") or [],
+            "replyTo": [],
             "body": seen.body.get("body"),
+            "bodyPreview": "a preview {marker}",
+            "singleValueExtendedProperties": list(
+                seen.body.get("singleValueExtendedProperties") or []
+            ),
         }
         return 201, dict(graph.draft)
 
@@ -87,16 +104,29 @@ def fake(monkeypatch):
             "@odata.etag": 'W/"draft-1"',
             "conversationId": "conv-budget",
             "isDraft": True,
+            "parentFolderId": WELL_KNOWN["drafts"],
+            "from": addr(ME),
             "subject": message.get("subject") or "RE: Budget {marker}",
             "toRecipients": message.get("toRecipients") or [addr("sam.jones@example.com")],
             "ccRecipients": message.get("ccRecipients") or [],
             "bccRecipients": message.get("bccRecipients") or [],
+            "replyTo": [],
             "body": {"contentType": "html", "content": QUOTE},
+            "bodyPreview": "the original {marker}",
+            "singleValueExtendedProperties": [],
         }
         return 201, dict(graph.draft)
 
     def patch(seen, match):
-        graph.draft.update(seen.body)
+        # Graph keeps each hidden property by its id: a PATCH of one leaves the others.
+        written = dict(seen.body)
+        properties = {
+            p["id"].casefold(): p for p in graph.draft.get("singleValueExtendedProperties") or []
+        }
+        for prop in written.pop("singleValueExtendedProperties", None) or []:
+            properties[prop["id"].casefold()] = prop
+        graph.draft.update(written)
+        graph.draft["singleValueExtendedProperties"] = list(properties.values())
         graph.draft["@odata.etag"] = 'W/"draft-2"'
         return dict(graph.draft)
 
@@ -119,10 +149,30 @@ async def run(fake, *, config=None, **args):
     )
 
 
+def _is_seal(seen) -> bool:
+    """The PATCH that marks the draft as compose's (§12.12): the seal and nothing else."""
+    body = seen.body or {}
+    return (
+        seen.method == "PATCH"
+        and list(body) == ["singleValueExtendedProperties"]
+        and [p["id"] for p in body["singleValueExtendedProperties"]]
+        == [draft_summary.COMPOSE_PROPERTY_ID]
+    )
+
+
 def writes(fake):
-    """Every request that writes: a batch of reads and an id translation don't."""
+    """Every request that makes the draft: a batch of reads and an id translation don't,
+    and the seal is `seals`'."""
     reads = ("/$batch", "/me/translateExchangeIds")
-    return [s for s in fake.seen if s.method in ("POST", "PATCH") and s.path not in reads]
+    return [
+        s
+        for s in fake.seen
+        if s.method in ("POST", "PATCH") and s.path not in reads and not _is_seal(s)
+    ]
+
+
+def seals(fake):
+    return [s for s in fake.seen if _is_seal(s)]
 
 
 def draft_item(env) -> dict:
@@ -156,11 +206,12 @@ async def test_the_receipt_holds_the_draft_and_undo_moves_it_to_deleted_items(fa
     env = await run(fake, body="x", to=["pat@example.org"], subject="Lunch")
     verified = receipts.validate_receipt(env["receipt"], account=ME)
     (op,) = receipts.expand(verified)
+    # The version is read after the seal's PATCH (§12.12), so undo still matches.
     assert (op["op"], op["kind"], op["id"], op["etag_after"]) == (
         "created",
         "draft",
         DRAFT,
-        'W/"draft-1"',
+        'W/"draft-2"',
     )
     (reverse,) = receipts.reverse_ops(verified)
     assert reverse["op"] == "draft_to_deleted_items"
@@ -370,8 +421,24 @@ async def test_no_request_it_makes_is_a_send(fake, args):
         assert not seen.path.lower().endswith(("/send", "/sendmail", "/reply", "/forward"))
 
 
+# What compose.py may name with "send" in it (7b): its answer's `ready_to_send`, the
+# `send_at` a draft holds, and the `next` suggestion naming `outlook_send` (template
+# "send"), each data, never a call. Nothing here sends:
+# `test_no_request_it_makes_is_a_send` checks every request on the wire.
+SEND_WORDS_ALLOWED = ("ready_to_send", "outlook_send", "send_at")
+
+
+def _names_a_send(text: str) -> bool:
+    """Whether ``text`` names a send beyond those words, each taken only whole."""
+    if text == "send":  # the `next` template's name
+        return False
+    rest = re.sub(r"\b(?:" + "|".join(SEND_WORDS_ALLOWED) + r")\b", "", text)
+    return "send" in rest.lower()
+
+
 def test_the_module_names_no_sending_call():
-    """No name, attribute or string in compose.py (docstrings aside) mentions a send."""
+    """No name, attribute or string in compose.py (docstrings aside) mentions a send,
+    apart from the few words above, each the name of data, never a call."""
     tree = ast.parse(inspect.getsource(compose_module))
     prose = {
         id(node.body[0].value)
@@ -396,7 +463,7 @@ def test_the_module_names_no_sending_call():
             and "send" in node.value.lower()
         ):
             found.append(node.value)
-    assert found == []
+    assert [f for f in found if _names_a_send(f)] == []
 
 
 def test_the_write_tier_refuses_a_send_of_the_draft_it_made():
@@ -426,6 +493,8 @@ async def test_a_failed_read_back_still_answers_done(fake):
     assert [w["address"] for w in item["to"]] == ["pat@example.org"]
     (op,) = receipts.expand(receipts.validate_receipt(env["receipt"], account=ME))
     assert op["etag_after"] is None
+    # Unread, it can't be vouched for: no summary, and the answer says why.
+    assert env["ready_to_send"] is None and env["understood"]["not_ready"] == "unread"
 
 
 @pytest.mark.asyncio
@@ -442,12 +511,21 @@ async def test_it_stays_within_its_ceiling(fake):
 
 @pytest.mark.asyncio
 async def test_others_words_stay_under_others_wrote(fake):
+    """Under `others_wrote`, and in `ready_to_send`'s summary only inside a line's one
+    «…» slot (§5.1, §9.3): the subject and the start of the text, a reply's quoting the
+    sender's."""
     env = await run(fake, mode="reply", message_id=SOURCE, body="x")
     item = draft_item(env)
-    outside = {k: v for k, v in env.items() if k not in ("sections", "receipt")}
+    outside = {k: v for k, v in env.items() if k not in ("sections", "receipt", "ready_to_send")}
     outside["item"] = {k: v for k, v in item.items() if k != "others_wrote"}
     assert "{marker}" not in str(outside)
     assert "{marker}" in item["others_wrote"]["subject"]
+    lines = env["ready_to_send"]["summary"]
+    for line in lines:
+        before, _, rest = line.partition("«")
+        inside, _, after = rest.partition("»")
+        assert "{marker}" not in before + after, line
+    assert any("{marker}" in line for line in lines)
 
 
 # ── The review of #298 ────────────────────────────────────────────────────
@@ -515,3 +593,215 @@ async def test_recipients_past_the_fifth_unknown_are_named_as_unchecked(fake):
     unknown = [f"u{n}@unknown.example" for n in range(7)]
     env = await run(fake, body="x", to=unknown, subject="Hi")
     assert env["understood"]["first_time_unconfirmed"] == unknown[5:]
+
+
+# ── 7b step 1: the seal, `ready_to_send` and `send_at` (§12.12) ───────────
+
+SEND_TOOLS = frozenset({"outlook_compose", "outlook_send"})
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"body": "x", "to": ["pat@example.org"], "subject": "Lunch"},
+        {"mode": "reply", "message_id": SOURCE, "body": "x"},
+        {"mode": "forward", "message_id": SOURCE, "body": "x", "to": ["pat@example.org"]},
+    ],
+)
+@pytest.mark.asyncio
+async def test_every_draft_is_sealed_for_this_account_and_this_id(fake, args):
+    """One PATCH after the draft exists, of the seal and nothing else (§12.12): the
+    only way outlook_send knows the draft is compose's."""
+    await run(fake, **args)
+    (seal,) = seals(fake)
+    (prop,) = seal.body["singleValueExtendedProperties"]
+    assert seal.path == f"/me/messages/{DRAFT}"
+    assert draft_summary.seal_verifies(prop["value"], ME, DRAFT)
+    assert not draft_summary.seal_verifies(prop["value"], ME, SOURCE)
+    # The seal goes on before the draft is read back.
+    order = [s for s in fake.seen if s is seal or s.path == "/$batch"]
+    assert order[0] is seal
+
+
+@pytest.mark.asyncio
+async def test_the_read_back_reads_what_send_reads_in_one_request(fake):
+    """The draft with its hidden properties and its body as HTML, its files and Drafts'
+    id, in one batch, so the summary is computed from what outlook_send reads."""
+    await run(fake, body="x", to=["pat@example.org"], subject="Lunch")
+    batched = [
+        s
+        for s in fake.seen
+        if s.in_batch and s.path.startswith(("/me/messages/", "/me/mailFolders/drafts"))
+    ]
+    paths = {s.path for s in batched}
+    assert paths == {
+        f"/me/messages/{DRAFT}",
+        f"/me/messages/{DRAFT}/attachments",
+        "/me/mailFolders/drafts",
+    }
+    (draft,) = [s for s in batched if s.path == f"/me/messages/{DRAFT}"]
+    assert draft.params["$expand"] == draft_summary.EXPAND
+    assert draft.params["$select"].startswith(draft_summary.DRAFT_SELECT)
+    assert all('outlook.body-content-type="html"' in s.headers["prefer"] for s in batched)
+
+
+@pytest.mark.asyncio
+async def test_ready_to_send_is_the_summary_send_accepts(fake):
+    env = await run(fake, body="Hi", to=["pat@example.org", "new@unknown.example"], subject="Lunch")
+    content = fake.draft["body"]["content"]
+    assert env["ready_to_send"] == {
+        "summary": [
+            "Can't be undone: send this email now",
+            "Subject: «Lunch»",
+            "To: pat@example.org, new@unknown.example (first time)",
+            "No files",
+            f"Text «a preview {{marker}}» check {draft_summary.text_check(content)}",
+        ],
+        "draft_id": DRAFT,
+    }
+    assert "not_ready" not in env["understood"]
+
+
+@pytest.mark.asyncio
+async def test_next_offers_send_only_when_it_is_loaded(fake):
+    env = await run(fake, body="x", to=["pat@example.org"], subject="Lunch")
+    assert env["next"] == []
+    env = await compose(
+        fake.graph_client(),
+        body="x",
+        to=["pat@example.org"],
+        subject="Lunch",
+        config=Config(),
+        signed_in=ME,
+        loaded_tools=SEND_TOOLS,
+        now=NOW,
+    )
+    assert env["next"] == [
+        {
+            "template": "send",
+            "tool": "outlook_send",
+            "args": {"draft_id": DRAFT},
+            "needs": ["summary"],
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_seal_that_cannot_be_written_leaves_ready_to_send_null(fake):
+    """The draft stays, for the person to send from Outlook; nothing fails the call."""
+    plain = next(r.handler for r in fake.routes if r.method == "PATCH")
+
+    def refuse_the_seal(seen, match):
+        if _is_seal(seen):
+            return 500, {"error": {"code": "InternalServerError"}}
+        return plain(seen, match)
+
+    fake.on(rf"/me/messages/{DRAFT}", refuse_the_seal, "PATCH")
+    env = await compose(
+        fake.graph_client(),
+        body="x",
+        to=["pat@example.org"],
+        subject="Lunch",
+        config=Config(),
+        signed_in=ME,
+        loaded_tools=SEND_TOOLS,
+        now=NOW,
+    )
+    assert env["outcome"] == "done" and draft_item(env)["id"] == DRAFT
+    assert env["ready_to_send"] is None
+    assert env["understood"]["not_ready"] == "unsealed"
+    assert env["next"] == [] and env["receipt"] is not None
+
+
+@pytest.mark.asyncio
+async def test_a_draft_that_cannot_be_shown_whole_is_not_ready(fake):
+    many = [f"person.number.{n}@example.org" for n in range(30)]
+    env = await run(fake, body="x", to=many, subject="Lunch")
+    assert env["ready_to_send"] is None
+    assert env["understood"]["not_ready"] == "unshowable"
+    assert "10" in env["understood"]["not_ready_why"]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_graph_addressed_to_no_valid_address_is_not_ready(fake):
+    def reply(seen, match):
+        fake.draft = {
+            "id": DRAFT,
+            "@odata.etag": 'W/"draft-1"',
+            "conversationId": "conv-budget",
+            "isDraft": True,
+            "parentFolderId": WELL_KNOWN["drafts"],
+            "subject": "RE: Budget",
+            "toRecipients": [addr("not-an-address", "Sam")],
+            "ccRecipients": [],
+            "bccRecipients": [],
+            "body": {"contentType": "html", "content": QUOTE},
+            "bodyPreview": "x",
+            "singleValueExtendedProperties": [],
+        }
+        return 201, dict(fake.draft)
+
+    fake.on(rf"/me/messages/{SOURCE}/createReply", reply, "POST")
+    env = await run(fake, mode="reply", message_id=SOURCE, body="ok")
+    assert env["ready_to_send"] is None
+    assert env["understood"]["not_ready"] == "not_sendable"
+    assert "not-an-address" not in env["understood"]["not_ready_why"]
+
+
+@pytest.mark.asyncio
+async def test_older_sent_mail_is_searched_in_sorted_order_as_send_searches_it(fake):
+    """The same five, in the same order, as outlook_send: the marks agree."""
+    to = ["z@unknown.example", "a@unknown.example", "m@unknown.example"]
+    await run(fake, body="x", to=to, subject="Hi")
+    assert fake.searches() == [f'"recipients:{a}"' for a in sorted(to)]
+
+
+@pytest.mark.parametrize(
+    ("send_at", "utc"),
+    [("2026-12-04T09:00", "2026-12-04T09:00:00Z"), ("+2h", "2026-12-03T19:00:00Z")],
+)
+@pytest.mark.asyncio
+async def test_a_send_time_is_written_on_a_new_draft(fake, send_at, utc):
+    env = await run(fake, body="x", to=["pat@example.org"], subject="Lunch", send_at=send_at)
+    (created,) = writes(fake)
+    assert created.body["singleValueExtendedProperties"] == [
+        {"id": draft_summary.SEND_TIME_PROPERTY_ID, "value": utc}
+    ]
+    assert env["understood"]["send_at"] == utc
+    assert env["ready_to_send"]["summary"][0].startswith("Can't be undone: send this email on ")
+    assert env["ready_to_send"]["summary"][1] == "Times in UTC"
+
+
+@pytest.mark.asyncio
+async def test_a_send_time_goes_in_a_replys_body_patch(fake):
+    env = await run(
+        fake, mode="reply", message_id=SOURCE, body="Thanks", send_at="2026-12-05T08:30"
+    )
+    _, body_patch = writes(fake)
+    assert {"id": draft_summary.SEND_TIME_PROPERTY_ID, "value": "2026-12-05T08:30:00Z"} in (
+        body_patch.body["singleValueExtendedProperties"]
+    )
+    assert "body" in body_patch.body
+    assert env["ready_to_send"]["summary"][0] == (
+        "Can't be undone: send this email on Sat 5 Dec 2026 at 08:30"
+    )
+
+
+@pytest.mark.parametrize(
+    "send_at",
+    ["2026-12-04", "+2m", "+31d", "soon", "2026-12-03T16:00", 7],
+)
+@pytest.mark.asyncio
+async def test_a_send_time_out_of_range_is_refused_before_any_request(fake, send_at):
+    """An instant, 5 minutes to 30 days ahead (§12.12)."""
+    with pytest.raises(ValueError):
+        await run(fake, body="x", to=["pat@example.org"], subject="Lunch", send_at=send_at)
+    assert fake.seen == []
+
+
+def test_the_send_name_check_still_sees_a_send():
+    """Control for `test_the_module_names_no_sending_call`'s allowance."""
+    for text in ("/me/messages/x/send", "sendMail", "send_draft", "outlook_send_draft"):
+        assert _names_a_send(text), text
+    for text in ("ready_to_send", "send_at", "outlook_send", "send"):
+        assert not _names_a_send(text), text

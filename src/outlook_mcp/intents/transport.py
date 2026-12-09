@@ -274,20 +274,26 @@ class IntentGraph:
         return graph_json(response)
 
     async def get_many(
-        self, requests: list[tuple[str, Mapping[str, Any] | None]], *, ids: bool = True
+        self,
+        requests: list[tuple[str, Mapping[str, Any] | None]],
+        *,
+        ids: bool = True,
+        prefer: str | None = None,
     ) -> list[dict | GraphAPIError]:
         """Independent GETs of ``(path, params)``, in one unordered ``$batch`` when there
         are several: one request out instead of one each (step 7a, step 0: test 4 made
         3.7 times classic's Graph requests). Each result is the body ``get`` would
         return, or the ``GraphAPIError`` it would raise, for the caller to raise or
-        handle as it did. Counted as ``get`` would count them: one each."""
+        handle as it did. Counted as ``get`` would count them: one each. ``prefer`` is
+        another preference every read carries (a message body as HTML), combined with
+        the id one."""
         if len(requests) == 1:
             path, params = requests[0]
             try:
-                return [await self.get(path, params, ids=ids)]
+                return [await self.get(path, params, ids=ids, prefer=prefer)]
             except GraphAPIError as error:
                 return [error]
-        replies = await self.batch([build_url(p, q) for p, q in requests], ids=ids)
+        replies = await self.batch([build_url(p, q) for p, q in requests], ids=ids, prefer=prefer)
         return [
             reply["body"]
             if isinstance(reply.get("status"), int)
@@ -297,7 +303,9 @@ class IntentGraph:
             for reply in replies
         ]
 
-    async def batch(self, urls: list[str], *, ids: bool = True) -> list[dict]:
+    async def batch(
+        self, urls: list[str], *, ids: bool = True, prefer: str | None = None
+    ) -> list[dict]:
         """GET each relative URL in unordered ``$batch`` envelopes of at most 20.
 
         Every sub-request is counted before the first envelope leaves, so a batch
@@ -306,6 +314,7 @@ class IntentGraph:
         not raised, and ``sub_error`` reads it. With ``ids``, a successful
         sub-response without ``Preference-Applied`` for immutable ids is read again
         alone (one more request, counted), and that reply stands in for it.
+        ``prefer`` goes on every sub-request, combined with the id preference.
         """
         if not urls:
             return []
@@ -320,7 +329,7 @@ class IntentGraph:
                     "id": str(n),
                     "method": "GET",
                     "url": url,
-                    "headers": {"Prefer": combine_prefer(None)},
+                    "headers": {"Prefer": combine_prefer(prefer)},
                 }
                 for n, url in enumerate(chunk)
             ]
@@ -356,7 +365,7 @@ class IntentGraph:
                         # immutable is read again alone, whose reply says which family
                         # it is, as any lone read's does. Fail closed: a batch's
                         # silence never hands out regular ids (review of #296, M1).
-                        body = await self._get_url(GRAPH_BASE + chunk[n], ids=True)
+                        body = await self._get_url(GRAPH_BASE + chunk[n], ids=True, prefer=prefer)
                         reply = {"status": 200, "headers": {}, "body": body}
                 replies.append(reply)
         return replies

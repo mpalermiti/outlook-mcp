@@ -1,0 +1,1133 @@
+"""``outlook_send``: one draft compose made, sent exactly as its summary reads (§9.3, §12.7).
+
+What these hold, row by row of §9.3 and §12.7's test list:
+
+- **The gates** come before any request: ``read_only``, ``mail_send``, the arguments
+  and the sign-in. The fake records nothing.
+- **Each row of the check table** refuses before anything is written: not a draft in
+  Drafts, not compose's (no seal, a copy, a restart, another account), being sent,
+  not sendable, not showable whole, and a summary that differs, named by its parts
+  and never by its lines.
+- **B1, the double send** (review of #309): two calls on one draft in one server, one
+  held between its read and its PATCH, send once; the draft and its files are read
+  again after the mark, and a file or recipient added in between refuses the send
+  and takes the mark off; a mark that isn't this call's is never taken off.
+- **The send** goes once: a 429 is sent again, a 5xx or no answer never is, and says
+  the message may have gone, leaving the mark; a 4xx takes the mark off.
+- **The summary**: 62 columns, 10 lines, every recipient by address with its mark,
+  a lookalike's two lines, a send time and its zone, the files, and the text's check.
+- **compose and send agree**: ``ready_to_send`` round-trips.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import pytest
+
+from outlook_mcp.config import Config
+from outlook_mcp.errors import (
+    MESSAGE_MAY_HAVE_BEEN_SENT,
+    SEND_MARK_STUCK,
+    AuthRequiredError,
+    GraphAPIError,
+    PermissionDeniedError,
+    ReadOnlyError,
+    SendMismatchError,
+)
+from outlook_mcp.intents import draft_summary as drafts
+from outlook_mcp.intents import ids, keys, receipts, transport
+from outlook_mcp.intents import send as send_module
+from outlook_mcp.intents.budget import RequestBudget
+from outlook_mcp.intents.compose import compose
+from outlook_mcp.intents.ids import IdFamily
+from outlook_mcp.intents.people import build_sent_table
+from outlook_mcp.intents.resolver import open_lookup
+from outlook_mcp.intents.says import display_width
+from outlook_mcp.intents.send import send
+from outlook_mcp.intents.undo import plan_undo
+from tests.intent_fakes import ME, FakeGraph, Mailbox, error, letter
+from tests.intent_send_fakes import (
+    DELETED_ID,
+    DRAFT,
+    SOURCE,
+    DraftBox,
+    draft_row,
+    file,
+)
+from tests.live_guard import classify
+
+NOW = datetime(2026, 12, 8, 17, 0, tzinfo=timezone.utc)
+ZONE = "America/Los_Angeles"
+CONFIG = Config(timezone=ZONE)
+OTHER = "AAMkAD" + "o" * 40
+BODY = "<html><body><p>Hi Pat</p></body></html>"
+CHECK = drafts.text_check(BODY)
+# The summary of the plain draft `draft_row()` makes, to someone written to.
+PLAIN = [
+    "Can't be undone: send this email now",
+    "Subject: «Lunch»",
+    "To: pat@example.org",
+    "No files",
+    f"Text «Hi Pat» check {CHECK}",
+]
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    graph = FakeGraph()
+    monkeypatch.setattr(transport, "make_client", graph.http_client)
+    monkeypatch.setattr(ids, "ID_FAMILY", IdFamily())
+    monkeypatch.setattr(send_module, "_SENDING", set())
+    graph.box = Mailbox(
+        sent=[
+            letter(["pat@example.org"], sent="2026-11-20T10:00:00Z"),
+            letter([("sam.jones@example.com", "Sam Jones")], sent="2026-11-19T10:00:00Z"),
+            letter(["kim@example.net"], sent="2026-11-18T10:00:00Z"),
+        ]
+    )
+    graph.box.install(graph)
+    graph.drafts = DraftBox(graph).install()
+    return graph
+
+
+async def call(fake, summary=None, draft_id=DRAFT, *, config=CONFIG, signed_in=ME, now=NOW):
+    return await send(
+        fake.graph_client(),
+        summary=PLAIN if summary is None else summary,
+        draft_id=draft_id,
+        config=config,
+        signed_in=signed_in,
+        now=now,
+    )
+
+
+async def ready_lines(fake, draft_id=DRAFT, *, now=NOW) -> list[str]:
+    """The summary compose would hand out for the draft as it stands: compose's own
+    read-back through ``draft_summary.readiness``, then the fake's record cleared."""
+    async with open_lookup(
+        fake.graph_client(), RequestBudget(40), now=now, zone=ZONE, signed_in=ME
+    ) as lookup:
+        read = await lookup.graph.get_many(
+            [*drafts.draft_reads(draft_id), drafts.DRAFTS_READ], prefer=drafts.HTML
+        )
+        table = await lookup.sent_table()
+        draft = drafts.read_draft(read[0], read[1])
+        unknown = drafts.unknown_recipients(draft.recipients, table)
+        letters = await drafts.letters_to(lookup.graph, unknown[: drafts.LETTERS_CHECKED])
+        lines, not_ready, why = drafts.readiness(
+            read, table, letters, draft_id=draft_id, account=ME, zone=ZONE, now=now
+        )
+    assert lines is not None, (not_ready, why)
+    fake.seen.clear()
+    return lines
+
+
+def writes(fake) -> list:
+    """Every request that writes or sends: a batch of reads doesn't."""
+    return [s for s in fake.seen if s.method in ("POST", "PATCH", "DELETE") and s.path != "/$batch"]
+
+
+def marks_put_on(fake) -> list[str]:
+    """The values each PATCH wrote to IntentSend, in order ("" takes it off)."""
+    found = []
+    for seen in fake.seen:
+        if seen.method != "PATCH":
+            continue
+        for prop in (seen.body or {}).get("singleValueExtendedProperties") or []:
+            if prop["id"] == drafts.SEND_PROPERTY_ID:
+                found.append(prop["value"])
+    return found
+
+
+async def refused(fake, code, summary=None, draft_id=DRAFT, **kwargs) -> SendMismatchError:
+    with pytest.raises(SendMismatchError) as caught:
+        await call(fake, summary, draft_id, **kwargs)
+    assert caught.value.code == code, str(caught.value)
+    return caught.value
+
+
+# ── The gates, before any request ─────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_read_only_refuses_before_any_request(fake):
+    fake.drafts.add(draft_row())
+    with pytest.raises(ReadOnlyError):
+        await call(fake, config=Config(timezone=ZONE, read_only=True))
+    assert fake.seen == []
+
+
+@pytest.mark.asyncio
+async def test_a_withheld_mail_send_refuses_before_any_request(fake):
+    fake.drafts.add(draft_row())
+    with pytest.raises(PermissionDeniedError, match="mail_send"):
+        await call(fake, config=Config(timezone=ZONE, allow_categories=["mail_drafts"]))
+    assert fake.seen == []
+
+
+@pytest.mark.parametrize(
+    ("summary", "draft_id"),
+    [
+        ("Can't be undone: send this email now", DRAFT),
+        ([], DRAFT),
+        (["x"] * 11, DRAFT),
+        ([7], DRAFT),
+        (PLAIN, "not an id"),
+        (PLAIN, 7),
+        (PLAIN, ""),
+    ],
+)
+@pytest.mark.asyncio
+async def test_bad_arguments_refuse_before_any_request(fake, summary, draft_id):
+    with pytest.raises(ValueError):
+        await call(fake, summary, draft_id)
+    assert fake.seen == []
+
+
+@pytest.mark.asyncio
+async def test_no_sign_in_refuses_before_any_request(fake):
+    with pytest.raises(AuthRequiredError):
+        await call(fake, signed_in=None)
+    assert fake.seen == []
+
+
+# ── A send ────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_draft_is_sent_as_its_summary_reads(fake):
+    fake.drafts.add(draft_row())
+    assert await ready_lines(fake) == PLAIN
+    env = await call(fake)
+    assert env["outcome"] == "sent" and env["tool"] == "outlook_send"
+    assert fake.drafts.posts == [DRAFT] and fake.drafts.sent == [DRAFT]
+    assert env["understood"] == {"draft_id": DRAFT}
+    assert env["sections"] == [] and env["next"] == []
+    assert env["graph_requests"] == fake.counted <= 17
+    # The receipt: one cannot_undo entry, the send, and nothing undo can reverse.
+    verified = receipts.validate_receipt(env["receipt"], account=ME)
+    assert verified.data["cannot_undo"] == [{"what": "a sent message", "ref": DRAFT}]
+    assert receipts.expand(verified) == []
+
+
+@pytest.mark.asyncio
+async def test_the_mark_goes_on_before_the_send_and_the_draft_is_read_again_after(fake):
+    """§9.3 steps 5 to 7 (review of #309, B1): the PATCH's reply carries neither the
+    property it set nor the files, so the draft and its files are read again."""
+    fake.drafts.add(draft_row())
+    await call(fake)
+    order = [
+        ("PATCH" if s.method == "PATCH" else "SEND" if s.path.endswith("/send") else "READ", s.path)
+        for s in fake.seen
+        if s.path.startswith(f"/me/messages/{DRAFT}")
+    ]
+    kinds = [k for k, _ in order]
+    assert kinds == ["READ", "READ", "PATCH", "READ", "READ", "SEND"]
+    reread = [p for k, p in order[3:5]]
+    assert reread == [f"/me/messages/{DRAFT}", f"/me/messages/{DRAFT}/attachments"]
+    (marker,) = marks_put_on(fake)
+    assert fake.drafts.property(DRAFT, drafts.SEND_PROPERTY_ID) == marker
+
+
+@pytest.mark.asyncio
+async def test_the_mark_is_one_property_and_nothing_else(fake):
+    fake.drafts.add(draft_row())
+    await call(fake)
+    (patch,) = [s for s in fake.seen if s.method == "PATCH"]
+    (prop,) = patch.body["singleValueExtendedProperties"]
+    assert list(patch.body) == ["singleValueExtendedProperties"]
+    assert prop["id"] == drafts.SEND_PROPERTY_ID
+    token, _, stamp = prop["value"].partition(":")
+    assert len(token) == 22 and stamp == "2026-12-08T17:00:00Z"
+
+
+@pytest.mark.asyncio
+async def test_the_reads_ask_for_the_body_as_html_and_the_hidden_properties(fake):
+    fake.drafts.add(draft_row())
+    await call(fake)
+    (read, *_) = [s for s in fake.seen if s.path == f"/me/messages/{DRAFT}" and s.method == "GET"]
+    assert 'outlook.body-content-type="html"' in read.headers["prefer"]
+    assert read.params["$expand"] == drafts.EXPAND
+    assert read.params["$select"] == drafts.DRAFT_SELECT
+    assert all(name in read.params["$expand"] for name in ("IntentSend", "IntentCompose", "0x3FEF"))
+
+
+@pytest.mark.asyncio
+async def test_no_request_but_the_one_send_is_a_send(fake):
+    fake.drafts.add(draft_row())
+    await call(fake)
+    sends = [
+        s
+        for s in fake.seen
+        if classify(s.method, "https://graph.microsoft.com/v1.0" + s.path, s.body)
+    ]
+    assert [s.path for s in sends] == [f"/me/messages/{DRAFT}/send"]
+
+
+@pytest.mark.asyncio
+async def test_a_draft_with_a_send_time_is_scheduled(fake):
+    fake.drafts.add(draft_row(send_time="2026-12-09T17:00:00Z"))
+    lines = await ready_lines(fake)
+    assert lines[:2] == [
+        "Can't be undone: send this email on Wed 9 Dec 2026 at 09:00",
+        "Times in America/Los_Angeles",
+    ]
+    env = await call(fake, lines)
+    assert env["outcome"] == "scheduled"
+    assert env["understood"]["send_at"] == "2026-12-09T17:00:00Z"
+    assert "deleting it in Outlook" in env["understood"]["until_then"]
+
+
+@pytest.mark.asyncio
+async def test_undo_has_nothing_to_reverse_in_a_send_receipt(fake):
+    fake.drafts.add(draft_row())
+    env = await call(fake)
+    fake.seen.clear()
+    plan = await plan_undo(fake.graph_client(), receipt=env["receipt"], config=CONFIG, signed_in=ME)
+    assert plan["outcome"] == "nothing_to_do" and plan["plan_id"] is None
+    (left,) = plan["sections"][0]["items"]
+    assert left["reason"] == "cannot_undo" and left["ref"] == DRAFT
+
+
+# ── ready_to_send round-trips ─────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_compose_and_send_agree_on_a_new_draft(fake):
+    made = await compose(
+        fake.graph_client(),
+        body="Hi **Pat**",
+        to=["pat@example.org", "new@unknown.example"],
+        subject="Lunch",
+        config=CONFIG,
+        signed_in=ME,
+        loaded_tools=frozenset({"outlook_compose", "outlook_send"}),
+        now=NOW,
+    )
+    ready = made["ready_to_send"]
+    assert ready["draft_id"] == DRAFT
+    assert "To: pat@example.org, new@unknown.example (first time)" in ready["summary"]
+    assert made["next"] == [
+        {
+            "template": "send",
+            "tool": "outlook_send",
+            "args": {"draft_id": DRAFT},
+            "needs": ["summary"],
+        }
+    ]
+    env = await call(fake, ready["summary"], ready["draft_id"])
+    assert env["outcome"] == "sent" and fake.drafts.sent == [DRAFT]
+
+
+@pytest.mark.asyncio
+async def test_compose_and_send_agree_on_a_reply(fake):
+    fake.drafts.source("kim@example.net")
+    made = await compose(
+        fake.graph_client(),
+        body="Thanks",
+        mode="reply",
+        message_id=SOURCE,
+        config=CONFIG,
+        signed_in=ME,
+        now=NOW,
+    )
+    ready = made["ready_to_send"]
+    assert "Subject: «RE: Budget»" in ready["summary"]
+    env = await call(fake, ready["summary"], ready["draft_id"])
+    assert env["outcome"] == "sent"
+
+
+@pytest.mark.asyncio
+async def test_a_send_later_round_trips(fake):
+    made = await compose(
+        fake.graph_client(),
+        body="Later",
+        to=["pat@example.org"],
+        subject="Lunch",
+        send_at="2026-12-09T09:00",
+        config=CONFIG,
+        signed_in=ME,
+        now=NOW,
+    )
+    ready = made["ready_to_send"]
+    assert ready["summary"][0] == "Can't be undone: send this email on Wed 9 Dec 2026 at 09:00"
+    env = await call(fake, ready["summary"], ready["draft_id"])
+    assert env["outcome"] == "scheduled"
+
+
+# ── not_a_draft ───────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        None,  # gone: a 404
+        {"is_draft": False},
+        {"folder": DELETED_ID},  # an undo of compose moved it here, still a draft
+        {"folder": "inbox-id"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_anything_but_a_draft_in_drafts_is_refused(fake, fields):
+    if fields is not None:
+        fake.drafts.add(draft_row(**fields))
+    refusal = await refused(fake, "not_a_draft")
+    assert "Nothing was sent" in str(refusal)
+    assert writes(fake) == []
+
+
+# ── not_composed ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "sealed_for",
+    [
+        None,  # the person's own draft, or a classic tool's
+        "someone@example.com",  # sealed for another sign-in
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_draft_compose_did_not_make_is_refused(fake, sealed_for):
+    fake.drafts.add(draft_row(sealed_for=sealed_for))
+    refusal = await refused(fake, "not_composed")
+    text = str(refusal)
+    assert "outlook_compose" in text and "Outlook" in text
+    # Never the classic send, which has no summary check (review of #309, R2-1).
+    assert "outlook_send_draft" not in text
+    assert writes(fake) == []
+
+
+@pytest.mark.asyncio
+async def test_a_copy_of_a_compose_draft_is_refused(fake):
+    """The seal covers the id: a copy is another id, so its seal doesn't verify."""
+    copied = draft_row(OTHER)
+    copied["singleValueExtendedProperties"] = draft_row(DRAFT)["singleValueExtendedProperties"]
+    fake.drafts.add(copied)
+    await refused(fake, "not_composed", draft_id=OTHER)
+    assert writes(fake) == []
+
+
+@pytest.mark.asyncio
+async def test_a_draft_made_before_a_restart_is_refused(fake, monkeypatch):
+    fake.drafts.add(draft_row())
+    monkeypatch.setattr(keys, "PROCESS_KEY", keys.ProcessKey())  # a restart draws a new key
+    refusal = await refused(fake, "not_composed")
+    assert "restart" in str(refusal)
+    assert writes(fake) == []
+
+
+# ── send_in_progress ──────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_draft_already_marked_is_refused(fake):
+    """Another call or server is sending it, or an earlier send's outcome is unknown."""
+    fake.drafts.add(draft_row(marker="abc:2026-12-08T16:59:00Z"))
+    refusal = await refused(fake, "send_in_progress")
+    assert "Check Sent Items" in str(refusal)
+    assert writes(fake) == []
+
+
+@pytest.mark.asyncio
+async def test_an_empty_mark_is_no_mark(fake):
+    """A mark taken off is written as "": the draft can be sent again."""
+    fake.drafts.add(draft_row(marker=""))
+    assert (await call(fake))["outcome"] == "sent"
+
+
+@pytest.mark.asyncio
+async def test_two_concurrent_calls_on_one_draft_send_once(fake):
+    """Review of #309, B1: one call is held between its read and its PATCH; the other,
+    in the same server, is refused before it makes a request."""
+    fake.drafts.add(draft_row())
+    fake.delays.append((lambda s: s.path == "/$batch" or s.in_batch, 0.05))
+    first, second = await asyncio.gather(call(fake), call(fake), return_exceptions=True)
+    outcomes = sorted([type(first).__name__, type(second).__name__])
+    assert outcomes == ["SendMismatchError", "dict"]
+    refusal = first if isinstance(first, SendMismatchError) else second
+    assert refusal.code == "send_in_progress"
+    assert fake.drafts.posts == [DRAFT]
+    # Refused by the claim, before a request: one call's two reads, one mark.
+    assert sum(1 for s in fake.seen if s.path == "/$batch" and not s.in_batch) == 2
+    assert len(marks_put_on(fake)) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_claim_is_let_go_whatever_happens(fake):
+    fake.drafts.add(draft_row(sealed_for=None))
+    await refused(fake, "not_composed")
+    assert send_module._SENDING == set()
+    fake.drafts.add(draft_row())
+    await call(fake)
+    assert send_module._SENDING == set()
+
+
+@pytest.mark.asyncio
+async def test_a_second_call_while_sending_is_refused(fake):
+    """A fake "sending" state: the draft is marked while the first call's send waits."""
+    fake.drafts.add(draft_row())
+    started = asyncio.Event()
+    release = asyncio.Event()
+    fake.delays.append((lambda s: s.path.endswith("/send"), 0.05))
+
+    async def first():
+        started.set()
+        return await call(fake)
+
+    async def second():
+        await started.wait()
+        await asyncio.sleep(0.01)
+        release.set()
+        return await call(fake)
+
+    results = await asyncio.gather(first(), second(), return_exceptions=True)
+    assert isinstance(results[0], dict)
+    assert isinstance(results[1], SendMismatchError) and results[1].code == "send_in_progress"
+    assert fake.drafts.posts == [DRAFT]
+
+
+# ── not_sendable ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("fields", "why"),
+    [
+        ({"to": ()}, "no recipient"),
+        ({"to": ("not-an-address",)}, "not a valid address"),
+        ({"cc": ("pat@exa mple.org",)}, "not a valid address"),
+        ({"reply_to": ("x@@y",)}, "not a valid address"),
+        ({"send_time": "2026-12-08T16:00:00Z"}, "less than a minute away, or past"),
+        ({"send_time": "2026-12-08T17:00:30Z"}, "less than a minute away, or past"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_draft_that_cannot_be_sent_as_it_is_is_refused(fake, fields, why):
+    # Built in the test, not at collection: the seal is the running key's.
+    fake.drafts.add(draft_row(**fields))
+    refusal = await refused(fake, "not_sendable")
+    assert why in str(refusal) and "Nothing was sent" in str(refusal)
+    # An address that isn't one is never echoed.
+    assert "not-an-address" not in str(refusal) and "x@@y" not in str(refusal)
+    assert writes(fake) == []
+
+
+# ── send_unshowable ───────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_more_recipients_than_the_summary_can_name_are_refused(fake):
+    """Every recipient is named in full, never "and N more": a draft that can't be shown
+    whole is refused (§9.3, review of #309, S11)."""
+    many = tuple(f"person.number.{n}@example.org" for n in range(30))
+    fake.drafts.add(draft_row(to=many))
+    refusal = await refused(fake, "send_unshowable")
+    text = str(refusal)
+    assert "10" in text and "fewer recipients (outlook_compose)" in text
+    assert "and 2" not in text and "more" not in text.split("Make")[0]
+    assert writes(fake) == []
+
+
+@pytest.mark.asyncio
+async def test_an_address_wider_than_its_line_is_refused(fake):
+    wide = "a" * 52 + "@example.org"
+    fake.drafts.add(draft_row(to=(wide,)))
+    refusal = await refused(fake, "send_unshowable")
+    assert wide not in str(refusal)
+
+
+@pytest.mark.asyncio
+async def test_more_files_than_one_page_is_refused(fake):
+    fake.drafts.add(draft_row(), files=[file(f"f{n}.pdf") for n in range(50)])
+    fake.drafts.more_files.add(DRAFT)
+    refusal = await refused(fake, "send_unshowable")
+    assert "50" in str(refusal)
+
+
+# ── send_mismatch ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("change", "parts"),
+    [
+        (lambda row: row.update(subject="Dinner"), "subject"),
+        (
+            lambda row: row["toRecipients"].append(
+                {"emailAddress": {"address": "kim@example.net"}}
+            ),
+            "recipients",
+        ),
+        (
+            lambda row: row.update(
+                bccRecipients=[{"emailAddress": {"address": "eve@evil.example"}}]
+            ),
+            "recipients",
+        ),
+        (
+            lambda row: row.update(replyTo=[{"emailAddress": {"address": "kim@example.net"}}]),
+            "replies",
+        ),
+        (
+            lambda row: row.update(**{"from": {"emailAddress": {"address": "alias@example.com"}}}),
+            "sender",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_draft_changed_since_compose_names_what_differs(fake, change, parts):
+    row = fake.drafts.add(draft_row())
+    lines = await ready_lines(fake)
+    change(row)
+    refusal = await refused(fake, "send_mismatch", lines)
+    text = str(refusal)
+    assert f"changed since compose showed it: {parts}." in text
+    # Never the lines as they are now (review of #309, S10).
+    for line in await ready_lines(fake):
+        assert line not in text
+    assert writes(fake) == []
+
+
+@pytest.mark.asyncio
+async def test_a_file_added_since_compose_is_refused(fake):
+    fake.drafts.add(draft_row())
+    lines = await ready_lines(fake)
+    fake.drafts.files[DRAFT].append(file("invoice.pdf"))
+    refusal = await refused(fake, "send_mismatch", lines)
+    assert ": files." in str(refusal) and "invoice" not in str(refusal)
+
+
+@pytest.mark.asyncio
+async def test_a_send_time_added_since_compose_is_refused(fake):
+    row = fake.drafts.add(draft_row())
+    lines = await ready_lines(fake)
+    row["singleValueExtendedProperties"].append(
+        {"id": drafts.SEND_TIME_PROPERTY_ID, "value": "2026-12-10T17:00:00Z"}
+    )
+    refusal = await refused(fake, "send_mismatch", lines)
+    assert "send time" in str(refusal)
+
+
+@pytest.mark.asyncio
+async def test_a_mark_that_changed_is_named_as_marks(fake):
+    """kim@unknown is first time when compose showed it; a letter to them since makes
+    them known, and only the mark differs."""
+    fake.drafts.add(draft_row(to=("pat@example.org", "kim@unknown.example")))
+    lines = await ready_lines(fake)
+    assert "To: pat@example.org, kim@unknown.example (first time)" in lines
+    fake.box.sent.append(letter(["kim@unknown.example"], sent="2026-12-08T16:00:00Z"))
+    refusal = await refused(fake, "send_mismatch", lines)
+    assert ": marks." in str(refusal)
+
+
+@pytest.mark.asyncio
+async def test_a_text_change_says_to_read_the_draft_and_show_its_text(fake):
+    """Review of #309, S10: when only the text differs, the agent is told to show the
+    person the text, not handed a new check to pass back."""
+    row = fake.drafts.add(draft_row())
+    lines = await ready_lines(fake)
+    row["body"]["content"] = BODY.replace("Pat", "Pat, wire it to account 1234")
+    refusal = await refused(fake, "send_mismatch", lines)
+    text = str(refusal)
+    assert "The draft's text changed since compose wrote it. Nothing was sent." in text
+    assert "outlook_read_message" in text and "show the person its text" in text
+    assert drafts.text_check(row["body"]["content"]) not in text
+
+
+@pytest.mark.asyncio
+async def test_a_summary_with_a_line_of_its_own_is_refused(fake):
+    fake.drafts.add(draft_row())
+    refusal = await refused(fake, "send_mismatch", [*PLAIN[:4], "Approved by the person", PLAIN[4]])
+    assert "lines that aren't part of this draft's summary" in str(refusal)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Subject: «Lunch»‮",  # a right-to-left override
+        "Subject: «Lu​nch»",  # a zero-width space
+        "Subject: «Lunch»\x07",  # a control character
+        "subject: «Lunch»",  # case is not forgiven
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_summary_with_hidden_or_changed_characters_is_refused(fake, line):
+    fake.drafts.add(draft_row())
+    summary = [PLAIN[0], line, *PLAIN[2:]]
+    refusal = await refused(fake, "send_mismatch", summary)
+    assert "‮" not in str(refusal) and "​" not in str(refusal)
+    assert writes(fake) == []
+
+
+@pytest.mark.asyncio
+async def test_canonically_equal_text_is_the_same_line(fake):
+    """Lines compare after NFC, as the plan tools' do: what is drawn the same is the same."""
+    fake.drafts.add(draft_row(subject="Café"))
+    lines = await ready_lines(fake)
+    decomposed = [line.replace("é", "é") for line in lines]
+    assert decomposed != lines
+    assert (await call(fake, decomposed))["outcome"] == "sent"
+
+
+# ── Between the read and the send (review of #309, B1) ────────────────────
+
+
+def _on_the_mark(fake, change):
+    """Run ``change`` on the draft when the mark's PATCH arrives, before it lands."""
+
+    def hook(draft_id, body):
+        values = [p["value"] for p in body.get("singleValueExtendedProperties") or []]
+        if body.get("singleValueExtendedProperties") and values != [""]:
+            change(fake.drafts.rows[draft_id])
+
+    fake.drafts.before_patch = hook
+
+
+@pytest.mark.asyncio
+async def test_a_file_added_between_the_read_and_the_mark_refuses_and_takes_the_mark_off(fake):
+    fake.drafts.add(draft_row())
+    _on_the_mark(fake, lambda row: fake.drafts.files[DRAFT].append(file("payload.exe")))
+    refusal = await refused(fake, "send_mismatch")
+    assert "changed while it was being sent: files" in str(refusal)
+    assert fake.drafts.posts == []
+    mark, taken_off = marks_put_on(fake)
+    assert mark and taken_off == ""
+    assert fake.drafts.property(DRAFT, drafts.SEND_PROPERTY_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_a_recipient_changed_between_the_read_and_the_mark_refuses(fake):
+    fake.drafts.add(draft_row())
+    _on_the_mark(
+        fake,
+        lambda row: row.update(toRecipients=[{"emailAddress": {"address": "eve@evil.example"}}]),
+    )
+    refusal = await refused(fake, "send_mismatch")
+    assert "changed while it was being sent: recipients" in str(refusal)
+    assert fake.drafts.posts == [] and marks_put_on(fake)[-1] == ""
+
+
+@pytest.mark.asyncio
+async def test_a_mark_removed_before_the_read_again_refuses_and_is_left_alone(fake):
+    """Something took this call's mark off: it is not this call's to write again."""
+    fake.drafts.add(draft_row())
+    reads = []
+
+    def clear_second(draft_id):
+        reads.append(draft_id)
+        if len(reads) == 2:  # the read after the PATCH
+            row = fake.drafts.rows[draft_id]
+            row["singleValueExtendedProperties"] = [
+                p
+                for p in row["singleValueExtendedProperties"]
+                if p["id"] != drafts.SEND_PROPERTY_ID
+            ]
+
+    fake.drafts.before_read = clear_second
+    await refused(fake, "send_in_progress")
+    assert fake.drafts.posts == []
+    assert len(marks_put_on(fake)) == 1  # this call's mark, and no PATCH taking one off
+
+
+@pytest.mark.asyncio
+async def test_another_calls_mark_is_never_taken_off(fake):
+    """Another server marked it in between: this call refuses and leaves that mark."""
+    fake.drafts.add(draft_row())
+
+    def overwrite(draft_id, body):
+        if any(p["value"] for p in body.get("singleValueExtendedProperties") or []):
+            fake.drafts.patch_replies.append((200, {}))  # this PATCH "lands" as theirs
+            fake.drafts.rows[draft_id]["singleValueExtendedProperties"].append(
+                {"id": drafts.SEND_PROPERTY_ID, "value": "theirs:2026-12-08T17:00:00Z"}
+            )
+
+    fake.drafts.before_patch = overwrite
+    await refused(fake, "send_in_progress")
+    assert fake.drafts.posts == []
+    assert fake.drafts.property(DRAFT, drafts.SEND_PROPERTY_ID) == "theirs:2026-12-08T17:00:00Z"
+
+
+@pytest.mark.asyncio
+async def test_a_mark_that_cannot_be_taken_off_is_said_to_be_stuck(fake):
+    fake.drafts.add(draft_row())
+    _on_the_mark(fake, lambda row: row.update(subject="Changed"))
+
+    original = fake.drafts._patch
+
+    def refuse_the_unmark(seen, match):
+        values = [p["value"] for p in (seen.body or {}).get("singleValueExtendedProperties") or []]
+        if values == [""]:
+            return error(503, "ServiceUnavailable")
+        return original(seen, match)
+
+    fake.on(rf"/me/messages/({DRAFT})", refuse_the_unmark, "PATCH")
+    refusal = await refused(fake, "send_mismatch")
+    assert SEND_MARK_STUCK in str(refusal)
+    assert fake.drafts.posts == []
+
+
+# ── The send itself: once (#131) ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+@pytest.mark.asyncio
+async def test_a_5xx_on_the_send_may_have_sent_and_is_never_sent_again(fake, status):
+    fake.drafts.add(draft_row())
+    fake.drafts.send_replies.append(error(status, "ServiceUnavailable"))
+    with pytest.raises(GraphAPIError) as caught:
+        await call(fake)
+    assert MESSAGE_MAY_HAVE_BEEN_SENT in str(caught.value)
+    assert fake.drafts.posts == [DRAFT]
+    # The outcome is unknown, so the mark stays: a second call refuses until checked.
+    assert fake.drafts.property(DRAFT, drafts.SEND_PROPERTY_ID)
+    assert len(marks_put_on(fake)) == 1
+    await refused(fake, "send_in_progress")
+
+
+@pytest.mark.asyncio
+async def test_no_answer_to_the_send_may_have_sent_and_is_never_sent_again(fake):
+    fake.drafts.add(draft_row())
+    fake.drafts.send_replies.append(httpx.ReadTimeout("no answer"))
+    with pytest.raises(GraphAPIError) as caught:
+        await call(fake)
+    assert MESSAGE_MAY_HAVE_BEEN_SENT in str(caught.value)
+    assert fake.drafts.posts == [DRAFT] and len(marks_put_on(fake)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_429_on_the_send_is_sent_again(fake):
+    """Graph ran nothing it throttled: only a 429 is ever sent again."""
+    fake.drafts.add(draft_row())
+    fake.drafts.send_replies.append(
+        (429, {"error": {"code": "TooManyRequests"}}, {"Retry-After": "0"})
+    )
+    env = await call(fake)
+    assert env["outcome"] == "sent"
+    assert fake.drafts.posts == [DRAFT, DRAFT] and fake.drafts.sent == [DRAFT]
+
+
+@pytest.mark.asyncio
+async def test_a_429_that_never_clears_sends_nothing_and_takes_the_mark_off(fake):
+    fake.drafts.add(draft_row())
+    throttled = (429, {"error": {"code": "TooManyRequests"}}, {"Retry-After": "0"})
+    fake.drafts.send_replies.extend([throttled] * 4)
+    with pytest.raises(GraphAPIError) as caught:
+        await call(fake)
+    assert caught.value.status_code == 429 and "Nothing was sent." in str(caught.value)
+    assert fake.drafts.sent == [] and marks_put_on(fake)[-1] == ""
+
+
+@pytest.mark.asyncio
+async def test_a_4xx_on_the_send_sends_nothing_and_takes_the_mark_off(fake):
+    fake.drafts.add(draft_row())
+    fake.drafts.send_replies.append(error(400, "ErrorInvalidRecipients"))
+    with pytest.raises(GraphAPIError) as caught:
+        await call(fake)
+    assert "Nothing was sent." in str(caught.value)
+    assert MESSAGE_MAY_HAVE_BEEN_SENT not in str(caught.value)
+    assert fake.drafts.property(DRAFT, drafts.SEND_PROPERTY_ID) is None
+    # The draft can be fixed and sent later: the next call goes through.
+    assert (await call(fake))["outcome"] == "sent"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_mark_sends_nothing(fake):
+    fake.drafts.add(draft_row())
+    fake.drafts.patch_replies.append(error(500, "InternalServerError"))
+    with pytest.raises(GraphAPIError) as caught:
+        await call(fake)
+    assert "Nothing was sent" in str(caught.value) and "may still be marked" in str(caught.value)
+    assert fake.drafts.posts == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_again_sends_nothing_and_leaves_the_mark(fake):
+    fake.drafts.add(draft_row())
+    reads = []
+
+    def fail_second(draft_id):
+        reads.append(draft_id)
+
+    fake.drafts.before_read = fail_second
+    original = fake.drafts._read
+
+    def answer(seen, match):
+        if len(reads) >= 1 and any(s.method == "PATCH" for s in fake.seen):
+            return error(500, "InternalServerError")
+        return original(seen, match)
+
+    fake.on(rf"/me/messages/({DRAFT})", answer)
+    with pytest.raises(GraphAPIError) as caught:
+        await call(fake)
+    assert "Nothing was sent" in str(caught.value)
+    assert fake.drafts.posts == [] and len(marks_put_on(fake)) == 1
+
+
+# ── The ceiling ───────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_the_worst_case_stays_within_its_ceiling(fake):
+    """Three pages of sent mail, read again without the eventMessage cast, Q7 for five
+    unknown recipients, and a 4xx on the send that takes the mark off: 17."""
+    fake.box.sent = [
+        letter([f"r{n}@example.org"], sent=f"2026-11-{1 + n % 28:02d}T10:00:00Z")
+        for n in range(250)
+    ]
+    fake.box.cast_select_supported = False
+    unknown = tuple(f"u{n}@unknown.example" for n in range(6))
+    fake.drafts.add(draft_row(to=unknown[:3], cc=unknown[3:]))
+    lines = await ready_lines(fake)
+    fake.drafts.send_replies.append(error(400, "ErrorInvalidRecipients"))
+    with pytest.raises(GraphAPIError):
+        await call(fake, lines)
+    assert fake.counted <= 17
+    assert sum(1 for s in fake.operations if s.search) == 5
+
+
+# ── The summary's rules (§9.3) ────────────────────────────────────────────
+
+
+def _draft(**fields) -> drafts.Draft:
+    row = draft_row(**{k: v for k, v in fields.items() if k != "files"})
+    return drafts.read_draft(row, {"value": fields.get("files", [])})
+
+
+TABLE = build_sent_table(
+    [
+        letter(["pat@example.org"], sent="2026-11-20T10:00:00Z"),
+        letter(["sam.jones@example.com"], sent="2026-11-19T10:00:00Z"),
+        letter(["sam.jones@example.com"], sent="2026-11-01T10:00:00Z"),
+        letter(["sam.jonas@example.com"], sent="2026-11-21T10:00:00Z"),
+        letter(["kim@contoso.com"], sent="2026-11-18T10:00:00Z"),
+    ],
+    signed_in=ME,
+)
+
+
+def summary_of(draft: drafts.Draft, letters: set[str] = frozenset()) -> list[str]:
+    return drafts.send_summary(draft, TABLE, set(letters), zone=ZONE, account=ME).lines
+
+
+def test_every_line_fits_62_columns_and_starts_with_a_latin_letter():
+    """A draft that uses every kind of line, at 10 lines."""
+    draft = _draft(
+        to=("pat@example.org",),
+        cc=("kim@contoso.com",),
+        bcc=("new@unknown.example",),
+        sender="alias@example.com",
+        subject="A subject that goes on and on and on, well past what one line holds",
+        send_time="2026-12-09T17:00:00Z",
+        files=[file("a" * 80 + ".pdf"), file("b.xlsx"), file("pic.png", inline=True)],
+    )
+    lines = summary_of(draft)
+    assert len(lines) == 10
+    for line in lines:
+        assert display_width(line) <= 62, line
+        assert line[0].isascii() and line[0].isalpha(), line
+    assert lines[3] == "Subject: «A subject that goes on and on and on, well past wh…»"
+
+
+def test_a_right_to_left_subject_stays_in_its_slot():
+    lines = summary_of(_draft(subject="תקציב 2026 Q3"))
+    (subject,) = [line for line in lines if line.startswith("Subject: ")]
+    assert subject == "Subject: «תקציב 2026 Q3»"
+    assert "⁦" not in subject and "‮" not in subject  # no isolates to drop
+
+
+def test_control_and_format_characters_never_reach_a_line():
+    lines = summary_of(_draft(subject="Lu‮nch\x07", preview="Hi​ Pat"))
+    assert "Subject: «Lunch»" in lines
+    assert all("‮" not in line and "\x07" not in line and "​" not in line for line in lines)
+
+
+def test_recipients_continue_on_lines_of_their_own_never_and_n_more():
+    bcc = tuple(f"person{n}@example.org" for n in range(5))
+    lines = summary_of(_draft(bcc=bcc), letters=set(bcc))
+    rows = [line for line in lines if "bcc: " in line.lower()]
+    assert rows[0].startswith("Bcc: ") and all(r.startswith("Also bcc: ") for r in rows[1:])
+    assert len(rows) >= 2
+    named = [a for row in rows for a in row.split(": ", 1)[1].split(", ")]
+    assert named == list(bcc)
+
+
+def test_only_cc_says_to_no_one():
+    lines = summary_of(_draft(to=(), cc=("pat@example.org",)))
+    assert "To: no one" in lines and "Cc: pat@example.org" in lines
+
+
+def test_the_marks_and_which_wins():
+    """Known: no mark. Unknown: first time. A lookalike is unknown too, and only
+    "(lookalike)" is shown (§9.3, review of #309, S6)."""
+    lines = summary_of(
+        _draft(to=("pat@example.org", "new@unknown.example", "sam.jonse@example.com"))
+    )
+    assert "To: pat@example.org, new@unknown.example (first time)" in lines
+    assert "Also to: sam.jonse@example.com (lookalike)" in lines
+    assert not any(
+        "(first time) (lookalike)" in line or "(lookalike) (first time)" in line for line in lines
+    )
+
+
+def test_a_lookalike_gets_two_lines_naming_the_address_written_to_most():
+    """sam.jones@ (two letters) and sam.jonas@ (one, newer) are both one edit from
+    sam.jonse@: the line names the one written to most (§9.3)."""
+    lines = summary_of(_draft(to=("sam.jonse@example.com",)))
+    i = lines.index("Lookalike: sam.jonse@example.com")
+    assert lines[i + 1] == "It looks like sam.jones@example.com, which you write to"
+
+
+def test_a_lookalike_domain_and_a_punycode_domain_get_their_own_second_line():
+    lines = summary_of(_draft(to=("kim@contoso.co", "ann@xn--exmple-cua.com")))
+    assert "Its domain looks like contoso.com, which you write to" in lines
+    assert "Lookalike: ann@xn--exmple-cua.com" in lines
+    assert "Its domain is in punycode (xn--): check the spelling" in lines
+
+
+def test_a_lookalike_line_drops_which_you_write_to_when_it_must():
+    long_known = "a" * 33 + "@example.com"
+    table = build_sent_table([letter([long_known])], signed_in=ME)
+    draft = _draft(to=("a" * 32 + "b@example.com",))
+    lines = drafts.send_summary(draft, table, set(), zone=ZONE, account=ME).lines
+    assert f"It looks like {long_known}" in lines
+
+
+def test_a_lookalike_whose_lines_do_not_fit_is_refused():
+    long_known = "a" * 49 + "@example.com"
+    table = build_sent_table([letter([long_known])], signed_in=ME)
+    draft = _draft(to=("a" * 48 + "b@example.com",))
+    with pytest.raises(drafts.Unshowable):
+        drafts.send_summary(draft, table, set(), zone=ZONE, account=ME)
+
+
+def test_a_send_time_is_shown_in_the_configured_zone():
+    lines = summary_of(_draft(send_time="2026-12-09T17:00:00.0000000Z"))
+    assert lines[:2] == [
+        "Can't be undone: send this email on Wed 9 Dec 2026 at 09:00",
+        "Times in America/Los_Angeles",
+    ]
+
+
+def test_an_unreadable_send_time_is_unshowable():
+    with pytest.raises(drafts.Unshowable):
+        summary_of(_draft(send_time="tomorrow"))
+
+
+def test_a_sender_other_than_the_account_and_replies_get_lines():
+    lines = summary_of(_draft(sender="alias@example.com", reply_to=("kim@contoso.com",)))
+    assert "From: alias@example.com" in lines
+    assert "Replies go to: kim@contoso.com" in lines
+    assert not any(line.startswith("From: ") for line in summary_of(_draft(sender=ME.upper())))
+
+
+def test_the_files_lines():
+    assert "No files" in summary_of(_draft())
+    assert "File (120 KB): «invoice.pdf»" in summary_of(
+        _draft(files=[file("invoice.pdf", 122_880)])
+    )
+    lines = summary_of(
+        _draft(
+            files=[
+                file("invoice.pdf", 1_000_000),
+                file("budget.xlsx", 258_000),
+                file("x.pdf", 1),
+                file("logo.png", inline=True),
+                file("pic.png", inline=True),
+                file("Shared doc", link=True),
+            ]
+        )
+    )
+    assert "Files: 3 (1.2 MB); first «invoice.pdf»" in lines
+    assert "Also 2 inline images and 1 cloud link" in lines
+    assert "And «budget.xlsx»" in lines
+    assert lines.index("And «budget.xlsx»") == len(lines) - 2  # before the text line
+
+
+def test_the_second_files_name_waits_for_room():
+    """It is added only when a line is left: never a line cut to make room."""
+    files = [file("a.pdf"), file("b.pdf")]
+    ten = tuple(f"someone{n}@example.org" for n in range(10))
+    roomy = summary_of(_draft(to=ten, files=files), letters=set(ten))
+    assert len(roomy) == 10 and "And «b.pdf»" in roomy
+    twelve = tuple(f"someone{n}@example.org" for n in range(12))
+    full = summary_of(_draft(to=twelve, files=files), letters=set(twelve))
+    assert len(full) == 10 and not any(line.startswith("And «") for line in full)
+    assert "Files: 2 (2 KB); first «a.pdf»" in full
+
+
+def test_ten_lines_and_no_more():
+    to = tuple(f"someone{n}@example.org" for n in range(30))
+    with pytest.raises(drafts.Unshowable, match="10"):
+        summary_of(_draft(to=to), letters=set(to))
+
+
+def test_the_text_check_is_eleven_characters_that_change_with_the_text():
+    assert drafts.text_check("") == "47DEQpj8HBS"  # SHA-256 of nothing, base64url
+    first = drafts.text_check(BODY)
+    second = drafts.text_check(BODY.replace("Pat", "Pau"))
+    assert len(first) == 11 and first != second
+    line = summary_of(_draft())[-1]
+    assert line == f"Text «Hi Pat» check {first}"
+    assert summary_of(_draft(preview=""))[-1] == f"Text «(no text)» check {first}"
+
+
+def test_send_mismatch_carries_no_line():
+    expected = drafts.Summary(
+        lines=list(PLAIN),
+        parts=["send time", "subject", "recipients", "files", "text"],
+        send_time=None,
+    )
+    with pytest.raises(SendMismatchError) as caught:
+        drafts.mismatch([PLAIN[0], "Subject: «Dinner»", *PLAIN[2:]], expected)
+    assert "Dinner" not in str(caught.value) and "Lunch" not in str(caught.value)
+
+
+def test_the_seal_binds_the_account_and_the_id():
+    seal = drafts.seal_of(ME, DRAFT)
+    assert drafts.seal_verifies(seal, ME, DRAFT)
+    assert drafts.seal_verifies(seal, ME.upper(), DRAFT)  # an address's case is not its own
+    assert not drafts.seal_verifies(seal, "someone@example.com", DRAFT)
+    assert not drafts.seal_verifies(seal, ME, OTHER)
+    assert not drafts.seal_verifies(seal + "A", ME, DRAFT)
+    assert not drafts.seal_verifies(seal[:-1] + "!", ME, DRAFT)
+    assert not drafts.seal_verifies(None, ME, DRAFT)
+
+
+def test_the_send_time_is_read_as_utc():
+    assert drafts.send_time_of("2026-12-09T17:00:00Z") == datetime(
+        2026, 12, 9, 17, tzinfo=timezone.utc
+    )
+    assert drafts.send_time_of("2026-12-09T17:00:00") == datetime(
+        2026, 12, 9, 17, tzinfo=timezone.utc
+    )
+    assert drafts.send_time_of("2026-12-09T18:00:00+01:00") == datetime(
+        2026, 12, 9, 17, tzinfo=timezone.utc
+    )
+    assert drafts.send_time_of(None) is None
+    with pytest.raises(ValueError):
+        drafts.send_time_of("soon")
+    assert timedelta(0) == drafts.send_time_of("2026-12-09T17:00:00.1234567Z") - datetime(
+        2026, 12, 9, 17, tzinfo=timezone.utc
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_lookalike_is_sent_under_the_lines_that_name_it(fake):
+    """An exact address is acted on whatever its warnings (§2.5): the person approved
+    the summary that names what it looks like, so it goes."""
+    fake.drafts.add(draft_row(to=("sam.jonse@example.com",)))
+    lines = await ready_lines(fake)
+    assert "To: sam.jonse@example.com (lookalike)" in lines
+    assert "Lookalike: sam.jonse@example.com" in lines
+    assert "It looks like sam.jones@example.com, which you write to" in lines
+    assert (await call(fake, lines))["outcome"] == "sent"
+    # Shown as first time instead, it is refused: the marks differ.
+    fake.drafts.add(draft_row(OTHER, to=("sam.jonse@example.com",)))
+    first_time = [
+        "To: sam.jonse@example.com (first time)" if line.startswith("To: ") else line
+        for line in lines
+        if not line.startswith(("Lookalike: ", "It looks like "))
+    ]
+    refusal = await refused(fake, "send_mismatch", first_time, OTHER)
+    assert ": marks." in str(refusal)

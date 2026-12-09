@@ -23,6 +23,8 @@ import ast
 import re
 from pathlib import Path
 
+import pytest
+
 _TESTS = Path(__file__).parent
 _NEVER_SEND = {"integration", "live", "live_write"}
 _SENDING_TOOLS = {"send_message", "send_draft", "send_with_attachments", "reply", "forward"}
@@ -129,10 +131,19 @@ def test_the_send_tier_keeps_to_its_own_files():
     assert "test_live_send.py" in {n for n, t in _files().items() if "live_send" in _markers(t)}
 
 
-def test_the_send_tier_goes_through_its_fixtures():
+def _send_tier_files() -> dict[str, ast.AST]:
+    return {name: tree for name, tree in _files().items() if "live_send" in _markers(tree)}
+
+
+def test_the_send_tier_files_are_found():
+    assert {"test_live_send.py", "test_live_intent_send.py"} <= set(_send_tier_files())
+
+
+@pytest.mark.parametrize("name", sorted(_send_tier_files()))
+def test_the_send_tier_goes_through_its_fixtures(name):
     """No raw client and no Graph client of its own: the send guard is installed
     for the whole test either way, but a raw call is a shape this tier never needs."""
-    tree = _files()["test_live_send.py"]
+    tree = _send_tier_files()[name]
     imported = {
         (node.module or "") if isinstance(node, ast.ImportFrom) else alias.name
         for node in ast.walk(tree)
@@ -147,7 +158,7 @@ def test_the_send_tier_goes_through_its_fixtures():
         and isinstance(node.func, ast.Name)
         and node.func.id in ("GraphClient", "GraphServiceClient")
     ]
-    assert not built, "test_live_send.py builds a Graph client; use send_graph_client"
+    assert not built, f"{name} builds a Graph client; use send_graph_client"
 
 
 def test_the_check_sees_a_send():

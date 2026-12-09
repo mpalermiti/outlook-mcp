@@ -241,9 +241,21 @@ def test_the_plan_rule_says_how_a_plan_is_approved_and_carried_out():
     assert "If refused, tell them why before planning again" in flat
 
 
+def test_the_same_rule_sends_only_the_summary_compose_returned():
+    """7b step 1 (§12.7): a draft is sent under compose's `ready_to_send.summary`, shown
+    to the person and passed back unchanged, as a plan's `says` is. The rule replaced
+    text rather than adding a bullet: every selection stays within 4,000 characters."""
+    text = guidance.build_instructions(_loaded({"intents"}))
+    (rule,) = [b for b in _bullets(text) if "`ready_to_send.summary`" in b]
+    flat = " ".join(rule.split())
+    assert "Show the person a plan's `says` or a draft's `ready_to_send.summary`" in flat
+    assert "only once they approve, pass it unchanged as `summary`" in flat
+    assert len(guidance.build_instructions(_loaded(set(toolsets.TOOL_GROUPS.values())))) == 3_979
+
+
 def test_the_undo_rule_waits_for_outlook_undo_and_still_fits():
     """7a step 4 registers outlook_undo, so every intents selection sends the rule, and
-    still fits the 4,000-character cap (3,968 with every group loaded)."""
+    still fits the 4,000-character cap (3,979 with every group loaded, from 7b step 1)."""
     (undo,) = [r for r in guidance.INTENT_RULES if "outlook_undo" in r]
     for label, loaded in INTENT_SELECTIONS:
         assert "outlook_undo" in loaded, label

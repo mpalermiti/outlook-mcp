@@ -1,12 +1,12 @@
-"""``outlook_compose``: a draft for the user to review, and never a send (§12.6, §9.1).
+"""``outlook_compose``: a draft for the user to review, and never a send (§12.6, §12.12).
 
 One call, no plan: compose writes one draft in the user's own Drafts folder. **It
 never sends.** The draft is made by the classic drafts code
 (``mail_drafts.create_draft``) through the counted SDK client: a new one with a
 POST to the user's messages, a reply or forward with createReply, createReplyAll
-or createForward, its body then patched in above the quote. Nothing here names a
+or createForward, its body then patched in above the quote. Nothing here makes a
 sending call, and ``tests/test_intent_compose.py`` holds that no request it makes is
-one the live-test guard counts as a send.
+one the live-test guard counts as a send. ``outlook_send`` is the tool that sends.
 
 - **Recipients.** ``to``, ``cc`` and ``bcc`` take addresses, or names. A name is
   resolved with purpose ``act`` (§2.2): used only when it is a single person the
@@ -16,41 +16,49 @@ one the live-test guard counts as a send.
   address it resolved to.
 - **Who** (§5.3). Every recipient of the draft as stored (Graph picks a reply's)
   comes back as ``{address, known, warnings}``: known when the sent table, a search
-  of older sent mail (Q7, for up to five it doesn't hold) or the name's resolution
-  says the user has written to it; the warnings of §2.5. An exact address is
-  drafted whatever its warnings: they travel in the answer.
+  of older sent mail (Q7, for up to five it doesn't hold, in sorted order, as
+  ``outlook_send`` reads them) or the name's resolution says the user has written to
+  it; the warnings of §2.5. An exact address is drafted whatever its warnings: they
+  travel in the answer.
 - **Body.** Read as Markdown, the safe subset ``_mail_body`` converts; plain text
   reads the same. So the tool takes no ``is_markdown``, and the INSTRUCTIONS bullet
   about it is not sent to a process that loads only the intent tools.
+- **A send time** (``send_at``, 7b): an instant 5 minutes to 30 days ahead, written on
+  the draft as PR_DEFERRED_SEND_TIME (``create_draft``'s ``deferred_send_datetime``).
+  Exchange holds it until ``/send``; nothing is sent here.
+- **The seal** (§12.12). Every draft compose writes is marked, in one PATCH after it
+  exists, with ``draft_summary.seal_of``: the only way ``outlook_send`` knows a draft
+  is compose's. A seal that can't be written leaves ``ready_to_send`` null
+  (``not_ready: "unsealed"``); the draft stays, for the person to send from Outlook.
+- **``ready_to_send``** (§12.12): ``{summary, draft_id}``, the summary
+  ``outlook_send`` will accept, computed by the same function from a read-back of the
+  fields send reads, or null with ``understood.not_ready`` saying why. ``next`` then
+  offers ``outlook_send``. Compose's answer is the only place a summary comes from.
 - **Receipt** (§6.1). The draft (undo moves it to Deleted Items) and, for a reply or
   a forward, the original's read state when making the draft marked it read:
-  Exchange does that as part of the create.
+  Exchange does that as part of the create. Its version is read after the seal.
 - **After the write** nothing fails the call: a read that fails leaves a field empty.
 
-Not built in 7a, against the contracts' page: ``finish`` and ``draft_id`` (editing a
-draft has no receipt op that undoes it), ``files``, ``importance``, and
-``ready_to_send``, which waits for the tool it feeds (7b).
+Not built, against the contracts' page: ``finish`` and ``draft_id`` (editing a draft
+has no receipt op that undoes it), ``files`` and ``importance`` (§12.13).
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
 
 from outlook_mcp.intents import budget, private, receipts, shapes
+from outlook_mcp.intents import draft_summary as drafts
 from outlook_mcp.intents.budget import BudgetExhausted, RequestBudget
-from outlook_mcp.intents.envelope import build_next, others_wrote, section, suggestion
+from outlook_mcp.intents.envelope import build_next, others_wrote, section, suggestion, utc
 from outlook_mcp.intents.people import (
-    is_meeting_message,
     is_valid_address,
     person_warnings,
     recipients,
 )
 from outlook_mcp.intents.resolver import (
-    RECIPIENTS_SELECT,
-    SEARCH_TOP,
-    SENT_PATH,
     Candidate,
     Filters,
     Lookup,
@@ -58,7 +66,7 @@ from outlook_mcp.intents.resolver import (
     open_lookup,
     resolve,
 )
-from outlook_mcp.intents.transport import IntentGraph, build_url
+from outlook_mcp.intents.transport import IntentGraph
 from outlook_mcp.permissions import CATEGORY_MAIL_DRAFTS
 from outlook_mcp.tools import mail_drafts
 from outlook_mcp.validation import validate_graph_id
@@ -69,18 +77,37 @@ FIELDS = ("to", "cc", "bcc")
 RECIPIENTS_MAX = 50
 SUBJECT_MAX = 255
 CANDIDATES = 5
-# Q7 reads, for recipients the sent table doesn't hold (§2.6), as `send` will make.
-LETTERS_CHECKED = 5
+# Q7 reads, for recipients the sent table doesn't hold (§2.6), as `outlook_send` makes.
+LETTERS_CHECKED = drafts.LETTERS_CHECKED
 # Held back from resolving names for what follows them: the draft's own requests (at
 # most six: the original's read state before and after, createReply, the body PATCH,
-# the classic read-back and this one) and the Q7 reads.
-WRITE_RESERVE = 6 + LETTERS_CHECKED
-READ_BACK = "id,conversationId,subject,toRecipients,ccRecipients,bccRecipients,isDraft"
+# the classic read-back and this one), three more from 7b (the seal's PATCH, the
+# draft's files and Drafts' id, read with it) and the Q7 reads.
+WRITE_RESERVE = 6 + 3 + LETTERS_CHECKED
+# What compose reads back beyond what `outlook_send` reads: the draft's id and thread.
+READ_BACK_ALSO = ",id,conversationId"
+# A send time (§12.12): at least this far ahead, and at most this far.
+LATER_MIN = timedelta(minutes=5)
+LATER_MAX = timedelta(days=30)
 TOO_MANY_NAMES = (
     "Resolving these names used up the Graph requests this call may make, before "
     "anything was written. Nothing was written. Pass addresses for some of them "
     '(outlook_find(kind="person") finds one).'
 )
+
+
+def _later(value: object, zone: str, now: datetime) -> str | None:
+    """``send_at`` (§12.12): a typed instant (§3), 5 minutes to 30 days ahead, in UTC."""
+    if value is None:
+        return None
+    if private.is_date_only(value):
+        raise ValueError("send_at is a time, not a date: 2026-12-09T09:00, or +2h.")
+    moment = private.due_time(value, "send_at", zone, now)["utc"]
+    if moment - now < LATER_MIN:
+        raise ValueError("send_at must be at least 5 minutes from now.")
+    if moment - now > LATER_MAX:
+        raise ValueError("send_at must be at most 30 days from now.")
+    return utc(moment)
 
 
 def _check(body, to, cc, bcc, subject, mode, message_id) -> list[tuple[str, int, str]]:
@@ -148,42 +175,19 @@ async def _resolve_names(
     return resolved, named, pending, names
 
 
-async def _letters(graph: IntentGraph, addresses: list[str]) -> set[str]:
-    """Q7 (§2.6): which of ``addresses`` older sent mail shows a letter to."""
-    if not addresses:
-        return set()
-    urls = [
-        build_url(
-            SENT_PATH,
-            {"$search": f'"recipients:{a}"', "$select": RECIPIENTS_SELECT, "$top": SEARCH_TOP},
-        )
-        for a in addresses
-    ]
-    found = set()
-    for address, reply in zip(addresses, await graph.batch(urls), strict=True):
-        if not 200 <= (reply.get("status") or 0) < 300:
-            continue
-        rows = (reply.get("body") or {}).get("value") or []
-        # A search hit counts only when the letter really lists the address (P-SE1).
-        if any(
-            not is_meeting_message(row) and any(a == address for a, _ in recipients(row))
-            for row in rows
-        ):
-            found.add(address)
-    return found
-
-
 async def _whos(
     lookup: Lookup, people: list[tuple[str, str | None]], named: dict[str, Candidate]
-) -> tuple[dict, list[str]]:
+) -> tuple[dict, list[str], set[str]]:
     """``Who`` (§5.3) for each ``(address, name on the draft)``: whether the user has
     written to it, and its warnings (§2.5), from the sent table, Q7 and the names' own
     resolutions. The name is read as the resolver reads one (review of #298, M3): a
     reply's recipient is Graph's pick, under the name its sender gave, and a known
     name at another address is the commonest spoof.
 
-    Also returns the unknown addresses past the ``LETTERS_CHECKED`` that Q7 read: their
-    ``first_time`` comes from the scanned letters alone.
+    Q7 reads the first ``LETTERS_CHECKED`` addresses the sent table doesn't hold, in
+    sorted order, as ``outlook_send`` reads them, so ``ready_to_send``'s marks are the
+    ones send recomputes. Also returns the unknown addresses past those, whose
+    ``first_time`` comes from the scanned letters alone, and the addresses Q7 found.
     """
     table = await lookup.sent_table()
     names: dict[str, str | None] = {}
@@ -191,12 +195,8 @@ async def _whos(
         if not names.get(address):
             names[address] = name if name and name.casefold() != address else None
     unique = list(names)
-    unknown = [
-        a
-        for a in unique
-        if is_valid_address(a) and table.get(a) is None and not (a in named and named[a].known)
-    ]
-    letters = await _letters(lookup.graph, unknown[:LETTERS_CHECKED])
+    unknown = drafts.unknown_recipients(unique, table)
+    letters = await drafts.letters_to(lookup.graph, unknown[:LETTERS_CHECKED])
     out: dict[str, dict] = {}
     for address in unique:
         if not is_valid_address(address):
@@ -220,7 +220,10 @@ async def _whos(
             if w["code"] not in codes:
                 codes.append(w["code"])
         out[address] = shapes.who(address, known=written, warnings=codes)
-    return out, unknown[LETTERS_CHECKED:]
+    # Past the five Q7 read, those known only through their name's resolution aren't
+    # unconfirmed: that resolution found their letters.
+    past = [a for a in unknown[LETTERS_CHECKED:] if not (a in named and named[a].known)]
+    return out, past, letters
 
 
 def _unchecked(addresses: list[str]) -> dict:
@@ -241,20 +244,24 @@ async def compose(
     subject: str | None = None,
     mode: str = "new",
     message_id: str | None = None,
+    send_at: str | None = None,
     config: Any,
     signed_in: str | None = None,
     loaded_tools: frozenset[str] = frozenset(),
     now: datetime | None = None,
 ) -> dict:
-    """Write one draft (§12.6); never send it.
+    """Write one draft (§12.6, §12.12); never send it.
 
+    ``send_at`` is when the draft goes once it is sent, held by Exchange until then.
     ``signed_in`` is the saved sign-in (one of the user's own addresses, and the one
-    the receipt names); ``loaded_tools`` the tools ``next`` may name; ``now`` is
-    fixed by tests.
+    the receipt and the seal name); ``loaded_tools`` the tools ``next`` may name;
+    ``now`` is fixed by tests.
     """
     private.gate(config, CATEGORY_MAIL_DRAFTS, TOOL)
     moment = now or datetime.now(timezone.utc)
     entries = _check(body, to, cc, bcc, subject, mode, message_id)
+    zone = private.write_zone(config.timezone)
+    later_utc = _later(send_at, zone, moment)
     given = dict(zip(FIELDS, (to, cc, bcc), strict=True))
     account = private.require_account(signed_in)
     # Built before anything is written: the op for the original's read state, which
@@ -309,6 +316,7 @@ async def compose(
             body,
             lists["cc"],
             lists["bcc"],
+            deferred_send_datetime=later_utc,
             is_markdown=True,
             reply_to_message_id=message_id if mode in ("reply", "reply_all") else None,
             reply_all=mode == "reply_all",
@@ -317,10 +325,17 @@ async def compose(
         )
         draft_id = made["draft_id"]
 
-        # After the write: nothing below may fail the call.
-        stored = await private.after_write(
-            lookup.graph.get(f"/me/messages/{quote(draft_id, safe='')}", {"$select": READ_BACK}), {}
+        # After the write: nothing below may fail the call. First the seal, then the
+        # read-back, so the receipt's version is the draft's as sealed (§12.12).
+        sealed = await private.after_write(_seal(lookup.graph, account, draft_id), False)
+        read = await private.after_write(
+            lookup.graph.get_many(
+                [*drafts.draft_reads(draft_id, also=READ_BACK_ALSO), drafts.DRAFTS_READ],
+                prefer=drafts.HTML,
+            ),
+            None,
         )
+        stored = read[0] if read and isinstance(read[0], dict) else {}
         ops, missing = [], []
         try:
             ops.append(
@@ -346,9 +361,13 @@ async def compose(
         }
         everyone = [person for field in FIELDS for person in on_draft[field]]
         checks = await private.after_write(_whos(lookup, everyone, named), None)
+        # Read at the start of the call, before anything was written: no request now.
+        table = await private.after_write(lookup.sent_table(), None)
 
     checked = checks is not None
-    whos, unconfirmed = checks if checked else (_unchecked([a for a, _ in everyone]), [])
+    whos, unconfirmed, letters = (
+        checks if checked else (_unchecked([a for a, _ in everyone]), [], set())
+    )
     item = {
         "kind": "draft",
         "id": draft_id,
@@ -365,11 +384,29 @@ async def compose(
         "names": names,
         "recipients_checked": checked,
     }
+    if later_utc is not None:
+        understood["send_at"] = later_utc
     if unconfirmed:
-        # Older sent mail was searched for five unknown addresses, as `send` will; these
-        # are `first_time` by the scanned letters alone.
+        # Older sent mail was searched for five unknown addresses, as `outlook_send`
+        # does; these are `first_time` by the scanned letters alone.
         understood["first_time_unconfirmed"] = unconfirmed
-    return private.answer(
+    if not sealed:
+        lines, not_ready, why = None, drafts.UNSEALED, None
+    elif read is None or not checked or table is None:
+        lines, not_ready, why = None, drafts.UNREAD, None
+    else:
+        lines, not_ready, why = drafts.readiness(
+            read, table, letters, draft_id=draft_id, account=account, zone=zone, now=moment
+        )
+    ready = None if lines is None else {"summary": lines, "draft_id": draft_id}
+    if not_ready is not None:
+        understood["not_ready"] = not_ready
+        if why is not None:
+            understood["not_ready_why"] = why
+    offers = []
+    if ready is not None:
+        offers.append(suggestion("send", "outlook_send", {"draft_id": draft_id}, ["summary"]))
+    env = private.answer(
         TOOL,
         "done",
         now=moment,
@@ -379,7 +416,18 @@ async def compose(
         ops=ops,
         signed_in=account,
         missing=missing,
+        next=build_next(offers, loaded_tools),
     )
+    env["ready_to_send"] = ready
+    return env
+
+
+async def _seal(graph: IntentGraph, account: str, draft_id: str) -> bool:
+    """Mark the draft as compose's (§12.12): one PATCH of the seal and nothing else."""
+    await graph.write(
+        "PATCH", drafts.draft_path(draft_id), drafts.seal_body(drafts.seal_of(account, draft_id))
+    )
+    return True
 
 
 def _candidates(

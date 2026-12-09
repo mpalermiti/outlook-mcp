@@ -564,15 +564,27 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # rule, mail to 5), -14, which buys back the window examples "(today, +7d, A/B)". find
 # 245, a 368-character description; the thirteen 2,290; default + intents 84 / 13,495;
 # `intents` alone 22 / 3,494; all groups 91 / 14,650: main's numbers. No raise.
-INTENT_TOOLS_CEILING = 2_290
+#
+# 7b step 1, `outlook_send` (§9.3, §12.7), at the owner's ~200 per tool: 104, a
+# 126-character description within the two lines an approval prompt folds to (P-UI1
+# amendment, item 4) and two arguments, `summary` and `draft_id`. compose gains
+# `send_at` (+8 for the schema), paid for by its own description (313 to 282
+# characters: "Write a draft" to "A draft", "unclear: candidates, nothing written"):
+# still 213. The fourteen are 2,394; default + intents 85 / 13,599; `intents` alone
+# 23 / 3,598; all groups 92 / 14,754. Raised by send's 104 alone: 2,290 to 2,394, and
+# `intents` alone 3,510 to 3,614. Default + intents still fits 13,600. The instructions
+# with every group loaded are 3,979 characters (3,968 before; cap 4,000): the plan
+# bullet now covers compose's `ready_to_send` too, paid for by shortening four others.
+INTENT_TOOLS_CEILING = 2_394
 INTENTS_SELECTION_CEILING = 13_600
 
 # `intents` on its own (the contracts' template selection, §10.7): the intent tools,
 # the follow-up core of seven classic tools their suggestions point to (§10.5) and
 # the two account tools. Measured 14 / 2,162 with the core; 7 / 1,063 before it;
 # 18 / 2,821 with the four private tools (raised with the intent tools' ceiling above);
-# 20 / 3,177 with tidy and carry_out too; 22 / 3,474 with schedule and undo.
-INTENTS_ALONE_CEILING = 3_510
+# 20 / 3,177 with tidy and carry_out too; 22 / 3,474 with schedule and undo; 23 / 3,598
+# with send (7b step 1), raised by its 104.
+INTENTS_ALONE_CEILING = 3_614
 
 
 def test_the_intent_tools_fit_their_own_ceiling_and_leave_the_default_alone():
@@ -585,11 +597,11 @@ def test_the_intent_tools_fit_their_own_ceiling_and_leave_the_default_alone():
     assert [e for e in enabled if e["name"] not in intent_names] == default
     assert _proxy_tokens(default) <= DEFAULT_SURFACE_CEILING
     # The read and plan tools are read-only, the private ones additive writes, and the
-    # act tool destructive (§9.1).
+    # act tools destructive (§9.1).
     for e in intent_tools:
         reads = e["name"] in toolsets.READ_ONLY
         assert e["annotations"]["readOnlyHint"] is reads, e["name"]
-        if e["name"] == "outlook_carry_out":
+        if e["name"] in ("outlook_carry_out", "outlook_send"):
             assert e["annotations"]["destructiveHint"] is True
         else:
             assert reads or e["annotations"]["destructiveHint"] is False, e["name"]

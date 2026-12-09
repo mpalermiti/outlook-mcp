@@ -101,6 +101,7 @@ TOOL_GROUPS: dict[str, str] = {
     "outlook_schedule": INTENTS,
     "outlook_undo": INTENTS,
     "outlook_carry_out": INTENTS,
+    "outlook_send": INTENTS,
     "outlook_compose": INTENTS,
     "outlook_capture_task": INTENTS,
     "outlook_follow_up": INTENTS,
@@ -286,6 +287,8 @@ DESTRUCTIVE: set[str] = {
     # Carries out a stored plan: it deletes (to Deleted Items) and moves. Never sends
     # (intent contracts §9.1, §9.4).
     "outlook_carry_out",
+    # Sends one draft outlook_compose made, as its summary reads (§9.3): it can't be undone.
+    "outlook_send",
     "outlook_send_message",
     "outlook_reply",
     "outlook_forward",
@@ -451,7 +454,8 @@ def loaded_tools(groups: set[str]) -> frozenset[str]:
 # Tips are on (`TIPS_LIVE`) from 1.35.0, the owner's go decision on the intent
 # tools (step 6). Only a classic tool whose newer tool exists in this release
 # carries one: today `outlook_find`, `outlook_agenda`, `outlook_catch_up`, and the
-# four private tools (`outlook_compose` for a draft, not yet for a send).
+# four private tools (`outlook_compose` for a draft, and from 7b, with
+# `outlook_send`, for a send, a reply and a forward).
 # `show_tips: false` (or `OUTLOOK_MCP_SHOW_TIPS=false`) turns them off; a process
 # with `intents` loaded never shows one. `test_intent_tip.py` holds all of this.
 TIPS_LIVE = True
@@ -491,7 +495,8 @@ TIP_HELD = frozenset({"outlook_tidy", "outlook_schedule"})
 
 # A tip that waits for a second tool as well as the one it names. compose writes a
 # draft and never sends (7a): a tip on a classic send, reply or forward naming it
-# would claim it does that job, so those wait until `outlook_send` (7b) exists too.
+# would claim it does that job, so those waited until `outlook_send` (7b step 1)
+# existed too. Registered, it lets them through.
 TIP_WAITS_FOR: dict[str, tuple[str, ...]] = {
     "outlook_send_message": ("outlook_send",),
     "outlook_reply": ("outlook_send",),
@@ -502,9 +507,13 @@ TIP_WAITS_FOR: dict[str, tuple[str, ...]] = {
 # the owner approved, is the default. The private tools don't do a classic write's job
 # in fewer calls (follow_up needs a date and can't unflag; save_contact can't change
 # addresses or categories; compose has no HTML, importance or files), so each tip says
-# only what its tool does (review of #298, S3).
+# only what its tool does (review of #298, S3). A send through the intent tools is two
+# calls, compose then outlook_send, where the classic send is one: its tips say so too.
 TIP_CLAIM = "can do this in fewer calls"
 TIP_SAYS: dict[str, str] = {
+    "outlook_send_message": "can draft mail by name and send it once approved",
+    "outlook_reply": "can draft a reply and send it once approved",
+    "outlook_forward": "can draft a forward and send it once approved",
     "outlook_flag_message": "can flag mail to follow up by a date",
     "outlook_create_draft": "can write drafts to people by name",
     "outlook_create_task": "can add up to ten tasks in one call",

@@ -6,6 +6,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added (preview)
+- `outlook_send` (intents preview, 7b step 1): sends one draft `outlook_compose` made, exactly as its summary reads. It takes only `summary` and `draft_id`.
+  - `summary` is compose's new `ready_to_send.summary`, passed back unchanged. It is at most 10 lines of 62 columns: that it can't be undone, a send time and its zone, a sender other than you, the subject, every recipient by address (never "and N more"), marked "(first time)" or "(lookalike)", what a lookalike looks like, where replies go, the files and the start of the text with an 11-character check of it.
+  - The server reads the draft again, recomputes the summary and refuses any difference, naming only which parts changed. It refuses a draft compose didn't make in this run of the server (each carries a seal compose writes), one not in Drafts, one already being sent, one with no valid recipient or a send time under a minute away, and one that can't be shown whole.
+  - A send claims its draft, so two calls on one draft in one server send once. It marks the draft, reads it and its files again, and refuses if anything changed in between. The send goes once: only a 429 is sent again; a 5xx or no answer says the message may have gone and leaves the mark. Its receipt says it can't be undone.
+  - Needs `mail_send`, as the classic sends do, and is marked destructive.
+- `outlook_compose` returns `ready_to_send`, the summary `outlook_send` accepts, or null with `understood.not_ready` saying why, and `next` offers `outlook_send`. It takes `send_at`, a send time 5 minutes to 30 days ahead, held on the draft until it is sent. Every draft it writes carries its seal.
+- The one-time tip on a classic send, reply or forward now names `outlook_compose`, saying it drafts and sends once approved.
+- The send tier's guard reads a draft's recipients and Reply-To before letting its send through, and holds them to the pair (`tests/live_guard.py`). The live tests are written (`tests/test_live_intent_send.py`, six sends: P-S2 and P-F7) and not yet run.
+
 ### Changed (preview)
 - `outlook_find` (intents preview) lists without search words.
   - Leave `words` out and it lists mail newest first: one folder, or all mail, narrowed by `sender`, `after`, `before` and `has_file`, up to 25 at a time. A search still shows at most 10.

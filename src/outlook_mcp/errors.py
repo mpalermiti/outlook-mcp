@@ -550,6 +550,93 @@ class ReceiptError(OutlookMCPError):
         super().__init__(code, message.format(problem=shown), action)
 
 
+# `outlook_send`'s refusals (intent contracts §9.3, §11.1): code → (message, action).
+# Server words only: a field is a fixed reason or the names of the summary's parts,
+# never a line of the summary or anything the draft holds (review of #309, S10). No
+# refusal hands back a summary, so no approval prompt ever carries one an agent made.
+_SEND_REFUSALS: dict[str, tuple[str, str | None]] = {
+    "not_a_draft": (
+        "This is not a draft in your Drafts folder ({why}), so it can't be sent here. "
+        "Nothing was sent.",
+        "Make the draft again with outlook_compose and show the person its summary.",
+    ),
+    # Never the classic outlook_send_draft, which would go around the summary check
+    # (review of #309, R2-1).
+    "not_composed": (
+        "This draft wasn't made by outlook_compose in this run of the server (a restart "
+        "is the usual reason), so outlook_send can't vouch for its summary. Nothing was sent.",
+        "Make the draft again with outlook_compose and show the person its summary, or the "
+        "person sends this one from Outlook.",
+    ),
+    "send_in_progress": (
+        "This draft is already being sent, or an earlier send ended with an unknown outcome.",
+        "Check Sent Items before trying again. If it is stuck, the person sends or deletes "
+        "it in Outlook.",
+    ),
+    "not_sendable": (
+        "This draft can't be sent as it is: {why}. Nothing was sent.",
+        "Make the draft again with outlook_compose and show the person its summary.",
+    ),
+    "send_unshowable": (
+        "This draft can't be shown whole in one approval: {why}. Nothing was sent.",
+        "Make a new draft with fewer recipients (outlook_compose), or the person sends this "
+        "one from Outlook.",
+    ),
+    "send_mismatch": (
+        "The draft changed since compose showed it: {parts}. Nothing was sent.",
+        "Make the draft again with outlook_compose and show the person its summary.",
+    ),
+    # The text is the one part the summary can't show whole: the person reads it in the
+    # conversation, where the agent wrote it (review of #309, S10).
+    "send_text_changed": (
+        "The draft's text changed since compose wrote it{also}. Nothing was sent.",
+        "Read the draft (outlook_read_message) and show the person its text; to send it, "
+        "make the draft again with outlook_compose.",
+    ),
+    "send_changed_while_sending": (
+        "The draft changed while it was being sent: {parts}. Nothing was sent.",
+        "Make the draft again with outlook_compose and show the person its summary.",
+    ),
+}
+# The codes a client sees: the two variants above are `send_mismatch`.
+SEND_REFUSAL_CODES = frozenset(_SEND_REFUSALS) - {
+    "send_text_changed",
+    "send_changed_while_sending",
+}
+# After a refusal that came once the draft was marked as being sent, when the PATCH
+# taking the mark off failed too (§9.3 "When the marker is cleared").
+SEND_MARK_STUCK = (
+    "The draft is still marked as being sent, and the mark couldn't be taken off: until "
+    "the person sends or deletes it in Outlook, outlook_send refuses it."
+)
+
+
+class SendMismatchError(OutlookMCPError):
+    """``outlook_send`` refused a draft before sending it (intent contracts §9.3, §11.1).
+
+    ``code`` is one of the keys above; ``send_text_changed`` and
+    ``send_changed_while_sending`` are ``send_mismatch`` worded for their case.
+    Fields are server words (a reason, the names of the parts that differ), sanitized
+    and cut all the same. ``stuck`` adds that the draft's mark couldn't be taken off.
+    """
+
+    def __init__(self, code: str, *, stuck: bool = False, **fields: object):
+        from outlook_mcp.validation import sanitize_output
+
+        if code not in _SEND_REFUSALS:
+            raise ValueError(f"unknown send refusal {code!r}")
+        message, action = _SEND_REFUSALS[code]
+        shown = {name: sanitize_output(str(value))[:300] for name, value in fields.items()}
+        message = message.format_map(shown)
+        if stuck:
+            action = f"{SEND_MARK_STUCK} {action}" if action else SEND_MARK_STUCK
+        self.fields = fields
+        self.stuck = stuck
+        self.kind = code
+        public = code if code in SEND_REFUSAL_CODES else "send_mismatch"
+        super().__init__(public, message, action)
+
+
 class ToolInputError(OutlookMCPError, ValueError):
     """A tool argument the caller can fix, raised as an anticipated failure.
 

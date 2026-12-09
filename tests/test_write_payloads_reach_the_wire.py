@@ -2273,3 +2273,97 @@ class TestTodoDatesUseTheConfiguredZone:
                 config=Config(client_id="test", timezone="Mars/Olympus_Mons"),
             )
         client.me.todo.lists.by_todo_task_list_id.return_value.tasks.post.assert_not_called()
+
+
+# ── outlook_send and compose's 7b writes (intent contracts §9.3, §12.12) ──
+#
+# These go out as raw JSON through `IntentGraph.write` (the mark, the seal, the send)
+# or through the real SDK client (compose's draft with its send time), both recorded
+# here as the fake Graph's transport received them: the wire. `summary` is compared
+# with the draft, never written, so it has nothing to reach the wire.
+
+
+class TestIntentSendWrites:
+    @pytest.fixture
+    def fake(self, monkeypatch):
+        from outlook_mcp.intents import ids, transport
+        from outlook_mcp.intents import send as send_module
+        from tests.intent_fakes import FakeGraph, Mailbox, letter
+        from tests.intent_send_fakes import DraftBox
+
+        graph = FakeGraph()
+        monkeypatch.setattr(transport, "make_client", graph.http_client)
+        monkeypatch.setattr(ids, "ID_FAMILY", ids.IdFamily())
+        monkeypatch.setattr(send_module, "_SENDING", set())
+        graph.box = Mailbox(sent=[letter(["pat@example.org"])])
+        graph.box.install(graph)
+        graph.drafts = DraftBox(graph).install()
+        return graph
+
+    async def _compose(self, fake, **args):
+        from outlook_mcp.intents.compose import compose
+        from tests.intent_fakes import ME
+
+        return await compose(
+            fake.graph_client(),
+            body="Hi",
+            to=["pat@example.org"],
+            subject="Lunch",
+            config=Config(client_id="test", timezone="UTC"),
+            signed_in=ME,
+            **args,
+        )
+
+    async def test_send_at_reaches_the_wire_as_the_drafts_send_time(self, fake):
+        from datetime import datetime, timezone
+
+        from outlook_mcp.intents import draft_summary
+
+        now = datetime(2026, 12, 8, 17, 0, tzinfo=timezone.utc)
+        await self._compose(fake, send_at="2026-12-09T09:30", now=now)
+        (created,) = [s for s in fake.seen if s.method == "POST" and s.path == "/me/messages"]
+        assert {
+            "id": draft_summary.SEND_TIME_PROPERTY_ID,
+            "value": "2026-12-09T09:30:00Z",
+        } in created.body["singleValueExtendedProperties"]
+
+    async def test_the_seal_reaches_the_wire_and_nothing_else(self, fake):
+        from outlook_mcp.intents import draft_summary
+        from tests.intent_fakes import ME
+        from tests.intent_send_fakes import DRAFT
+
+        await self._compose(fake)
+        (seal,) = [s for s in fake.seen if s.method == "PATCH"]
+        assert seal.path == f"/me/messages/{DRAFT}"
+        assert seal.body == draft_summary.seal_body(draft_summary.seal_of(ME, DRAFT))
+
+    async def test_send_puts_the_draft_id_and_its_mark_on_the_wire_and_no_body_on_the_send(
+        self, fake
+    ):
+        from outlook_mcp.intents import draft_summary
+        from outlook_mcp.intents.send import send
+        from tests.intent_fakes import ME
+        from tests.intent_send_fakes import DRAFT, draft_row
+
+        fake.drafts.add(draft_row())
+        summary = [
+            "Can't be undone: send this email now",
+            "Subject: «Lunch»",
+            "To: pat@example.org",
+            "No files",
+            f"Text «Hi Pat» check {draft_summary.text_check(draft_row()['body']['content'])}",
+        ]
+        await send(
+            fake.graph_client(),
+            summary=summary,
+            draft_id=DRAFT,
+            config=Config(client_id="test", timezone="UTC"),
+            signed_in=ME,
+        )
+        (mark,) = [s for s in fake.seen if s.method == "PATCH"]
+        (sent,) = [s for s in fake.seen if s.method == "POST" and s.path.endswith("/send")]
+        assert mark.path == f"/me/messages/{DRAFT}" and sent.path == f"/me/messages/{DRAFT}/send"
+        (prop,) = mark.body["singleValueExtendedProperties"]
+        assert list(mark.body) == ["singleValueExtendedProperties"]
+        assert prop["id"] == draft_summary.SEND_PROPERTY_ID and prop["value"]
+        assert sent.body is None
