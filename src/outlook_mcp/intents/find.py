@@ -12,6 +12,12 @@ Registered by the server as ``outlook_find`` in the opt-in ``intents`` group.
 ``incomplete`` is a fifth outcome, beyond the contracts' four (§1.2): the search
 did not finish, or a list it read was cut at its cap, and it matched nothing in
 what it did read. ``understood.not_searched`` says what was left out.
+
+With no words it lists instead (1.36.1, contracts §12.1 "As built"): mail by filter,
+newest first, counted and at most ``LIST_MAX``, or every Inbox rule. That is an
+answer, ``answered``, not candidates to choose from; the coverage line names the
+``before`` that lists the rest. ``tab`` narrows mail to the Inbox's Focused or
+Other mail, in a listing by filter and in a search on what came back.
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ from outlook_mcp.intents import budget, coverage
 from outlook_mcp.intents.budget import RequestBudget, run_sections
 from outlook_mcp.intents.coverage import with_coverage
 from outlook_mcp.intents.envelope import (
+    LIST_MAX,
     build_envelope,
     build_next,
     has_blocking_warning,
@@ -31,10 +38,14 @@ from outlook_mcp.intents.envelope import (
     utc,
 )
 from outlook_mcp.intents.resolver import (
+    DRAFTS_REFUSED,
     KINDS,
     LIMIT_MAX,
+    LISTS,
     Filters,
     check_words,
+    continuation,
+    list_items,
     open_lookup,
     resolve,
 )
@@ -56,7 +67,12 @@ APPLIES_TO = {
     "has_file": ("message", "thread"),
     "folder": ("message", "thread", "file"),
     "task_list": ("task",),
+    "tab": ("message",),
 }
+# The Inbox's two halves under Focused Inbox (Graph's inferenceClassification).
+TABS = ("focused", "other")
+# `limit` when not given: 5, and every rule (up to LIST_MAX) for a rule listing.
+LIMIT_DEFAULT = 5
 # The longest event window find reads (§3.2).
 EVENT_WINDOW_DAYS = 400
 # Suggested next calls, by the kind of a match (§12.1): for at most this many.
@@ -89,6 +105,46 @@ def _window_echo(value: str | None, start: datetime, end: datetime, zone: str) -
     }
 
 
+def _limit_error(listing: bool) -> ValueError:
+    if listing:
+        return ValueError(f"limit must be a whole number from 1 to {LIST_MAX} for a listing.")
+    return ValueError(
+        f"limit must be a whole number from 1 to {LIMIT_MAX}; a listing (no words) takes up "
+        f"to {LIST_MAX}."
+    )
+
+
+def _instant_of(item: dict) -> datetime | None:
+    moment = item.get("received")
+    if not isinstance(moment, str):
+        return None
+    return datetime.strptime(moment, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def _resume(understood: dict, items: list[dict], kept: list[dict]) -> None:
+    """Where a listing the size cap trimmed goes on (``understood.next_before``).
+
+    The rest starts at the newest message left out, so its second is listed again
+    (``continuation``), unless the first kept one shares that second: then it goes on
+    past it and names it as crowded (review N8). Trimmed to nothing, no ``before``
+    would move on, so none is named.
+    """
+    left = {i.get("id") for i in kept}
+    dropped = [i for i in items if i.get("id") not in left]
+    if not dropped:
+        return
+    first = _instant_of(kept[0]) if kept else None
+    missed = _instant_of(dropped[0])
+    understood.pop("next_before", None)
+    understood.pop("crowded_second", None)
+    if first is None or missed is None:
+        return
+    before, crowded = continuation(first, missed, missed)
+    understood["next_before"] = utc(before)
+    if crowded:
+        understood["crowded_second"] = utc(before)
+
+
 def _suggestions(items: list[dict]) -> list[dict]:
     """``open``, ``open_thread`` or ``brief_person`` for up to three unblocked matches."""
     offers = []
@@ -107,7 +163,7 @@ async def find_items(
     graph_client: Any,
     *,
     kind: str,
-    words: str,
+    words: str | None = None,
     sender: str | None = None,
     after: str | None = None,
     before: str | None = None,
@@ -115,13 +171,15 @@ async def find_items(
     has_file: bool | None = None,
     folder: str | None = None,
     task_list: str | None = None,
-    limit: int = 5,
+    tab: str | None = None,
+    limit: int | None = None,
     zone: str = "UTC",
     signed_in: str | None = None,
     loaded_tools: frozenset[str] = frozenset(),
     now: datetime | None = None,
 ) -> dict:
-    """Resolve ``words`` to ``kind`` items (§12.1) and answer in the envelope.
+    """Resolve ``words`` to ``kind`` items (§12.1) and answer in the envelope; with no
+    words, list ``kind`` message or rule items instead.
 
     ``zone`` (the config's time zone) reads zone-less times and windows;
     ``signed_in`` is the signed-in username, one of the owner's own addresses;
@@ -133,9 +191,19 @@ async def find_items(
     # Every argument is checked before any request goes out.
     if kind not in KINDS:
         raise ValueError(f"kind must be one of: {', '.join(KINDS)}.")
-    words = check_words(words)
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= LIMIT_MAX:
-        raise ValueError(f"limit must be a whole number from 1 to {LIMIT_MAX}.")
+    # No words (or only spaces, as agents send ""): a listing, of mail or rules only.
+    listing = words is None or (isinstance(words, str) and not words.strip())
+    if listing and kind not in LISTS:
+        raise ValueError(
+            f"words: kind '{kind}' needs names or search words. Leave words out only to "
+            "list mail (kind message) or every rule (kind rule)."
+        )
+    words = None if listing else check_words(words)
+    if limit is None:
+        limit = LIST_MAX if listing and kind == "rule" else LIMIT_DEFAULT
+    most = LIST_MAX if listing else LIMIT_MAX
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= most:
+        raise _limit_error(listing)
     resolve_timezone(zone, remedy=CONFIG_REMEDY_TEXT)
     given = {
         "sender": sender,
@@ -145,6 +213,7 @@ async def find_items(
         "has_file": has_file,
         "folder": folder,
         "task_list": task_list,
+        "tab": tab,
     }
     for name, value in given.items():
         if value is not None and kind not in APPLIES_TO[name]:
@@ -157,6 +226,16 @@ async def find_items(
     for name, value in (("folder", folder), ("task_list", task_list)):
         if value is not None:
             check_words(value, name)
+    if folder is not None and folder.strip().lower().replace(" ", "") == "drafts":
+        raise ValueError(DRAFTS_REFUSED)  # mail kinds leave drafts out (review S2)
+    if tab is not None:
+        if tab not in TABS:
+            raise ValueError("tab must be 'focused' or 'other': the Inbox's two halves.")
+        if folder is not None and folder.strip().lower().replace(" ", "") != "inbox":
+            raise ValueError(
+                "tab is the Inbox's Focused or Other mail: leave folder out, or pass folder=inbox."
+            )
+        folder = folder or "inbox"
     start = _instant(after, "after", zone, moment) if after is not None else None
     end = _instant(before, "before", zone, moment) if before is not None else None
     if start is not None and end is not None and end <= start:
@@ -177,6 +256,7 @@ async def find_items(
         has_file=has_file,
         folder=folder.strip() if folder else None,
         task_list=task_list.strip() if task_list else None,
+        tab=tab,
     )
 
     spent = RequestBudget(budget.CEILINGS[TOOL])
@@ -185,6 +265,8 @@ async def find_items(
     ) as lookup:
 
         async def matches():
+            if words is None:
+                return await list_items(lookup, kind, filters, limit)
             return await resolve(lookup, kind, words, filters, "read", limit)
 
         (result,) = await run_sections([("matches", matches)])
@@ -195,14 +277,16 @@ async def find_items(
         resolution = result.value
         items = [c.item for c in resolution.candidates]
         capped = bool(resolution.not_searched)
+        # A capped search may have missed matches, and a listing without `$count` knows
+        # only that more follow: either count is a floor (review S4).
+        floor = capped or not resolution.total_exact
         matched = section(
             "matches",
             items,
             cap=limit,
             total=resolution.total,
-            # A capped search may have missed matches: its count is a floor (review S4).
-            total_exact=not capped,
-            total_display=f"{resolution.total}+" if capped else None,
+            total_exact=not floor,
+            total_display=f"{resolution.total}+" if floor else None,
         )
         outcome = resolution.outcome
         understood = dict(resolution.understood)
@@ -214,6 +298,9 @@ async def find_items(
         matched = section("matches", [], cap=limit, status=result.status)
         outcome = "incomplete"
         understood = {"kind": kind, "words": words, "not_searched": [result.failure["message"]]}
+        if listing:
+            del understood["words"]
+            understood["listed"] = "in rule order" if kind == "rule" else "newest first"
         failed = [result.failure]
 
     understood["queries"] = queries
@@ -239,6 +326,8 @@ async def find_items(
         next=build_next(_suggestions(items), loaded_tools),
         capped=capped,
     )
+    if listing and env["trimmed"]:
+        _resume(env["understood"], items, env["sections"][0]["items"])
     return with_coverage(
         env,
         coverage.find(

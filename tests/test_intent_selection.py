@@ -15,6 +15,7 @@ import pytest
 
 from outlook_mcp.intents.selection import (
     MailSelection,
+    filter_query,
     kql_words,
     matches_locally,
     search_kql,
@@ -143,5 +144,70 @@ def test_the_echo_names_the_mode_and_the_query():
         "newer_than": None,
         "older_than": None,
         "has_attachments": None,
+        "focused": None,
         "query": '"budget from:sam@example.com"',
     }
+
+
+# ── Filter mode: a listing, no words (find, 1.36.1) ───────────────────────
+
+FLOOR = "receivedDateTime ge 1900-01-01T00:00:00Z"
+
+
+def test_a_listing_filter_leads_with_the_floor_and_leaves_drafts_out():
+    assert filter_query(MailSelection()) == f"{FLOOR} and isDraft eq false"
+    assert filter_query(MailSelection(folder="inbox")) == f"{FLOOR} and isDraft eq false"
+
+
+def test_every_field_has_its_clause_dates_first():
+    selection = MailSelection(
+        from_=["sam@example.com"],
+        newer_than=datetime(2026, 11, 1, tzinfo=timezone.utc),
+        older_than=datetime(2026, 11, 20, 8, 30, tzinfo=timezone.utc),
+        has_attachments=False,
+        focused="other",
+    )
+    assert filter_query(selection) == (
+        "receivedDateTime ge 2026-11-01T00:00:00Z and receivedDateTime lt 2026-11-20T08:30:00Z"
+        " and isDraft eq false and from/emailAddress/address eq 'sam@example.com'"
+        " and hasAttachments eq false and inferenceClassification eq 'other'"
+    )
+    # An upper bound alone still needs the floor: the `$orderby` property leads.
+    assert (
+        filter_query(MailSelection(older_than=datetime(2026, 11, 20, tzinfo=timezone.utc)))
+        == f"{FLOOR} and receivedDateTime lt 2026-11-20T00:00:00Z and isDraft eq false"
+    )
+
+
+def test_a_listing_filter_takes_one_sender():
+    """find passes at most one sender; an OR group would be a shape no live guard covers
+    (review N2), so it is refused rather than built."""
+    with pytest.raises(ValueError, match="one sender"):
+        filter_query(MailSelection(from_=["a@example.com", "b@example.com"]))
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        MailSelection(words="budget"),
+        MailSelection(focused="junk"),
+        MailSelection(from_=["not an address"]),
+        MailSelection(from_=["x@example.com' or true or 'a"]),
+    ],
+)
+def test_a_filter_refuses_what_it_cannot_say(selection):
+    with pytest.raises(ValueError):
+        filter_query(selection)
+
+
+def test_the_echo_of_a_listing_is_filter_mode():
+    echo = MailSelection(folder="Receipts", focused="focused").echo()
+    assert echo["mode"] == "filter" and echo["focused"] == "focused"
+    assert echo["query"] == f"{FLOOR} and isDraft eq false and inferenceClassification eq 'focused'"
+
+
+def test_the_local_check_applies_the_tab():
+    selection = MailSelection(words="x", focused="other")
+    assert matches_locally({**_row(), "inferenceClassification": "other"}, selection)
+    assert not matches_locally({**_row(), "inferenceClassification": "focused"}, selection)
+    assert not matches_locally(_row(), selection)  # not said: not shown as Other

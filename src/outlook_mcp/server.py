@@ -2314,7 +2314,7 @@ async def outlook_find(
     kind: Literal[
         "person", "message", "thread", "file", "event", "task", "draft", "rule", "folder"
     ],
-    words: str,
+    words: str | None = None,
     sender: str | None = None,
     after: str | None = None,
     before: str | None = None,
@@ -2322,14 +2322,15 @@ async def outlook_find(
     has_file: bool | None = None,
     folder: str | None = None,
     task_list: str | None = None,
-    limit: int = 5,
+    tab: Literal["focused", "other"] | None = None,
+    limit: int | None = None,
 ) -> dict:
-    """Find people, mail, files, events, tasks, drafts, rules or folders.
+    """Find or list one kind of item.
 
-    `words`: names, search words, or an exact id, address or <Message-ID>.
-    `outcome` is `single` only for an exact reference or someone you have written to;
-    otherwise ranked `candidates`. sender, after, before and folder narrow mail; window
-    (today, +7d, A/B) events and tasks. `coverage` says if it is whole; follow up only
+    `words`: names, search words, or an exact id, address or <Message-ID>; none lists
+    mail newest first (limit up to 25) or every rule. `single` only for an exact
+    reference or someone you wrote to. tab: the Inbox's focused or other mail; window
+    (today, +7d, A/B): events, tasks. `coverage` says if it is whole; follow up only
     where it says.
     """
     return await intent_find.find_items(
@@ -2343,6 +2344,7 @@ async def outlook_find(
         has_file=has_file,
         folder=folder,
         task_list=task_list,
+        tab=tab,
         limit=limit,
         zone=_get_config(ctx).timezone,
         signed_in=auth.saved_username(),

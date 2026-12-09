@@ -33,6 +33,10 @@ ENVELOPE_VERSION = 1
 # have their own limits and are not counted here, nor is `coverage` (bounded in
 # coverage.py).
 SIZE_CAP = 24_000
+# find's listing (no words, 1.36.1): at most this many items. 25 messages with every
+# free-text field at its cap fit SIZE_CAP; a page where every message also carries a
+# flag, a failed sender check, high importance and files trims by one.
+LIST_MAX = 25
 _UNCAPPED_KEYS = ("plan", "receipt", "cursor", "coverage")
 
 # `outcome` per tool (§1.2). Only the tools built so far.
@@ -41,9 +45,12 @@ _UNCAPPED_KEYS = ("plan", "receipt", "cursor", "coverage")
 # `nothing_found`, which only a finished search may say (review S4).
 # The read tools answer `answered`, and `incomplete` when a section was skipped for
 # budget or time, or failed: the same deviation, so an answer that could not finish
-# never reads as an empty one.
+# never reads as an empty one. find answers `answered` too when it lists (no words,
+# 1.36.1): what is there, not candidates to choose from.
 OUTCOMES = {
-    "outlook_find": frozenset({"exact", "single", "candidates", "nothing_found", "incomplete"}),
+    "outlook_find": frozenset(
+        {"exact", "single", "candidates", "nothing_found", "incomplete", "answered"}
+    ),
     "outlook_agenda": frozenset({"answered", "incomplete"}),
     "outlook_open_loops": frozenset({"answered", "incomplete", "candidates"}),
     "outlook_catch_up": frozenset({"answered", "incomplete"}),

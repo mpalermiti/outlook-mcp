@@ -216,7 +216,9 @@ def test_the_envelope_has_every_key_with_its_type():
 
 def test_an_outcome_outside_the_tools_set_is_refused():
     with pytest.raises(ValueError):
-        _envelope([], outcome="answered")
+        _envelope([], outcome="planned")
+    # A listing (find with no words, 1.36.1) is an answer, as the read tools give.
+    assert _envelope([], outcome="answered")["outcome"] == "answered"
 
 
 def test_a_section_that_is_not_ok_makes_the_envelope_partial():
