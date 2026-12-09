@@ -14,9 +14,9 @@
 #   leftovers    lists any marked item a run left on either account (read-only)
 #   clean        deletes those, where deleting one sends nothing (a meeting with
 #                attendees is listed, not deleted; a contact is purged, Deleted
-#                Items' too), then lists what is left. At most --max-writes writes
-#                on each account: past it, it stops, says so and exits 1, and the
-#                next run carries on
+#                Items' too), then lists what is left. Each account has its own
+#                write cap (--max-writes, --pair-max-writes): past it, it stops,
+#                says so and exits 1, and the next run carries on
 #   status       `outlook-mcp status` for both accounts (read-only)
 #   offline      the offline suite, with no network and no account: the way to
 #                run it on another Python (--python 3.10)
@@ -25,8 +25,10 @@
 #   --env-file PATH   the run's env file (default: $OUTLOOK_MCP_LIVE_ENV_FILE)
 #   --python X.Y      the image's Python (default 3.13)
 #   --sends N         live_send only: the most real sends this run may make (at most 10)
-#   --max-writes N    clean only: the most writes it makes on each account (default:
+#   --max-writes N    clean only: the most writes it makes on the main account (default:
 #                     OUTLOOK_MCP_LIVE_CLEAN_MAX_WRITES from the env file, else 25)
+#   --pair-max-writes N  the same on the pair (OUTLOOK_MCP_LIVE_CLEAN_MAX_WRITES_PAIR,
+#                     else 20). Set each to that account's booked clean estimate
 #
 # The env file lives OUTSIDE this repository, and nothing committed names the
 # accounts. It sets:
@@ -64,6 +66,8 @@ python_version="3.13"
 sends=""
 max_writes=""
 max_writes_given=0
+pair_max_writes=""
+pair_max_writes_given=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -88,6 +92,12 @@ while [ $# -gt 0 ]; do
       max_writes_given=1
       shift 2
       ;;
+    --pair-max-writes)
+      [ $# -ge 2 ] || die "--pair-max-writes needs a count"
+      pair_max_writes="$2"
+      pair_max_writes_given=1
+      shift 2
+      ;;
     -h | --help)
       usage
       exit 0
@@ -105,13 +115,16 @@ fi
 shift
 if [ "${1:-}" = "--" ]; then shift; fi
 
-if [ "$max_writes_given" = 1 ]; then
-  case "$max_writes" in
-    '' | *[!0-9]*) die "--max-writes takes a number of writes, 1 or more" ;;
+# A write cap: a whole number, 1 or more, and only for clean.
+check_cap() {
+  case "$2" in
+    '' | *[!0-9]*) die "$1 takes a number of writes, 1 or more" ;;
   esac
-  [ "$max_writes" -ge 1 ] || die "--max-writes takes a number of writes, 1 or more"
-  [ "$tier" = clean ] || die "--max-writes is for clean"
-fi
+  [ "$2" -ge 1 ] || die "$1 takes a number of writes, 1 or more"
+  [ "$tier" = clean ] || die "$1 is for clean"
+}
+if [ "$max_writes_given" = 1 ]; then check_cap --max-writes "$max_writes"; fi
+if [ "$pair_max_writes_given" = 1 ]; then check_cap --pair-max-writes "$pair_max_writes"; fi
 
 case "$python_version" in
   3.[0-9] | 3.[0-9][0-9]) ;;
@@ -244,9 +257,13 @@ run=(docker run --rm --env-file "$env_file"
   -e "OUTLOOK_MCP_LIVE_WRITE=$write"
   -e "OUTLOOK_MCP_LIVE_SEND=$send"
   -e "OUTLOOK_MCP_LIVE_SEND_BUDGET=$budget")
-# clean's write cap, when given here; else the env file's, else tests/live_mailbox's 25.
+# clean's write caps, each account's own, when given here; else the env file's, else
+# tests/live_mailbox's defaults (25 for the main account, 20 for the pair).
 if [ -n "$max_writes" ]; then
   run+=(-e "OUTLOOK_MCP_LIVE_CLEAN_MAX_WRITES=$max_writes")
+fi
+if [ -n "$pair_max_writes" ]; then
+  run+=(-e "OUTLOOK_MCP_LIVE_CLEAN_MAX_WRITES_PAIR=$pair_max_writes")
 fi
 # The pair's sign-in goes only where the pair is used.
 case "$tier" in

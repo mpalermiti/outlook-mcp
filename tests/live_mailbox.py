@@ -295,11 +295,14 @@ def _q(value: str) -> str:
 # Live, 12-09 (`clean` on the main test account, 198 contacts): every purge answered
 # 2xx, the contacts left Deleted Items, and each still read by its id from another
 # folder. That is Graph's documented permanentDelete: the item goes to "the purges
-# folder in the dumpster" (Recoverable Items) until retention removes it. So a purge
-# counts when the contact no longer reads, or reads from a folder positively known to
-# be Recoverable Items; anything else fails closed. Not yet proven: a purge of a
-# contact still outside Deleted Items, a purge by a regular id, and how Graph names the
-# Purges folder. Each purge reports the way it went, so a live run settles them.
+# folder in the dumpster" (Recoverable Items) until retention removes it. The evals
+# probe p45_purged_contact_folder_a (12-09, read-only) found all 199 marked contacts in
+# that folder, which Graph names `recoverableitemspurges` (not in the v1.0 docs, but
+# taken, the same id with and without immutable ids). So a purge counts when the
+# contact no longer reads by its immutable id, or reads from Purges, known by that
+# name; Deletions, any other folder, or Purges unnamed fail closed. Not yet proven: a
+# purge of a contact still outside Deleted Items, and a purge by a regular id. Each
+# purge reports the way it went, so a live run settles them.
 
 CONTACT_FIELDS = "id,displayName,givenName,middleName,surname,emailAddresses,parentFolderId"
 # Every contact request asks for immutable ids, which survive the move to Deleted
@@ -312,31 +315,43 @@ IMMUTABLE_IDS = {"Prefer": 'IdType="ImmutableId"'}
 _NOT_THIS_WAY = (400, 404, 405, 501)
 # What a teardown reports for an id that no longer reads.
 GONE = "not found by its id, so nothing purged (already gone, or moved under another id)"
-# Recoverable Items' folders, by the well-known names Graph may take: Deletions is
-# documented (v1.0); Purges, where permanentDelete puts an item, is not, and is tried.
+# Recoverable Items' folders, by their well-known names: Purges, where permanentDelete
+# puts an item (taken on Outlook.com: p45_purged_contact_folder_a, 12-09), and Deletions
+# (documented), read only to say so when a contact lands there instead.
 RECOVERABLE_ITEMS = ("recoverableitemspurges", "recoverableitemsdeletions")
 
 # ── Write caps ────────────────────────────────────────────────────────────
 #
-# The live tiers book one write estimate per run (the evaluation repo's traffic
-# ledger); the first purging `clean` (12-09) wrote about 198 against an estimate of 30.
-# So `clean` stops at a cap, says so, and exits non-zero for the next run to go on.
+# The live tiers book one write estimate per run and per account (this project's
+# traffic limits: 30 for the main account's clean, 20 for the pair's); the first
+# purging `clean` (12-09) wrote about 198 against 30. So `clean` stops at each
+# account's own cap, says so, and exits non-zero for the next run to go on. The
+# defaults sit inside those bookings.
 
 CLEAN_CAP_ENV = "OUTLOOK_MCP_LIVE_CLEAN_MAX_WRITES"
+PAIR_CLEAN_CAP_ENV = "OUTLOOK_MCP_LIVE_CLEAN_MAX_WRITES_PAIR"
 DEFAULT_CLEAN_CAP = 25
+DEFAULT_PAIR_CLEAN_CAP = 20
 # A teardown's Deleted Items sweep (marker and address) can find old leftovers as well
 # as its own contact; past this many writes it leaves the rest to `clean`.
 SWEEP_CAP = 5
 
 
-def clean_cap(environ) -> int:
-    """`clean`'s write cap: ``OUTLOOK_MCP_LIVE_CLEAN_MAX_WRITES`` when it is a positive
-    number, else 25."""
-    try:
-        cap = int((environ.get(CLEAN_CAP_ENV) or "").strip())
-    except ValueError:
-        return DEFAULT_CLEAN_CAP
-    return cap if cap > 0 else DEFAULT_CLEAN_CAP
+def clean_cap(environ, role: str = "main") -> int:
+    """One account's `clean` write cap: ``OUTLOOK_MCP_LIVE_CLEAN_MAX_WRITES`` for the main
+    account (else 25), ``OUTLOOK_MCP_LIVE_CLEAN_MAX_WRITES_PAIR`` for the pair (else 20).
+    A value that is set but not a whole number of writes, 1 or more, is refused."""
+    name, default = (
+        (PAIR_CLEAN_CAP_ENV, DEFAULT_PAIR_CLEAN_CAP)
+        if role == "pair"
+        else (CLEAN_CAP_ENV, DEFAULT_CLEAN_CAP)
+    )
+    text = (environ.get(name) or "").strip()
+    if not text:
+        return default
+    if not text.isdigit() or int(text) < 1:
+        raise Refused(f"{name} must be a whole number of writes, 1 or more")
+    return int(text)
 
 
 class WriteCapReachedError(RuntimeError):
@@ -421,13 +436,8 @@ class Contacts:
     def __init__(self, http) -> None:
         self.http = http
         self._deleted_items: tuple[str, str] | None = None
-        # The parent Deleted Items reads with: the top of the user's folders.
-        self._top: set[str] = set()
-        # Recoverable Items: its folders known by name (id -> name), its root, and the
-        # folders read by id while placing a purged contact (id -> folder, or None).
+        # Recoverable Items' folders Graph names: id -> short name ("purges", "deletions").
         self._recoverable: dict[str, str] | None = None
-        self._recoverable_root: set[str] = set()
-        self._folders: dict[str, dict | None] = {}
 
     def deleted_items_ids(self) -> tuple[str, str]:
         """Deleted Items' id read asking for immutable ids, as every contact read here
@@ -439,11 +449,10 @@ class Contacts:
         when it took the second.
         """
         if self._deleted_items is None:
-            path, select = "/me/mailFolders/deleteditems", {"$select": "id,parentFolderId"}
-            asked = _get(self.http, path, select, IMMUTABLE_IDS)
-            plain = _get(self.http, path, select)
-            self._deleted_items = (asked["id"], plain["id"])
-            self._top = {f["parentFolderId"] for f in (asked, plain) if f.get("parentFolderId")}
+            path, select = "/me/mailFolders/deleteditems", {"$select": "id"}
+            asked = _get(self.http, path, select, IMMUTABLE_IDS)["id"]
+            plain = _get(self.http, path, select)["id"]
+            self._deleted_items = (asked, plain)
         return self._deleted_items
 
     def deleted_items_id(self) -> str:
@@ -496,61 +505,27 @@ class Contacts:
         """Recoverable Items' folders Graph names, by id: id -> short name.
 
         Each well-known name in ``RECOVERABLE_ITEMS`` is read asking for immutable ids,
-        as every contact read asks, then without; a name Graph refuses (400 or 404) is
-        left out. Deletions' parent is Recoverable Items' root, unless it is the top of
-        the user's own folders (where Deleted Items sits), which is never taken for it.
+        the id family every contact read here asks for, so a contact's
+        ``parentFolderId`` is compared in its own family. A name Graph refuses (400 or
+        404) is left out.
         """
         if self._recoverable is None:
-            self.deleted_items_ids()  # the top of the user's folders, to rule out
             found: dict[str, str] = {}
             for name in RECOVERABLE_ITEMS:
-                for headers in (IMMUTABLE_IDS, None):
-                    response = self.http.get(
-                        f"/me/mailFolders/{name}",
-                        params={"$select": "id,parentFolderId"},
-                        headers=headers,
-                    )
-                    if response.status_code in (400, 404):
-                        break
-                    response.raise_for_status()
-                    folder = response.json()
-                    found.setdefault(folder["id"], name.removeprefix("recoverableitems"))
-                    if name == "recoverableitemsdeletions" and folder.get("parentFolderId"):
-                        self._recoverable_root.add(folder["parentFolderId"])
-            self._recoverable_root -= self._top
+                response = self.http.get(
+                    f"/me/mailFolders/{name}", params={"$select": "id"}, headers=IMMUTABLE_IDS
+                )
+                if response.status_code in (400, 404):
+                    continue
+                response.raise_for_status()
+                found[response.json()["id"]] = name.removeprefix("recoverableitems")
             self._recoverable = found
         return self._recoverable
 
-    def recoverable_place(self, folder_id: str | None) -> str | None:
-        """Where in Recoverable Items ``folder_id`` is, named; None unless positively known.
-
-        Known by a well-known name Graph takes, or by the folder's own parent being
-        Recoverable Items' root (the folder read by its id, asking for immutable ids).
-        Deleted Items, the folder a contact came from, a folder that can't be read, and
-        any other folder are not known to be there.
-        """
-        if not folder_id:
-            return None
-        named = self.recoverable_items()
-        if folder_id in named:
-            return f"Recoverable Items ({named[folder_id]})"
-        if not self._recoverable_root:
-            return None
-        if folder_id not in self._folders:
-            response = self.http.get(
-                f"/me/mailFolders/{_q(folder_id)}",
-                params={"$select": "id,displayName,parentFolderId"},
-                headers=IMMUTABLE_IDS,
-            )
-            if response.status_code in (400, 403, 404):
-                self._folders[folder_id] = None
-            else:
-                response.raise_for_status()
-                self._folders[folder_id] = response.json()
-        folder = self._folders[folder_id]
-        if folder and folder.get("parentFolderId") in self._recoverable_root:
-            return f"Recoverable Items («{folder.get('displayName') or 'a folder'}», by its parent)"
-        return None
+    def in_purges(self, folder_id: str | None) -> bool:
+        """Whether ``folder_id`` is positively Purges, the folder permanentDelete puts a
+        contact in, known by the well-known name Graph takes for it."""
+        return bool(folder_id) and self.recoverable_items().get(folder_id) == "purges"
 
     def purge(self, contact_id: str) -> str | None:
         """Purge one marked contact for good, wherever it is.
@@ -566,13 +541,14 @@ class Contacts:
         way is moved there with a plain DELETE (its immutable id stays), read again,
         and purged from there.
 
-        A purge counts once the contact no longer reads by its id, directly or through
-        Deleted Items, or reads from a folder positively known to be Recoverable Items
-        (:meth:`recoverable_place`), where Graph's permanentDelete puts it; the report
-        names which. If a purge outside Deleted Items only moved it there, it is purged
-        from there. Still in Deleted Items, still where it was, or in any folder not
-        known to be Recoverable Items: :class:`PurgeError`, saying where. A soft delete
-        never passes for a purge.
+        A contact already in Purges (purged before) is answered at the first read, with
+        nothing sent. Otherwise a purge counts once the contact no longer reads by its
+        immutable id, directly or through Deleted Items, or reads from Purges, known by
+        its well-known name (:meth:`in_purges`), where Graph's permanentDelete puts it;
+        the report names which. If a purge outside Deleted Items only moved it there, it
+        is purged from there. Still in Deleted Items, still where it was, in Deletions,
+        or in any folder not positively Purges: :class:`PurgeError`, saying where. A soft
+        delete never passes for a purge.
         """
         first = self.read(contact_id)
         if first is None:
@@ -584,6 +560,10 @@ class Contacts:
             if first.immutable
             else "id (Graph gave no immutable id)"
         )
+        # Purged before: a purged contact still reads by its id, from Purges. Known
+        # here, before any write (review of #313, M1).
+        if self.in_purges(first.row.get("parentFolderId")):
+            return f"{family}, already in Recoverable Items (purges): nothing sent"
         where = "in" if first.in_deleted_items else "outside"
         found_as = f"{family}, {where} Deleted Items{first.note}"
         said: list[str] = []
@@ -624,20 +604,22 @@ class Contacts:
             said.append("now gone")
         else:
             parent = after.row.get("parentFolderId")
-            recoverable = None
             if after.in_deleted_items:
                 place = f"in Deleted Items{after.note}"
             elif parent == first.row.get("parentFolderId"):
                 place = "where it was"
+            elif self.in_purges(parent):
+                place = None
+            elif self.recoverable_items().get(parent):
+                place = f"in Recoverable Items ({self.recoverable_items()[parent]}), not Purges"
             else:
-                recoverable = self.recoverable_place(parent)
-                place = "in a folder not known to be Recoverable Items"
-            if recoverable is None:
+                place = "in a folder other than Recoverable Items' Purges"
+            if place is not None:
                 raise PurgeError(
                     f"Graph took the purge ({found_as}: {'; '.join(said)}), and the contact "
                     f"still reads by its id, {place}"
                 )
-            said.append(f"now in {recoverable}")
+            said.append("now in Recoverable Items (purges)")
         before = f" (refused first: {', '.join(refused)})" if refused else ""
         return f"{found_as}: {'; '.join(said)}{before}"
 
@@ -940,14 +922,18 @@ def cmd_clean(box: Mailbox, args) -> dict:
     first, then those in Contacts; ``contact_purges`` counts the ways they went, and
     ``not_purged`` says why any one wasn't.
 
-    At most ``--max-writes`` writes (else :func:`clean_cap`): the write past it is
-    never sent, the run stops there (``capped``), and the next run carries on. A
+    At most ``--max-writes`` writes (else this account's :func:`clean_cap`): the write
+    past it is never sent, the run stops there (``capped``), and the next run carries on. A
     contact the cap stops midway (moved to Deleted Items, not yet purged) is not
     counted, and the next run finds it there.
     """
     from tests.live_guard import MARKERS
 
-    cap = getattr(args, "max_writes", None) or clean_cap(os.environ)
+    cap = getattr(args, "max_writes", None)
+    if cap is None:
+        cap = clean_cap(os.environ, getattr(args, "role", None) or "main")
+    if cap < 1:
+        raise Refused("--max-writes takes a whole number of writes, 1 or more")
     box.http = CappedWrites(box.http, cap)
     box.__dict__.pop("contacts", None)  # built again over the capped client
 
@@ -1042,18 +1028,19 @@ def check_leftovers(clean: bool = False) -> int:
     it cannot be reached, that is said, not counted: the send tier skips without it,
     so nothing can have been left there by a run that could not reach it.
 
-    ``clean`` runs each account's ``clean`` under the write cap (:func:`clean_cap`,
-    from ``OUTLOOK_MCP_LIVE_CLEAN_MAX_WRITES``), and a clean the cap stopped makes
-    this exit non-zero, so the next run carries on.
+    ``clean`` runs each account's ``clean`` under that account's own write cap
+    (:func:`clean_cap`: ``OUTLOOK_MCP_LIVE_CLEAN_MAX_WRITES`` for the main account,
+    ``OUTLOOK_MCP_LIVE_CLEAN_MAX_WRITES_PAIR`` for the pair), and a clean the cap
+    stopped makes this exit non-zero, so the next run carries on.
     """
     from tests.live_guard import settings_from
 
     total = 0
     capped = False
-    cap = clean_cap(os.environ)
     for role in ["main"] + (["pair"] if settings_from(os.environ).pair_config_dir else []):
         try:
             if clean:
+                cap = clean_cap(os.environ, role)
                 cleaned = run(role, "clean", "--max-writes", str(cap))
                 print(f"{role}: deleted {cleaned['deleted']}")
                 print(f"{role}: {cleaned.get('writes', 0)} write(s), at most {cap}")
