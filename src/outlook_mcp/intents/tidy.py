@@ -28,8 +28,13 @@ acting after the call, so such a plan routes ``far_reaching`` (§5.2), whose act
 later version adds: the plan comes back for review only (``blocked``, "needs a later
 version") and is not stored.
 
-**What the person reads** (``summarize``): at most 10 lines of 70 columns, from fixed
-templates. Folder paths and category names are the user's own words and may be
+**What the person reads** (``summarize``): at most 10 lines, from fixed templates.
+Every line of a plan that can be carried out holds to 62 columns (``says.PROMPT_WIDTH``,
+as schedule and undo), and a last check refuses one that doesn't. P-UI1 on Claude Code
+2.1.340 (2026-12-09): a line of 66 to 70 columns wraps onto a second row of an
+80-column approval prompt, and tidy's longest summary at 70 hid its first line on
+80×24. A rule's lines (far-reaching, blocked until 7b step 2) are that step's.
+Folder paths and category names are the user's own words and may be
 right-to-left, so each sits in its line's «…» slot (``says.py``, review R2-2).
 Senders are addresses, which are ASCII. Nothing here is other people's text but the
 subjects in the ``messages`` section, under ``others_wrote``.
@@ -66,7 +71,7 @@ from outlook_mcp.intents.envelope import (
 from outlook_mcp.intents.people import parse_time, sender_of
 from outlook_mcp.intents.says import (
     FROM_NOW_ON,
-    SAYS_MAX_WIDTH,
+    PROMPT_WIDTH,
     SLOT_MAX_WIDTH,
     display_width,
     slot,
@@ -425,20 +430,24 @@ def check(plan: Mapping[str, Any]) -> None:
 
 # ── What the person reads (§5.1, P-UI1) ───────────────────────────────────
 
-_CATEGORY_BEFORE, _CATEGORY_AFTER = "Add the category ", " to 100 messages"
+# Nothing after the slot, so a category keeps the 35 columns it had at 70 (review of
+# #312, S2): "Categorize 100 messages: «…»" is 62 at 35.
+_CATEGORY_BEFORE, _CATEGORY_AFTER = "Categorize 100 messages: ", ""
 _PATH_PART = re.compile(r"(?<!/)/(?!/)")
 # The widest a path's top folder is shown before the rest is cut.
 _TOP_SHOWN = 24
+# The least of a folder's own name worth showing beside its top folder (review of #312).
+_END_SHOWN = 8
 _WHERE = {
     ("within", "deleteditems"): "That folder is inside Deleted Items",
     ("within", "junkemail"): "That folder is inside Junk Email",
     ("well_known", "junkemail"): "That folder is Junk Email",
 }
-_READ_RECEIPTS = "Left out: {n} asking for a read receipt, which could tell the sender"
+_READ_RECEIPTS = "Left out: {n} asking for a read receipt the sender could get"
 SAYS_LINES = 10
 
 
-def _room(before: str, after: str = "", width: int = SAYS_MAX_WIDTH) -> int:
+def _room(before: str, after: str = "", width: int = PROMPT_WIDTH) -> int:
     """Columns the «…» slot has in a line, as ``says.slot_line`` reckons them."""
     return min(SLOT_MAX_WIDTH, width - display_width(before + after) - 2)
 
@@ -467,18 +476,22 @@ def _from_left(text: str, room: int) -> str:
     return "…" + text
 
 
-def fit_path(path: str, before: str, after: str = "", *, width: int = SAYS_MAX_WIDTH) -> str:
-    """``_path`` for a line of ``width`` columns (undo's, at ``says.PROMPT_WIDTH``)."""
+def fit_path(path: str, before: str, after: str = "", *, width: int = PROMPT_WIDTH) -> str:
+    """``_path`` for a line of ``width`` columns (undo's too)."""
     return _path(path, before, after, width=width)
 
 
-def _path(path: str, before: str, after: str = "", *, width: int = SAYS_MAX_WIDTH) -> str:
+def _path(path: str, before: str, after: str = "", *, width: int = PROMPT_WIDTH) -> str:
     """A folder path that fits its line's slot.
 
-    It always keeps its **top** folder, which says where the folder lives (Deleted
-    Items, Junk Email, the Inbox: review M2), and as much of its **end** as fits, the
-    folder itself first, so two folders that differ only at the end never read the
-    same ("Inbox/…/Reviews/Q1", "Inbox/…/Reviews/Q2"). The plan keeps the whole path.
+    It keeps its **top** folder, which says where the folder lives (Deleted Items, Junk
+    Email, the Inbox: review M2), and as much of its **end** as fits, the folder itself
+    first, so two folders that differ only at the end never read the same
+    ("Inbox/…/Reviews/Q1", "Inbox/…/Reviews/Q2"). When the folder itself can't show whole
+    beside the top, its own name wins ("…/2026/Quarter four"; review of #312, S1): at 62
+    columns a long top folder could otherwise fill the slot. A name too long to show whole
+    even alone keeps the top while the top leaves it ``_END_SHOWN`` columns. The plan
+    keeps the whole path.
     """
     room = _room(before, after, width)
     if display_width(path) <= room:
@@ -493,8 +506,18 @@ def _path(path: str, before: str, after: str = "", *, width: int = SAYS_MAX_WIDT
         shown = f"{top}/…/" + "/".join(parts[start:])
         if display_width(shown) <= room:
             return shown
+    for start in range(1, len(parts)):
+        shown = "…/" + "/".join(parts[start:])
+        if display_width(shown) <= room:
+            return shown
+    if display_width("…" + parts[-1]) <= room:
+        return "…" + parts[-1]
+    # Not even the folder's own name shows whole: the top stays while it leaves the end
+    # some room, as before; a top that would fill the slot gives way to the end.
     lead = f"{top}/"
-    return lead + _from_left(parts[-1], room - display_width(lead))
+    if room - display_width(lead) >= _END_SHOWN:
+        return lead + _from_left(parts[-1], room - display_width(lead))
+    return _from_left(parts[-1], room)
 
 
 def _messages(n: int) -> str:
@@ -511,9 +534,9 @@ def _action_line(plan: Mapping[str, Any]) -> str:
     messages = _messages(n)
     if action in ("archive", "move"):
         before = f"{action.capitalize()} {messages} to "
-        return slot_line(before, _path(target["folder_path"], before))
+        return slot_line(before, _path(target["folder_path"], before), width=PROMPT_WIDTH)
     if action == "categorize":
-        return slot_line("Add the category ", target["category"], f" to {messages}")
+        return slot_line(f"Categorize {messages}: ", target["category"], width=PROMPT_WIDTH)
     return {
         "delete": f"Delete {messages}: they go to Deleted Items",
         "mark_read": f"Mark {messages} as read",
@@ -540,11 +563,11 @@ def _which_line(plan: Mapping[str, Any]) -> str:
     count, path = plan["count"], plan["resolved"]["folder_path"]
     read = count["covered"] + plan["read_receipts"]
     if count["exact"] and count["total"] == read:
-        before = f"Which: all {read:,} matching in "
+        before = f"Which: all {read:,} in "
     else:
         shown = count["total_display"] if count["exact"] else f"{count['total'] or read:,}+"
-        before = f"Which: the oldest {read:,} of {shown} matching in "
-    return slot_line(before, _path(path, before))
+        before = f"Which: the oldest {read:,} of {shown} in "
+    return slot_line(before, _path(path, before), width=PROMPT_WIDTH)
 
 
 def _received_line(plan: Mapping[str, Any]) -> str:
@@ -555,7 +578,7 @@ def _received_line(plan: Mapping[str, Any]) -> str:
 
 def _packed(openings: tuple[str, ...], parts: list[str]) -> tuple[list[str], list[str]]:
     """``parts`` joined by ", " into lines opened by each of ``openings`` in turn,
-    within 70 columns. A part that doesn't fit is passed over, not a stop (review S2):
+    within 62 columns. A part that doesn't fit is passed over, not a stop (review S2):
     returns the lines and the parts that fit nowhere."""
     lines: list[str] = []
     rest = list(parts)
@@ -563,7 +586,7 @@ def _packed(openings: tuple[str, ...], parts: list[str]) -> tuple[list[str], lis
         line, left = "", []
         for part in rest:
             trial = f"{line}, {part}" if line else f"{opening}{part}"
-            if display_width(trial) <= SAYS_MAX_WIDTH:
+            if display_width(trial) <= PROMPT_WIDTH:
                 line = trial
             else:
                 left.append(part)
@@ -613,8 +636,12 @@ def _from_now_on_lines(plan: Mapping[str, Any]) -> list[str]:
         lines = [f"{FROM_NOW_ON}{_RULE_VERBS[action]} new mail from {who}"]
         if action in ("archive", "move"):
             before = "The rule moves it to "
-            lines.append(slot_line(before, _path(target["folder_path"], before)))
+            lines.append(
+                slot_line(before, _path(target["folder_path"], before), width=PROMPT_WIDTH)
+            )
         elif action == "categorize":
+            # A rule is far-reaching and blocked in 1.36: its lines are 7b step 2's, and
+            # this one keeps the width that shows a 35-column category whole.
             lines.append(slot_line("The rule adds the category ", target["category"]))
         else:
             lines.append("The rule marks it read")
@@ -638,7 +665,16 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
     room = min(3, SAYS_LINES - len(head))
     if room < 2:
         raise ValueError("this plan's summary would pass 10 lines")
-    return [*head, *_sender_lines(plan, room)]
+    lines = [*head, *_sender_lines(plan, room)]
+    # The last check (review of #312, N4): a plan that can be carried out never shows a
+    # line its approval prompt would wrap. A template that grows past 62 refuses the plan
+    # rather than push line 1 off an 80x24 screen.
+    if plan["from_now_on"] is None and any(display_width(x) > PROMPT_WIDTH for x in lines):
+        raise ValueError(
+            f"A line of this plan's summary is wider than the {PROMPT_WIDTH} columns an "
+            "approval shows, so nothing was planned."
+        )
+    return lines
 
 
 plans.register("tidy", plans.PlanKind(summarize=summarize, check=check, fields=TIDY_FIELDS))

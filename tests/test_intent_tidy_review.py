@@ -29,6 +29,7 @@ from outlook_mcp.errors import PlanRefusedError
 from outlook_mcp.intents import act, ids, plans, receipts, store, tidy, transport
 from outlook_mcp.intents.budget import RequestBudget
 from outlook_mcp.intents.ids import IdFamily
+from outlook_mcp.intents.says import PROMPT_WIDTH, display_width
 from tests.intent_fakes import error
 from tests.intent_tidy_fakes import (
     ACCOUNT,
@@ -476,9 +477,9 @@ async def test_s5_unread_mail_asking_for_a_read_receipt_is_left_out(box, plan_st
     plan = json.loads(plan_store._entries[env["plan_id"]].blob)
     assert plan["ids"] == ["AAMkMsg000", "AAMkMsg003"]
     assert plan["read_receipts"] == 2
-    assert "Left out: 2 asking for a read receipt, which could tell the sender" in plan["says"]
+    assert "Left out: 2 asking for a read receipt the sender could get" in plan["says"]
     assert plan["says"][0].startswith(("Mark 2 messages", "Delete 2 messages"))
-    assert any(line.startswith("Which: all 4 matching") for line in plan["says"])
+    assert any(line.startswith("Which: all 4 in") for line in plan["says"])
 
 
 async def test_s5_read_mail_or_other_actions_keep_them(box, plan_store):
@@ -704,10 +705,193 @@ async def test_r2_4_a_move_into_a_bin_leaves_out_read_receipt_mail(box, plan_sto
     box.messages[0]["isReadReceiptRequested"] = True
     env = await make_plan(box, plan_store, action="move", to=to)
     assert env["plan"]["read_receipts"] == 1 and env["plan"]["count"]["covered"] == 2
-    assert (
-        "Left out: 1 asking for a read receipt, which could tell the sender"
-        in (env["plan"]["says"])
-    )
+    assert "Left out: 1 asking for a read receipt the sender could get" in env["plan"]["says"]
     # An ordinary move keeps them.
     env = await make_plan(box, plan_store, action="move", to="Inbox/Receipts")
     assert env["plan"]["read_receipts"] == 0 and env["plan"]["count"]["covered"] == 3
+
+
+# ── 62 columns: P-UI1 on Claude Code 2.1.340 ──────────────────────────────
+#
+# Claude Code draws a summary line 7 columns in, quoted and followed by a comma. A line of
+# 62 stays on one row; 66 to 70 wrap. At 70 columns, tidy's longest plan that can be
+# carried out took 11 rows for its 8 lines, and the approval prompt hid line 1 on an
+# 80x24 screen. Tidy now holds every line to `says.PROMPT_WIDTH`, as schedule and undo do.
+
+_LONG_SENDERS = [
+    "weekly.digest@announcements.newsletter-example.com",
+    "product.updates@vendor-mailing.example.org",
+    "events.and.webinars@partner-network.example.net",
+    "billing.notifications@accounts.example.com",
+    "community.forum.summary@forum.example.org",
+]
+_LONG_SOURCE = "Inbox/Newsletters and announcements/2026/Vendors and partners"
+_LONG_TARGET = "Deleted Items/Old projects/2025/Client work and contracts"
+
+
+def _rows(n: int) -> list[dict]:
+    return [
+        {
+            "id": f"AAMkInvented{i:03d}",
+            "from": {"emailAddress": {"address": _LONG_SENDERS[i % 7 % len(_LONG_SENDERS)]}},
+            "receivedDateTime": f"2026-{1 + i // 31 % 9:02d}-{1 + i % 28:02d}T09:00:00Z",
+            "subject": f"Invented {i}",
+        }
+        for i in range(n)
+    ]
+
+
+def _built(
+    action: str, target: dict | None, read_receipts: int = 0, source_path: str = _LONG_SOURCE
+) -> list[str]:
+    from datetime import datetime, timezone
+
+    plan = tidy.build_plan(
+        plan_id=plans.new_plan_id(),
+        account="owner@example.com",
+        zone="America/Los_Angeles",
+        made=datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc),
+        action=action,
+        selection={
+            "from": [],
+            "from_domain": [],
+            "older_than": None,
+            "newer_than": None,
+            "unread": None,
+        },
+        source={"folder_id": "AAMkInboxSub", "folder_path": source_path},
+        target=target,
+        rows=_rows(120),
+        total=1284,
+        exact=True,
+        read_receipts=read_receipts,
+    )
+    assert plan["route"] == "mailbox"
+    return plan["says"]
+
+
+def test_tidys_longest_plan_that_can_be_carried_out_fits_62_columns():
+    """A move into a folder inside Deleted Items, one left out for a read receipt, long
+    paths in both slots, and senders that fill two lines: 8 lines, each one row."""
+    says_lines = _built(
+        "move",
+        {
+            "folder_id": "AAMkOld",
+            "folder_path": _LONG_TARGET,
+            "well_known": None,
+            "within": "deleteditems",
+        },
+        read_receipts=1,
+    )
+    assert len(says_lines) == 8
+    assert all(display_width(line) <= PROMPT_WIDTH for line in says_lines), says_lines
+    # The folder itself shows whole; the next line says where it lives (review of #312, S1).
+    assert says_lines[0] == "Move 99 messages to «…/2025/Client work and contracts»"
+    assert says_lines[1] == "That folder is inside Deleted Items"
+    assert says_lines[3] == "Which: the oldest 100 of 1,284 in «…/Vendors and partners»"
+    assert says_lines[2] == "Left out: 1 asking for a read receipt the sender could get"
+    assert says_lines[-1].startswith("And ") and says_lines[-1].endswith("from other senders")
+
+
+@pytest.mark.parametrize(
+    ("action", "target"),
+    [
+        (
+            "archive",
+            {
+                "folder_id": "AAMkArch",
+                "folder_path": "Archive/" + "x" * 80,
+                "well_known": "archive",
+                "within": None,
+            },
+        ),
+        (
+            "move",
+            {
+                "folder_id": "AAMkJunk",
+                "folder_path": "Junk Email",
+                "well_known": "junkemail",
+                "within": None,
+            },
+        ),
+        (
+            "delete",
+            {
+                "folder_id": "AAMkDeleted",
+                "folder_path": "Deleted Items",
+                "well_known": "deleteditems",
+                "within": None,
+            },
+        ),
+        ("mark_read", None),
+        ("mark_unread", None),
+        ("flag", None),
+        ("unflag", None),
+        ("categorize", {"category": "c" * 35}),
+        ("categorize", {"category": "領収書" * 5 + "と" + "abc"}),  # 35 columns, wide
+    ],
+)
+def test_every_tidy_action_fits_62_columns(action, target):
+    says_lines = _built(action, target)
+    assert all(display_width(line) <= PROMPT_WIDTH for line in says_lines), says_lines
+
+
+def test_the_read_receipt_line_fits_at_a_hundred():
+    line = tidy._READ_RECEIPTS.format(n=100)
+    assert line == "Left out: 100 asking for a read receipt the sender could get"
+    assert display_width(line) <= PROMPT_WIDTH
+
+
+def test_a_category_of_35_columns_still_shows_whole_at_62():
+    """ "Categorize 100 messages: «…»" leaves the 35 columns 1.36.0 allowed, so nothing
+    that worked is refused (review of #312, S2). Wide characters count 2."""
+    assert tidy.category_room() == 35
+    wide = "領収書" * 5 + "と" + "abc"
+    assert display_width(wide) == 35
+    for name in ("c" * 35, wide, "Receipts and invoices of 2026"):
+        assert tidy.check_category(name) == name
+        (line,) = [
+            x for x in _built("categorize", {"category": name}) if x.startswith("Categorize")
+        ]
+        assert line == f"Categorize 100 messages: «{name}»"
+        assert display_width(line) <= PROMPT_WIDTH
+    with pytest.raises(ValueError, match="at most 35"):
+        tidy.check_category("c" * 36)
+
+
+@pytest.mark.parametrize(
+    ("source", "shown"),
+    [
+        # Review of #312, S1: a long top folder left no room for the folder itself.
+        ("Conversation History/Team chats and meeting notes/2026/Quarter four", "Quarter four»"),
+        ("Deleted Items/Old projects/2025/Client work and contracts", "Client work and contracts»"),
+        ("A top folder with a very long name indeed/Receipts", "/Receipts»"),
+        ("受信トレイ/ニュースレター/二〇二六年/取引先とパートナー", "取引先とパートナー»"),
+        ("תיבת דואר/עלונים ומבצעים/2026/ספקים ושותפים", "ספקים ושותפים»"),
+        ("x" * 120, "x»"),
+    ],
+)
+def test_the_folder_being_tidied_shows_its_own_name(source, shown):
+    """When a path doesn't fit its slot, the folder's own name beats the top folder:
+    two folders that differ only at the end never read the same."""
+    says_lines = _built("mark_read", None, source_path=source)
+    (which,) = [line for line in says_lines if line.startswith("Which: ")]
+    assert which.endswith(shown), which
+    assert all(display_width(line) <= PROMPT_WIDTH for line in says_lines), says_lines
+
+
+def test_two_sibling_folders_never_read_the_same():
+    above = "Conversation History/Team chats and meeting notes/2026/"
+    whiches = [
+        [x for x in _built("mark_read", None, source_path=above + name) if x.startswith("Which")]
+        for name in ("Quarter three", "Quarter four")
+    ]
+    assert whiches[0] != whiches[1]
+
+
+def test_a_line_over_62_columns_refuses_the_plan(monkeypatch):
+    """The last guard (review of #312, N4): a template that grows past 62 refuses the
+    plan rather than hide line 1 of its approval."""
+    monkeypatch.setattr(tidy, "_READ_RECEIPTS", "Left out: {n} " + "x" * 60)
+    with pytest.raises(ValueError, match="62 columns"):
+        _built("mark_read", None, read_receipts=1)
