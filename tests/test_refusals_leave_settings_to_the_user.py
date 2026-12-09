@@ -162,14 +162,14 @@ def test_the_rule_write_refusal_says_a_changed_setting_waits_for_a_restart():
 # the draft. None points at the classic send, which has no summary check (review of
 # #309, R2-1), and none tells the agent how to widen what the server may do.
 SEND_REFUSALS = [
-    SendMismatchError(code, why="a reason", parts="files", also="", stuck=stuck)
+    SendMismatchError(code, why="a reason", parts="files", also="", retry_after=retry_after)
     for code in (*sorted(SEND_REFUSAL_CODES), "send_text_changed", "send_changed_while_sending")
-    for stuck in (False, True)
+    for retry_after in (None, 30)
 ]
 
 
 @pytest.mark.parametrize(
-    "refusal", SEND_REFUSALS, ids=lambda r: f"{r.kind}{'-stuck' if r.stuck else ''}"
+    "refusal", SEND_REFUSALS, ids=lambda r: f"{r.kind}{'-wait' if r.retry_after else ''}"
 )
 def test_a_send_refusal_names_no_setting_and_never_the_classic_send(refusal):
     text = str(refusal)

@@ -626,13 +626,16 @@ def check(
     draft_id: str,
     now: datetime,
     marker: str | None = None,
+    stale: str | None = None,
 ) -> None:
     """The checks that need no summary, in §9.3's order: compose's seal, the send mark,
     then whether it can be sent at all. ``marker`` is this call's mark after it set it
-    (§9.3 step 6); before, any mark refuses."""
+    (§9.3 step 6); before, any mark refuses but ``stale``, a mark this run left on a send
+    that certainly didn't go (``send._UNSENT``), which counts as none."""
     if not seal_verifies(draft.seal, account, draft_id):
         raise SendMismatchError("not_composed")
-    if draft.marker != marker:
+    left_by_this_run = marker is None and stale is not None and draft.marker == stale
+    if draft.marker != marker and not left_by_this_run:
         raise SendMismatchError("send_in_progress")
     why = _not_sendable(draft, now)
     if why is not None:

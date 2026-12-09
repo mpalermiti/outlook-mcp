@@ -613,12 +613,6 @@ SEND_REFUSAL_CODES = frozenset(_SEND_REFUSALS) - {
     "send_text_changed",
     "send_changed_while_sending",
 }
-# After a refusal that came once the draft was marked as being sent, when the PATCH
-# taking the mark off failed too (§9.3 "When the marker is cleared").
-SEND_MARK_STUCK = (
-    "The draft is still marked as being sent, and the mark couldn't be taken off: until "
-    "the person sends or deletes it in Outlook, outlook_send refuses it."
-)
 
 
 class SendMismatchError(OutlookMCPError):
@@ -627,14 +621,13 @@ class SendMismatchError(OutlookMCPError):
     ``code`` is one of the keys above; ``send_text_changed`` and
     ``send_changed_while_sending`` are ``send_mismatch`` worded for their case.
     Fields are server words (a reason, the names of the parts that differ), sanitized
-    and cut all the same. ``stuck`` adds that the draft's mark couldn't be taken off.
+    and cut all the same. ``retry_after`` is ``throttled``'s Retry-After, information only.
     """
 
     def __init__(
         self,
         code: str,
         *,
-        stuck: bool = False,
         retry_after: float | None = None,
         **fields: object,
     ):
@@ -648,10 +641,7 @@ class SendMismatchError(OutlookMCPError):
             seconds = None if retry_after is None else max(0, round(retry_after))
             shown["wait"] = "" if seconds is None else f": Graph asked to wait {seconds} seconds"
         message = message.format_map(shown)
-        if stuck:
-            action = f"{SEND_MARK_STUCK} {action}" if action else SEND_MARK_STUCK
         self.fields = fields
-        self.stuck = stuck
         self.kind = code
         # What Graph's Retry-After said, in seconds, as information only: nothing waits.
         self.retry_after = retry_after

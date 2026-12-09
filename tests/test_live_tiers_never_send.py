@@ -108,10 +108,16 @@ def _sends(tree: ast.AST) -> list[str]:
                 for a in node.names
                 if f"{node.module}.{a.name}" in _SENDING_MODULES
             ]
+        if isinstance(node, ast.ImportFrom):
+            # A sending tool by name, from any module: `from outlook_mcp.server import
+            # outlook_send` (review of #311, R2-2).
+            found += [f"imports {a.name}" for a in node.names if a.name in _SENDING_TOOL_NAMES]
         elif isinstance(node, ast.Import):
             found += [f"imports {a.name}" for a in node.names if a.name in _SENDING_MODULES]
         elif isinstance(node, ast.Attribute) and node.attr in _SENDING_ACTIONS:
             found.append(f".{node.attr}")
+        elif isinstance(node, ast.Attribute) and node.attr in _SENDING_TOOL_NAMES:
+            found.append(f".{node.attr}")  # `server.outlook_send(...)`
         if (
             isinstance(node, ast.Constant)
             and isinstance(node.value, str)
@@ -199,6 +205,12 @@ def test_the_check_sees_a_send():
         "import outlook_mcp.intents.send",
         "import outlook_mcp.intents.send as s",
         "async def f(c):\n    await c.call_tool('outlook_send', {})",
+        # The tool taken from the server module (review of #311, R2-2).
+        "from outlook_mcp.server import outlook_send",
+        "from outlook_mcp.server import outlook_send as go",
+        "from outlook_mcp import server\nasync def f():\n    await server.outlook_send(None)",
+        "from outlook_mcp.server import outlook_send_draft",
+        "from some.module import outlook_send_message",
     ):
         assert _sends(ast.parse(source)), source
 

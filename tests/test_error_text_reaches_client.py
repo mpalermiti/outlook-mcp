@@ -155,9 +155,9 @@ async def _text_the_model_sees(raiser) -> tuple[bool, str]:
             id="send_throttled",
         ),
         pytest.param(
-            lambda: SendMismatchError("send_changed_while_sending", parts="files", stuck=True),
-            ["changed while it was being sent: files", "couldn't be taken off"],
-            id="send_changed_while_sending_and_stuck",
+            lambda: SendMismatchError("send_changed_while_sending", parts="files"),
+            ["changed while it was being sent: files", "Nothing was sent"],
+            id="send_changed_while_sending",
         ),
     ],
 )

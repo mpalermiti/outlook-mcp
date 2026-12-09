@@ -30,7 +30,6 @@ import pytest
 from outlook_mcp.config import Config
 from outlook_mcp.errors import (
     MESSAGE_MAY_HAVE_BEEN_SENT,
-    SEND_MARK_STUCK,
     AuthRequiredError,
     GraphAPIError,
     PermissionDeniedError,
@@ -81,6 +80,7 @@ def fake(monkeypatch):
     monkeypatch.setattr(transport, "make_client", graph.http_client)
     monkeypatch.setattr(ids, "ID_FAMILY", IdFamily())
     monkeypatch.setattr(send_module, "_SENDING", set())
+    monkeypatch.setattr(send_module, "_UNSENT", {})
     graph.box = Mailbox(
         sent=[
             letter(["pat@example.org"], sent="2026-11-20T10:00:00Z"),
@@ -751,10 +751,12 @@ async def test_another_calls_mark_is_never_taken_off(fake):
 
 
 @pytest.mark.asyncio
-async def test_a_mark_that_cannot_be_taken_off_is_said_to_be_stuck(fake):
-    fake.drafts.add(draft_row())
+async def test_a_mark_that_cannot_be_taken_off_is_remembered_not_stuck(fake):
+    """Review of #311, R2-1: this call's mark on a send that didn't go, which Graph won't
+    let it take off, is remembered in this run, so the draft isn't stuck: a later call
+    with the right summary replaces it and sends."""
+    row = fake.drafts.add(draft_row())
     _on_the_mark(fake, lambda row: row.update(subject="Changed"))
-
     original = fake.drafts._patch
 
     def refuse_the_unmark(seen, match):
@@ -765,8 +767,17 @@ async def test_a_mark_that_cannot_be_taken_off_is_said_to_be_stuck(fake):
 
     fake.on(rf"/me/messages/({DRAFT})", refuse_the_unmark, "PATCH")
     refusal = await refused(fake, "send_mismatch")
-    assert SEND_MARK_STUCK in str(refusal)
+    assert "Outlook" not in str(refusal)  # one instruction: make it again with compose
     assert fake.drafts.posts == []
+    stale = fake.drafts.property(DRAFT, drafts.SEND_PROPERTY_ID)
+    assert stale and send_module._UNSENT == {DRAFT: stale}
+    # The person changed the subject; a summary of the draft as it is now goes through.
+    fake.drafts.before_patch = None
+    fake.on(rf"/me/messages/({DRAFT})", original, "PATCH")
+    assert row["subject"] == "Changed"
+    lines = [PLAIN[0], "Subject: «Changed»", *PLAIN[2:]]
+    assert (await call(fake, lines))["outcome"] == "sent"
+    assert send_module._UNSENT == {}
 
 
 # ── The send itself: once (#131) ──────────────────────────────────────────
@@ -867,19 +878,29 @@ async def test_a_429_on_the_mark_sends_nothing_and_leaves_nothing(fake):
 
 
 @pytest.mark.asyncio
-async def test_a_429_on_the_read_again_takes_this_calls_mark_off(fake):
+async def test_a_429_on_the_read_again_leaves_the_mark_it_cannot_confirm(fake):
+    """Review of #311, R2-3: unread, the mark can't be confirmed as this call's (another
+    server could have written over it), so it is left; this run remembers its own, and
+    a later call here that finds exactly that mark sends."""
     fake.drafts.add(draft_row())
     original = fake.drafts._read
+    throttling = [True]
 
     def throttle_after_the_mark(seen, match):
-        if any(s.method == "PATCH" for s in fake.seen):
+        if throttling[0] and any(s.method == "PATCH" for s in fake.seen):
             return THROTTLED
         return original(seen, match)
 
     fake.on(rf"/me/messages/({DRAFT})", throttle_after_the_mark)
     refusal = await refused(fake, "throttled")
-    assert fake.drafts.posts == []
-    assert marks_put_on(fake)[-1] == "" and not refusal.stuck
+    assert "Call outlook_send again later with the same summary" in str(refusal)
+    assert "Outlook." not in str(refusal).split("Call outlook_send")[1]
+    assert fake.drafts.posts == [] and len(marks_put_on(fake)) == 1  # nothing taken off
+    stale = fake.drafts.property(DRAFT, drafts.SEND_PROPERTY_ID)
+    assert send_module._UNSENT == {DRAFT: stale}
+    throttling[0] = False
+    assert (await call(fake))["outcome"] == "sent"
+    assert send_module._UNSENT == {}
 
 
 def test_the_send_path_never_sends_twice():
@@ -944,28 +965,26 @@ async def test_a_4xx_on_the_send_sends_nothing_and_takes_the_mark_off(fake):
 
 
 @pytest.mark.asyncio
-async def test_a_failed_mark_sends_nothing(fake):
+async def test_a_failed_mark_sends_nothing_and_a_later_call_can_send(fake):
     fake.drafts.add(draft_row())
     fake.drafts.patch_replies.append(error(500, "InternalServerError"))
     with pytest.raises(GraphAPIError) as caught:
         await call(fake)
-    assert "Nothing was sent" in str(caught.value) and "may still be marked" in str(caught.value)
+    assert "Nothing was sent" in str(caught.value)
     assert fake.drafts.posts == []
+    # It may have landed: this run remembers it, and the next call goes on.
+    assert DRAFT in send_module._UNSENT
+    assert (await call(fake))["outcome"] == "sent"
 
 
 @pytest.mark.asyncio
 async def test_a_failed_read_again_sends_nothing_and_leaves_the_mark(fake):
     fake.drafts.add(draft_row())
-    reads = []
-
-    def fail_second(draft_id):
-        reads.append(draft_id)
-
-    fake.drafts.before_read = fail_second
     original = fake.drafts._read
+    failing = [True]
 
     def answer(seen, match):
-        if len(reads) >= 1 and any(s.method == "PATCH" for s in fake.seen):
+        if failing[0] and any(s.method == "PATCH" for s in fake.seen):
             return error(500, "InternalServerError")
         return original(seen, match)
 
@@ -974,6 +993,8 @@ async def test_a_failed_read_again_sends_nothing_and_leaves_the_mark(fake):
         await call(fake)
     assert "Nothing was sent" in str(caught.value)
     assert fake.drafts.posts == [] and len(marks_put_on(fake)) == 1
+    failing[0] = False
+    assert (await call(fake))["outcome"] == "sent"
 
 
 @pytest.mark.asyncio
@@ -1326,3 +1347,97 @@ def test_mail_to_yourself_is_not_marked_first_time():
     """Review of #311, N8: the user's own address is never in the sent table."""
     lines = summary_of(_draft(to=(ME,)))
     assert f"To: {ME}" in lines
+
+
+# ── Round 2 of the review of #311 ─────────────────────────────────────────
+
+
+def _unmark_refused(fake, status=429):
+    """Graph refuses every PATCH that takes a mark off (throttled, as it often is just
+    after a 429 on the send)."""
+    original = fake.drafts._patch
+
+    def answer(seen, match):
+        values = [p["value"] for p in (seen.body or {}).get("singleValueExtendedProperties") or []]
+        if values == [""]:
+            return (status, {"error": {"code": "TooManyRequests"}}, {"Retry-After": "120"})
+        return original(seen, match)
+
+    fake.on(rf"/me/messages/({DRAFT})", answer, "PATCH")
+    return original
+
+
+@pytest.mark.asyncio
+async def test_r2_1_throttled_send_and_unmark_then_a_later_call_sends(fake):
+    """The common throttled case: the send and the PATCH taking the mark off both get a
+    429. The refusal gives one instruction, and the later call it names goes through."""
+    fake.drafts.add(draft_row())
+    original = _unmark_refused(fake)
+    fake.drafts.send_replies.append(THROTTLED)
+    refusal = await refused(fake, "throttled")
+    text = str(refusal)
+    assert "Call outlook_send again later with the same summary" in text
+    assert "Outlook." not in text.split("Call outlook_send")[1]
+    assert "send_in_progress" not in text and "still marked" not in text
+    assert fake.drafts.sent == [] and fake.drafts.property(DRAFT, drafts.SEND_PROPERTY_ID)
+    fake.on(rf"/me/messages/({DRAFT})", original, "PATCH")
+    assert (await call(fake))["outcome"] == "sent"
+    assert fake.drafts.posts == [DRAFT, DRAFT] and fake.drafts.sent == [DRAFT]
+    assert send_module._UNSENT == {}
+
+
+@pytest.mark.asyncio
+async def test_r2_1_after_a_restart_the_stale_mark_meets_one_instruction(fake, monkeypatch):
+    """Another run of the server has neither the memory nor the key: the draft's seal no
+    longer verifies, so the refusal is not_composed, with one way out (compose again, or
+    the person sends it from Outlook), never "call again"."""
+    fake.drafts.add(draft_row())
+    _unmark_refused(fake)
+    fake.drafts.send_replies.append(THROTTLED)
+    await refused(fake, "throttled")
+    monkeypatch.setattr(send_module, "_UNSENT", {})
+    monkeypatch.setattr(keys, "PROCESS_KEY", keys.ProcessKey())
+    refusal = await refused(fake, "not_composed")
+    assert "call outlook_send again" not in str(refusal).lower()
+    assert "outlook_compose" in str(refusal) and "Outlook" in str(refusal)
+
+
+@pytest.mark.asyncio
+async def test_r2_1_a_remembered_mark_never_lets_another_servers_through(fake):
+    fake.drafts.add(draft_row())
+    _unmark_refused(fake)
+    fake.drafts.send_replies.append(THROTTLED)
+    await refused(fake, "throttled")
+    row = fake.drafts.rows[DRAFT]
+    row["singleValueExtendedProperties"] = [
+        p for p in row["singleValueExtendedProperties"] if p["id"] != drafts.SEND_PROPERTY_ID
+    ] + [{"id": drafts.SEND_PROPERTY_ID, "value": "theirs:2026-12-08T17:00:00Z"}]
+    await refused(fake, "send_in_progress")
+    assert fake.drafts.sent == []
+
+
+@pytest.mark.asyncio
+async def test_r2_1_the_memory_is_bounded(fake, monkeypatch):
+    monkeypatch.setattr(send_module, "_UNSENT_MAX", 2)
+    for n in range(3):
+        send_module._remember_unsent(f"d{n}", f"m{n}")
+    assert send_module._UNSENT == {"d1": "m1", "d2": "m2"}
+
+
+@pytest.mark.asyncio
+async def test_r2_4_a_throttled_older_mail_search_refuses_as_throttled(fake):
+    """Q7 is strict in a send: a throttled search refuses as throttled rather than
+    marking a recipient first time and reading as a changed draft."""
+    fake.drafts.add(draft_row(to=("new@unknown.example",)))
+    lines = await ready_lines(fake)
+    fake.on(
+        "/me/mailFolders/sentitems/messages",
+        lambda seen, match: THROTTLED if seen.search else fake.box._sent_items(seen, match),
+    )
+    refusal = await refused(fake, "throttled", lines)
+    assert refusal.retry_after == 30 and writes(fake) == []
+
+
+def test_r2_4_a_files_name_is_in_the_check():
+    renamed = [drafts._file(file("a.pdf", file_id="f1")), drafts._file(file("b.pdf", file_id="f1"))]
+    assert drafts.text_check("x", renamed[:1]) != drafts.text_check("x", renamed[1:])
