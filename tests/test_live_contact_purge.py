@@ -5,15 +5,25 @@ listing, and a birthday it had keeps its series on the read-only Birthdays calen
 ``tests/live_mailbox.py`` purges marked test contacts instead: ``clean`` and the live
 tests' own clean-ups (``purge_test_contacts``). That code only runs for real inside the
 live tiers, which CI never selects, so it is pinned here, over a fake account that
-answers as Graph is known to (a purge by immutable id in Deleted Items, proven live in
-7a step 5) or might (everything a live run has yet to settle: a purge outside Deleted
-Items, a purge by a regular id). Nothing here reaches the network.
+answers as Graph is known to or might.
+
+Known (live, 12-09, `clean` on the main test account): a purge by immutable id in
+Deleted Items answers 2xx, and the contact still reads by its id afterwards, from
+another folder: Graph's documented "purges folder in the dumpster" (Recoverable Items).
+So the fake keeps a purged contact readable there by default. Still to settle: a purge
+outside Deleted Items, a purge by a regular id, and whether Graph names the Purges
+folder (`recoverableitemspurges` is not a documented well-known name). Nothing here
+reaches the network.
 """
 
 from __future__ import annotations
 
 import itertools
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, unquote
 
@@ -31,12 +41,17 @@ from tests.live_guard import (
     guarding,
 )
 from tests.live_mailbox import (
+    CLEAN_CAP_ENV,
+    DEFAULT_CLEAN_CAP,
     GONE,
     IMMUTABLE_IDS,
+    CappedWrites,
     Contacts,
     ListingTooLongError,
     NotMarkedError,
     PurgeError,
+    WriteCapReachedError,
+    clean_cap,
     purge_test_contacts,
 )
 
@@ -44,7 +59,28 @@ from tests.live_mailbox import (
 # segment went out quoted, so a missing quote fails here rather than live.
 BIN = "deleted/items+folder="
 CONTACTS = "contacts-folder"
-PURGES = "recoverable-items-purges"
+TOP = "top/of+store="  # msgfolderroot: the parent of Contacts and Deleted Items
+ELSEWHERE = "elsewhere/folder="  # a folder of the user's own, under the top
+RI_ROOT = "recoverable/root+items="  # Recoverable Items' root, outside the top
+PURGES = "recoverable/purges+folder="
+DELETIONS = "recoverable/deletions+folder="
+GONE_FOLDER = "(no longer reads)"
+FOLDERS = {
+    BIN: ("Deleted Items", TOP),
+    CONTACTS: ("Contacts", TOP),
+    ELSEWHERE: ("Elsewhere", TOP),
+    PURGES: ("Purges", RI_ROOT),
+    DELETIONS: ("Deletions", RI_ROOT),
+}
+WELL_KNOWN = {
+    "deleteditems": BIN,
+    "recoverableitemsdeletions": DELETIONS,
+    "recoverableitemspurges": PURGES,
+}
+PURGED = {PURGES, DELETIONS, GONE_FOLDER}
+# Where the default fake's purge leaves a contact, as the report names it: Purges, known
+# by its parent (Graph documents no well-known name for Purges).
+IN_PURGES = "now in Recoverable Items («Purges», by its parent)"
 TOKEN = "fake-token"
 GRAPH_V1 = "https://graph.microsoft.com/v1.0"
 
@@ -58,8 +94,12 @@ class FakeGraph:
     Items (``purges`` or ``stays``). ``regular_ids`` says whether a purge takes a
     regular id; ``contacts_path_in_bin`` and ``folder_path_in_bin`` whether
     ``/me/contacts/{id}/permanentDelete`` and the Deleted Items folder's own path purge
-    a contact there; ``purged_readable`` whether a purged contact can still be read by
-    its immutable id (from Recoverable Items); ``folder_miss`` is what a read through
+    a contact there. ``purge_to`` is where a purge puts the contact: ``PURGES`` (as
+    live, still readable by its immutable id), ``DELETIONS``, ``ELSEWHERE`` (a folder
+    outside Recoverable Items) or ``GONE_FOLDER`` (it no longer reads). ``purges_name``
+    says whether Graph takes ``recoverableitemspurges`` as a well-known name (it is not
+    documented); ``folder_reads`` whether a folder reads by its id; ``deletions_parent``
+    is the parent Graph gives the Deletions folder. ``folder_miss`` is what a read through
     Deleted Items' folder answers for a contact not there; ``refuse_regular_read``
     makes a read by a regular id that asks for immutable ids a 400; ``fail`` answers
     every purge with that status; ``page_size`` splits the contact listings into pages.
@@ -76,7 +116,10 @@ class FakeGraph:
         regular_ids: bool = True,
         contacts_path_in_bin: bool = True,
         folder_path_in_bin: bool = True,
-        purged_readable: bool = False,
+        purge_to: str = PURGES,
+        purges_name: bool = False,
+        folder_reads: bool = True,
+        deletions_parent: str = RI_ROOT,
         folder_miss: int = 404,
         refuse_regular_read: bool = False,
         fail: int | None = None,
@@ -89,7 +132,10 @@ class FakeGraph:
         self.regular_ids = regular_ids
         self.contacts_path_in_bin = contacts_path_in_bin
         self.folder_path_in_bin = folder_path_in_bin
-        self.purged_readable = purged_readable
+        self.purge_to = purge_to
+        self.purges_name = purges_name
+        self.folder_reads = folder_reads
+        self.deletions_parent = deletions_parent
         self.folder_miss = folder_miss
         self.refuse_regular_read = refuse_regular_read
         self.fail = fail
@@ -123,12 +169,22 @@ class FakeGraph:
         return contact["folder"]
 
     def _find(self, contact_id: str) -> dict | None:
+        """The contact an id reads. A regular id changes when its contact moves, so a
+        contact moved out of the user's folders reads by its immutable id only."""
         for c in self.contacts.values():
-            if c["folder"] != PURGES and contact_id in (c["immutable"], c["regular"]):
-                return c
-            if c["folder"] == PURGES and self.purged_readable and contact_id == c["immutable"]:
+            if c["folder"] == GONE_FOLDER:
+                continue
+            ids = (c["immutable"], c["regular"]) if c["folder"] in (CONTACTS, BIN) else ()
+            if contact_id in ids or contact_id == c["immutable"]:
                 return c
         return None
+
+    def _folder(self, folder_id: str, *, immutable: bool) -> dict:
+        name, parent = FOLDERS[folder_id]
+        if folder_id == DELETIONS:
+            parent = self.deletions_parent
+        shown = folder_id if immutable or folder_id != BIN else self.bin_plain
+        return {"id": shown, "displayName": name, "parentFolderId": parent}
 
     def _move(self, contact: dict, folder: str) -> None:
         contact["folder"] = folder
@@ -183,8 +239,17 @@ class FakeGraph:
 
         in_folder = len(parts) >= 4 and parts[:4] == ["me", "contactFolders", BIN, "contacts"]
         if method == "GET":
-            if parts == ["me", "mailFolders", "deleteditems"]:
-                return httpx.Response(200, json={"id": BIN if immutable else self.bin_plain})
+            if parts[:2] == ["me", "mailFolders"] and len(parts) == 3:
+                key = parts[2]
+                if key == "recoverableitemspurges" and not self.purges_name:
+                    return gone(400)
+                if key in WELL_KNOWN:
+                    return httpx.Response(
+                        200, json=self._folder(WELL_KNOWN[key], immutable=immutable)
+                    )
+                if key in FOLDERS and self.folder_reads:
+                    return httpx.Response(200, json=self._folder(key, immutable=immutable))
+                return gone()
             if parts == ["me", "contacts"]:
                 return listing(c for c in self.contacts.values() if c["folder"] == CONTACTS)
             if in_folder and len(parts) == 4:
@@ -215,7 +280,7 @@ class FakeGraph:
                 return httpx.Response(self.fail, json={"error": {"code": "Refused"}})
             contact_id = parts[-2]
             found = self._find(contact_id)
-            if found is None or found["folder"] == PURGES:
+            if found is None or found["folder"] not in (CONTACTS, BIN):
                 return gone()
             if contact_id == found["regular"] and not self.regular_ids:
                 return gone(400)
@@ -223,14 +288,14 @@ class FakeGraph:
                 if not (self.folder_path_in_bin if in_folder else self.contacts_path_in_bin):
                     return gone(400)
                 if self.in_bin == "purges":
-                    self._move(found, PURGES)
+                    self._move(found, self.purge_to)
                 return httpx.Response(204)
             if in_folder:
                 return gone()
             if self.outside == "refused":
                 return gone(400)
             if self.outside == "purges":
-                self._move(found, PURGES)
+                self._move(found, self.purge_to)
             elif self.outside == "moves":
                 self._move(found, BIN)
             return httpx.Response(204)
@@ -239,7 +304,7 @@ class FakeGraph:
             found = self._find(parts[2])
             if found is None:
                 return gone()
-            self._move(found, PURGES if found["folder"] == BIN else BIN)
+            self._move(found, DELETIONS if found["folder"] == BIN else BIN)
             return httpx.Response(204)
 
         raise AssertionError(f"the fake Graph has no answer for {method} {path}")
@@ -272,32 +337,36 @@ def _mailbox(fake: FakeGraph) -> live_mailbox.Mailbox:
 
 
 def test_the_proven_path_a_marked_contact_in_deleted_items_by_its_immutable_id():
-    """What 7a step 5 did live: one POST, by the immutable id, asking for immutable ids;
-    then the contact no longer reads, by its id or through Deleted Items."""
+    """What 7a step 5 and the 12-09 clean did live: one POST, by the immutable id, asking
+    for immutable ids; then the contact still reads by its id, from Purges in
+    Recoverable Items, which counts as purged."""
     fake = FakeGraph()
     contact = fake.add(LIVE_WRITE_NAME, folder=BIN)
 
     way = _contacts(fake).purge(contact["immutable"])
 
-    assert way == "immutable id, in Deleted Items: by its id"
+    assert way == f"immutable id, in Deleted Items: by its id; {IN_PURGES}"
     assert fake.where(contact) == PURGES
     assert fake.writes() == [("POST", f"/me/contacts/{contact['immutable']}/permanentDelete")]
     posted = [prefer for m, _, prefer in fake.requests if m == "POST"]
     assert posted == ['IdType="ImmutableId"']
-    assert [r[:2] for r in fake.requests[-2:]] == [
-        ("GET", f"/me/contacts/{contact['immutable']}"),
-        ("GET", f"/me/contactFolders/{BIN}/contacts/{contact['immutable']}"),
-    ]
+    methods = [r[:2] for r in fake.requests]
+    post = methods.index(fake.writes()[0])
+    assert ("GET", f"/me/contacts/{contact['immutable']}") in methods[post + 1 :]
 
 
 def test_ids_with_a_slash_a_plus_and_an_equals_sign_go_out_quoted():
     fake = FakeGraph()
     contact = fake.add(LIVE_WRITE_NAME, folder=BIN)
+    gone = fake.add(LIVE_WRITE_NAME)
+    gone["folder"] = GONE_FOLDER
 
     _contacts(fake).purge(contact["immutable"])
+    _contacts(fake).purge(gone["immutable"])
 
     assert "/v1.0/me/contacts/imm%2F1%2Bx%3D/permanentDelete" in fake.raw
-    assert "/v1.0/me/contactFolders/deleted%2Fitems%2Bfolder%3D/contacts/imm%2F1%2Bx%3D" in (
+    assert "/v1.0/me/mailFolders/recoverable%2Fpurges%2Bfolder%3D" in fake.raw
+    assert "/v1.0/me/contactFolders/deleted%2Fitems%2Bfolder%3D/contacts/imm%2F2%2Bx%3D" in (
         fake.raw
     )
     # Control: the fake refuses an id sent as is, so the check above can fail.
@@ -381,15 +450,25 @@ def test_a_403_a_throttle_or_a_server_error_stops_at_once(status, folder):
 # ── The ways a live run has yet to settle ─────────────────────────────────
 
 
-def test_outside_deleted_items_a_purge_counts_once_the_contact_no_longer_reads():
+def test_outside_deleted_items_a_purge_that_lands_in_recoverable_items_counts():
     fake = FakeGraph(outside="purges")
     contact = fake.add(LIVE_WRITE_NAME)
 
     way = _contacts(fake).purge(contact["immutable"])
 
-    assert way == "immutable id, outside Deleted Items: by its id"
+    assert way == f"immutable id, outside Deleted Items: by its id; {IN_PURGES}"
     assert fake.where(contact) == PURGES
     assert len(fake.writes()) == 1
+
+
+def test_a_purged_contact_that_no_longer_reads_counts_and_is_said_so():
+    """Gone by its id (404) and through Deleted Items' folder (404)."""
+    fake = FakeGraph(purge_to=GONE_FOLDER)
+    contact = fake.add(LIVE_WRITE_NAME)
+
+    way = _contacts(fake).purge(contact["immutable"])
+
+    assert way == "immutable id, outside Deleted Items: by its id; now gone"
     assert [r[:2] for r in fake.requests[-2:]] == [
         ("GET", f"/me/contacts/{contact['immutable']}"),
         ("GET", f"/me/contactFolders/{BIN}/contacts/{contact['immutable']}"),
@@ -399,24 +478,98 @@ def test_outside_deleted_items_a_purge_counts_once_the_contact_no_longer_reads()
 def test_a_400_from_deleted_items_folder_read_means_not_there():
     """Read through Deleted Items' folder, a contact not there may answer 400 rather
     than 404, the way To Do answers for a task its list doesn't hold."""
-    fake = FakeGraph(outside="purges", folder_miss=400)
+    fake = FakeGraph(purge_to=GONE_FOLDER, folder_miss=400)
     contact = fake.add(LIVE_WRITE_NAME)
 
     assert _contacts(fake).purge(contact["immutable"]) == (
-        "immutable id, outside Deleted Items: by its id"
+        "immutable id, outside Deleted Items: by its id; now gone"
     )
-    assert fake.where(contact) == PURGES
+    assert fake.where(contact) == GONE_FOLDER
 
 
-def test_a_purged_contact_that_still_reads_by_its_id_is_not_counted_done():
-    """Out of both folders but still readable (in Recoverable Items, say): not done,
-    and the error says where it was found."""
-    fake = FakeGraph(outside="purges", purged_readable=True)
-    contact = fake.add(LIVE_WRITE_NAME)
+# ── What counts as purged: Recoverable Items, positively, or nothing ──────
 
-    with pytest.raises(PurgeError, match="still reads by its id, in another folder"):
+
+def test_purges_known_by_a_well_known_name_is_named_so():
+    """If Graph takes `recoverableitemspurges` (undocumented), that name identifies it."""
+    fake = FakeGraph(purges_name=True)
+    contact = fake.add(LIVE_WRITE_NAME, folder=BIN)
+
+    way = _contacts(fake).purge(contact["immutable"])
+
+    assert way == "immutable id, in Deleted Items: by its id; now in Recoverable Items (purges)"
+
+
+def test_deletions_known_by_its_documented_well_known_name():
+    fake = FakeGraph(purge_to=DELETIONS)
+    contact = fake.add(LIVE_WRITE_NAME, folder=BIN)
+
+    way = _contacts(fake).purge(contact["immutable"])
+
+    assert way == (
+        "immutable id, in Deleted Items: by its id; now in Recoverable Items (deletions)"
+    )
+
+
+def test_recoverable_items_folders_are_read_asking_for_immutable_ids_first():
+    """Compared in the contact reads' own id family: each well-known folder, and the
+    folder the contact reads from, is read with the immutable-id preference."""
+    fake = FakeGraph()
+    contact = fake.add(LIVE_WRITE_NAME, folder=BIN)
+
+    _contacts(fake).purge(contact["immutable"])
+
+    folder_reads = [
+        (p, prefer) for m, p, prefer in fake.requests if p.startswith("/me/mailFolders/")
+    ]
+    first = {}
+    for path, prefer in folder_reads:
+        first.setdefault(path, prefer)
+    assert first["/me/mailFolders/recoverableitemsdeletions"] == 'IdType="ImmutableId"'
+    assert first["/me/mailFolders/recoverableitemspurges"] == 'IdType="ImmutableId"'
+    assert first[f"/me/mailFolders/{PURGES}"] == 'IdType="ImmutableId"'
+
+
+def test_a_purged_contact_in_a_folder_outside_recoverable_items_is_not_counted():
+    """Readable by its id from a folder of the user's own: fail closed, saying so."""
+    fake = FakeGraph(purge_to=ELSEWHERE)
+    contact = fake.add(LIVE_WRITE_NAME, folder=BIN)
+
+    with pytest.raises(PurgeError, match="in a folder not known to be Recoverable Items"):
         _contacts(fake).purge(contact["immutable"])
     assert len(fake.writes()) == 1
+
+
+def test_a_folder_that_cannot_be_read_is_not_counted():
+    """Purges not named by Graph, and the folder not readable by its id: unknown, so
+    not counted, rather than taken on trust."""
+    fake = FakeGraph(folder_reads=False)
+    contact = fake.add(LIVE_WRITE_NAME, folder=BIN)
+
+    with pytest.raises(PurgeError, match="in a folder not known to be Recoverable Items"):
+        _contacts(fake).purge(contact["immutable"])
+
+
+def test_recoverable_items_root_is_never_taken_from_the_top_of_the_mailbox():
+    """If Graph gave Deletions the top of the mailbox as its parent, a folder of the
+    user's own there would look like Recoverable Items: that root is dropped, and only
+    a folder known by name counts."""
+    fake = FakeGraph(deletions_parent=TOP, purge_to=ELSEWHERE)
+    contact = fake.add(LIVE_WRITE_NAME, folder=BIN)
+
+    with pytest.raises(PurgeError, match="in a folder not known to be Recoverable Items"):
+        _contacts(fake).purge(contact["immutable"])
+
+    fake = FakeGraph(deletions_parent=TOP)
+    contact = fake.add(LIVE_WRITE_NAME, folder=BIN)
+    with pytest.raises(PurgeError, match="in a folder not known to be Recoverable Items"):
+        _contacts(fake).purge(contact["immutable"])
+
+    fake = FakeGraph(deletions_parent=TOP, purge_to=DELETIONS)
+    contact = fake.add(LIVE_WRITE_NAME, folder=BIN)
+    assert (
+        _contacts(fake).purge(contact["immutable"]).endswith("now in Recoverable Items (deletions)")
+    )
 
 
 def test_a_purge_answered_in_deleted_items_that_left_the_contact_there_fails():
@@ -437,7 +590,8 @@ def test_a_regular_id_refused_falls_back_to_the_immutable_id():
     way = _contacts(fake).purge(regular)
 
     assert way == (
-        "regular id, outside Deleted Items: by its immutable id (refused first: by its id 400)"
+        f"regular id, outside Deleted Items: by its immutable id; {IN_PURGES} "
+        "(refused first: by its id 400)"
     )
     assert fake.writes() == [
         ("POST", f"/me/contacts/{regular}/permanentDelete"),
@@ -446,19 +600,20 @@ def test_a_regular_id_refused_falls_back_to_the_immutable_id():
     assert fake.where(contact) == PURGES
 
 
-def test_a_regular_id_refused_on_read_with_immutable_ids_is_read_plainly():
+def test_a_regular_id_refused_on_read_with_immutable_ids_is_read_plainly_and_fails_closed():
     """Unproven either way: if Graph refuses a regular id in the URL while immutable ids
-    are asked for, the contact is read without asking, and the report says so."""
+    are asked for, the contact is read without asking and purged by that id. With no
+    immutable id to check by, not reading afterwards proves nothing (a regular id
+    changes when its contact moves, a soft delete included), so it is not counted."""
     fake = FakeGraph(refuse_regular_read=True)
     contact = fake.add(LIVE_WRITE_NAME)
     regular = contact["regular"]
 
-    way = _contacts(fake).purge(regular)
+    with pytest.raises(PurgeError, match="gave no immutable id to check it by"):
+        _contacts(fake).purge(regular)
 
-    assert way == "id (Graph gave no immutable id), outside Deleted Items: by its id"
     assert ("GET", f"/me/contacts/{regular}", "") in fake.requests
     assert fake.writes() == [("POST", f"/me/contacts/{regular}/permanentDelete")]
-    assert fake.where(contact) == PURGES
 
 
 def test_a_regular_id_taken_is_said_so():
@@ -467,7 +622,7 @@ def test_a_regular_id_taken_is_said_so():
 
     way = _contacts(fake).purge(contact["regular"])
 
-    assert way == "regular id, outside Deleted Items: by its id"
+    assert way == f"regular id, outside Deleted Items: by its id; {IN_PURGES}"
     assert len(fake.writes()) == 1
 
 
@@ -478,7 +633,7 @@ def test_refused_outside_deleted_items_it_is_moved_there_and_purged_from_there()
     way = _contacts(fake).purge(contact["immutable"])
 
     assert way == (
-        "immutable id, outside Deleted Items: moved to Deleted Items; by its id "
+        f"immutable id, outside Deleted Items: moved to Deleted Items; by its id; {IN_PURGES} "
         "(refused first: by its id 400)"
     )
     assert fake.writes() == [
@@ -517,7 +672,7 @@ def test_a_purge_that_only_moved_the_contact_is_followed_into_deleted_items():
 
     assert way == (
         "immutable id, outside Deleted Items: by its id; which only moved it to Deleted Items; "
-        "by its id"
+        f"by its id; {IN_PURGES}"
     )
     assert fake.where(contact) == PURGES
     assert len(fake.writes()) == 2
@@ -538,7 +693,9 @@ def test_in_deleted_items_the_folder_path_is_the_fallback():
 
     way = _contacts(fake).purge(contact["immutable"])
 
-    assert way == "immutable id, in Deleted Items: by its folder (refused first: by its id 400)"
+    assert way == (
+        f"immutable id, in Deleted Items: by its folder; {IN_PURGES} (refused first: by its id 400)"
+    )
     assert fake.writes()[-1] == (
         "POST",
         f"/me/contactFolders/{BIN}/contacts/{contact['immutable']}/permanentDelete",
@@ -583,7 +740,7 @@ def test_deleted_items_is_known_by_its_id_in_either_family_and_the_fallback_is_s
 
     assert way == (
         "immutable id, in Deleted Items (by Deleted Items' id as read without immutable ids): "
-        "by its id"
+        f"by its id; {IN_PURGES}"
     )
     folder_reads = [p for m, p, prefer in fake.requests if p == "/me/mailFolders/deleteditems"]
     assert len(folder_reads) == 2
@@ -654,8 +811,8 @@ def test_clean_purges_marked_contacts_in_deleted_items_and_in_contacts():
     assert answer["deleted"]["contacts_in_deleted_items"] == 3
     assert answer["deleted"]["contacts"] == 1
     assert answer["contact_purges"] == {
-        "immutable id, in Deleted Items: by its id": 3,
-        "immutable id, outside Deleted Items: by its id": 1,
+        f"immutable id, in Deleted Items: by its id; {IN_PURGES}": 3,
+        f"immutable id, outside Deleted Items: by its id; {IN_PURGES}": 1,
     }
     assert all(fake.where(c) == PURGES for c in [*old, new])
     assert [fake.where(c) for c in strangers] == [CONTACTS, BIN]
@@ -742,13 +899,19 @@ def test_a_listing_past_its_page_cap_raises_rather_than_stop_quietly():
         live_mailbox._get_all(http, "/me/contacts", params, IMMUTABLE_IDS, pages=2)
 
 
-def _check_leftovers_with(monkeypatch, cleaned: dict) -> int:
+def _check_leftovers_with(monkeypatch, cleaned: dict, calls: list | None = None) -> int:
     monkeypatch.delenv(PAIR_CONFIG_DIR_ENV, raising=False)
     answers = {
         "clean": cleaned,
         "leftovers": {"leftovers": {"contacts_in_deleted_items": []}, "total": 0},
     }
-    monkeypatch.setattr(live_mailbox, "run", lambda role, command: answers[command])
+
+    def fake_run(role, command, *rest):
+        if calls is not None:
+            calls.append((role, command, *rest))
+        return answers[command]
+
+    monkeypatch.setattr(live_mailbox, "run", fake_run)
     return live_mailbox.check_leftovers(clean=True)
 
 
@@ -794,9 +957,10 @@ def test_a_teardown_purges_its_contacts_by_id_and_reports_each_way():
             transport=httpx.MockTransport(fake),
         )
 
-    assert ways == ["regular id, outside Deleted Items: by its id"]
+    assert ways == [f"regular id, outside Deleted Items: by its id; {IN_PURGES}"]
     assert [str(w.message) for w in said] == [
-        "live observation (contact purge): regular id, outside Deleted Items: by its id"
+        "live observation (contact purge): regular id, outside Deleted Items: by its id; "
+        + IN_PURGES
     ]
     assert fake.where(made) == PURGES
     assert fake.where(other) == CONTACTS, "only the ids it was given"
@@ -830,7 +994,7 @@ def test_a_teardown_finds_what_a_product_delete_moved_by_marker_and_address():
             transport=httpx.MockTransport(fake),
         )
 
-    assert ways == [GONE, "immutable id, in Deleted Items: by its id"]
+    assert ways == [GONE, f"immutable id, in Deleted Items: by its id; {IN_PURGES}"]
     assert fake.where(moved) == PURGES
     assert fake.where(someone_elses) == BIN
     assert fake.where(unmarked) == BIN
@@ -865,3 +1029,207 @@ def test_a_teardown_stops_at_a_throttle():
         )
 
     assert fake.writes() == [("POST", f"/me/contacts/{first['immutable']}/permanentDelete")]
+
+
+# ── The write cap: a run never writes more than its booked estimate ───────
+#
+# The live tiers book one write estimate per run (the evals' traffic ledger), and the
+# first purging `clean` (12-09) wrote about 198 against an estimate of 30.
+
+
+def test_the_clean_cap_comes_from_the_environment_or_defaults_to_25():
+    assert clean_cap({}) == DEFAULT_CLEAN_CAP == 25
+    assert clean_cap({CLEAN_CAP_ENV: "30"}) == 30
+    for bad in ("", "0", "-3", "thirty"):
+        assert clean_cap({CLEAN_CAP_ENV: bad}) == DEFAULT_CLEAN_CAP
+
+
+def test_capped_writes_refuses_the_write_past_the_cap_before_it_leaves():
+    fake = FakeGraph()
+    made = [fake.add(LIVE_WRITE_NAME, folder=BIN) for _ in range(3)]
+    http = CappedWrites(_http(fake), 2)
+    paths = [f"/me/contacts/{quote(c['immutable'], safe='')}/permanentDelete" for c in made]
+
+    http.post(paths[0])
+    http.delete(f"/me/contacts/{quote(made[1]['immutable'], safe='')}")
+    with pytest.raises(WriteCapReachedError, match="2 writes"):
+        http.post(paths[2])
+
+    assert len(fake.writes()) == 2 and http.used == 2
+    http.get("/me/contacts")  # reads still pass
+
+
+def test_clean_stops_at_its_write_cap_and_the_next_run_carries_on():
+    fake = FakeGraph()
+    marked = [fake.add(LIVE_WRITE_NAME, folder=BIN) for _ in range(5)]
+
+    answer = live_mailbox.cmd_clean(_mailbox(fake), SimpleNamespace(max_writes=3))
+
+    assert (answer["capped"], answer["writes"], answer["max_writes"]) == (True, 3, 3)
+    assert answer["deleted"]["contacts_in_deleted_items"] == 3
+    assert len(fake.writes()) == 3, "the fourth purge never left"
+    assert sum(fake.where(c) == BIN for c in marked) == 2
+
+    again = live_mailbox.cmd_clean(_mailbox(fake), SimpleNamespace(max_writes=3))
+    assert (again["capped"], again["writes"]) == (False, 2)
+    assert all(fake.where(c) == PURGES for c in marked)
+
+
+def test_clean_takes_its_cap_from_the_environment_when_none_is_given(monkeypatch):
+    monkeypatch.setenv(CLEAN_CAP_ENV, "2")
+    fake = FakeGraph()
+    for _ in range(4):
+        fake.add(LIVE_WRITE_NAME, folder=BIN)
+
+    answer = live_mailbox.cmd_clean(_mailbox(fake), None)
+
+    assert (answer["capped"], answer["writes"], answer["max_writes"]) == (True, 2, 2)
+
+
+def test_a_purge_the_cap_stopped_midway_is_never_counted():
+    """Refused outside Deleted Items, moved there, and then the cap: the contact waits
+    in Deleted Items for the next run, and nothing counts it purged."""
+    fake = FakeGraph(outside="refused")
+    contact = fake.add(LIVE_WRITE_NAME)
+
+    answer = live_mailbox.cmd_clean(_mailbox(fake), SimpleNamespace(max_writes=2))
+
+    assert answer["capped"] is True
+    assert answer["deleted"]["contacts"] == 0 and answer["contact_purges"] == {}
+    assert [m for m, _ in fake.writes()] == ["POST", "DELETE"]
+    assert fake.where(contact) == BIN
+
+
+def test_check_leftovers_passes_the_cap_and_fails_a_capped_clean(monkeypatch, capsys):
+    monkeypatch.setenv(CLEAN_CAP_ENV, "30")
+    calls: list = []
+    cleaned = {
+        "deleted": {"contacts_in_deleted_items": 30},
+        "kept": [],
+        "contact_purges": {},
+        "not_purged": [],
+        "writes": 30,
+        "max_writes": 30,
+        "capped": True,
+    }
+
+    assert _check_leftovers_with(monkeypatch, cleaned, calls) == 1, "the next run must go on"
+    assert calls[0] == ("main", "clean", "--max-writes", "30")
+    said = capsys.readouterr().out
+    assert "main: 30 write(s), at most 30" in said
+    assert "stopped at its write cap of 30: run clean again for the rest" in said
+
+
+def test_check_leftovers_uses_the_default_cap_without_one_set(monkeypatch, capsys):
+    monkeypatch.delenv(CLEAN_CAP_ENV, raising=False)
+    calls: list = []
+    cleaned = {"deleted": {}, "kept": [], "writes": 0, "max_writes": 25, "capped": False}
+
+    assert _check_leftovers_with(monkeypatch, cleaned, calls) == 0
+    assert calls[0] == ("main", "clean", "--max-writes", "25")
+    assert "write cap" not in capsys.readouterr().out
+
+
+def test_a_teardowns_sweep_stops_at_its_cap_and_says_what_it_left():
+    fake = FakeGraph()
+    address = "live.write.undo@example.com"
+    moved = [fake.add(LIVE_WRITE_NAME, folder=BIN, address=address) for _ in range(4)]
+
+    with pytest.warns(UserWarning) as said:
+        ways = purge_test_contacts(
+            _credential(), [], address=address, sweep_cap=2, transport=httpx.MockTransport(fake)
+        )
+
+    assert len(ways) == 2
+    assert sum(fake.where(c) == BIN for c in moved) == 2
+    assert len(fake.writes()) == 2
+    assert (
+        "live observation (contact purge): the Deleted Items sweep stopped at its cap of "
+        "2 writes; 2 marked contact(s) with the test's address left for clean"
+    ) in [str(w.message) for w in said]
+
+
+def test_the_teardown_sweep_cap_defaults_to_five():
+    assert live_mailbox.SWEEP_CAP == 5
+
+
+# ── The runner hands the cap to the container ─────────────────────────────
+
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "live-tests.sh"
+
+
+def _runner(tmp_path: Path, *args: str) -> tuple[subprocess.CompletedProcess, str]:
+    """``scripts/live-tests.sh`` with a ``docker`` that logs each call and succeeds:
+    the build hands back an image id, and nothing runs."""
+    env_file = tmp_path / "live-tests.env"
+    env_file.write_text(
+        "OUTLOOK_MCP_TEST_ACCOUNT=main@example.com\n"
+        "OUTLOOK_MCP_TEST_PAIR=pair@example.com\n"
+        "OUTLOOK_MCP_LIVE_VOLUME=cap-test-main\n"
+        "OUTLOOK_MCP_LIVE_PAIR_VOLUME=cap-test-pair\n"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "docker-calls"
+    docker = bin_dir / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        f'echo "$*" >> "{calls}"\n'
+        'if [ "$1" = build ]; then\n'
+        "  while [ $# -gt 0 ]; do\n"
+        '    if [ "$1" = --iidfile ]; then echo sha256:fake > "$2"; fi\n'
+        "    shift\n"
+        "  done\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    docker.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k != "OUTLOOK_MCP_LIVE_ENV_FILE"}
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--env-file", str(env_file), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    return result, calls.read_text() if calls.exists() else ""
+
+
+runner_only = pytest.mark.skipif(sys.platform == "win32", reason="the runner is a bash script")
+
+
+@runner_only
+def test_the_runner_passes_cleans_cap_into_the_container(tmp_path):
+    result, calls = _runner(tmp_path, "--max-writes", "30", "clean")
+
+    assert result.returncode == 0, result.stderr
+    (run,) = [line for line in calls.splitlines() if line.startswith("run ")]
+    assert f"-e {CLEAN_CAP_ENV}=30" in run
+    assert run.endswith("python -m tests.live_mailbox check-leftovers --clean")
+
+
+@runner_only
+def test_without_a_cap_the_runner_sets_none_and_the_default_applies(tmp_path):
+    result, calls = _runner(tmp_path, "clean")
+
+    assert result.returncode == 0, result.stderr
+    assert CLEAN_CAP_ENV not in calls
+
+
+@runner_only
+@pytest.mark.parametrize(
+    ("args", "why"),
+    [
+        (["--max-writes", "thirty", "clean"], "--max-writes takes a number"),
+        (["--max-writes", "0", "clean"], "--max-writes takes a number"),
+        (["--max-writes", "", "clean"], "--max-writes takes a number"),
+        (["--max-writes", "30", "live_write"], "--max-writes is for clean"),
+    ],
+)
+def test_the_runner_refuses_a_cap_it_cannot_use(tmp_path, args, why):
+    result, calls = _runner(tmp_path, *args)
+
+    assert result.returncode == 2
+    assert why in result.stderr
+    assert "run " not in calls
