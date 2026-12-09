@@ -13,13 +13,19 @@ at its directory — never by switching accounts inside the test process::
 ``check-leftovers --clean`` (``scripts/live-tests.sh clean``) first deletes what a
 crash left, where deleting it sends nothing.
 
+Contacts are purged, never only deleted: on Outlook.com a contact DELETE moves it to
+Deleted Items, out of every listing, and a birthday it had stays behind on the
+read-only Birthdays calendar. :class:`Contacts` finds and purges them, for ``clean``
+and, in process, for the live tests' own clean-ups (:func:`purge_test_contacts`).
+
 Guarded on its own, whatever the caller asks:
 
 * It reads ``/me`` first, and refuses unless the account is the one ``--as`` names
   (``OUTLOOK_MCP_TEST_ACCOUNT`` or ``OUTLOOK_MCP_TEST_PAIR``).
 * It deletes only items that carry a live-test marker (``tests/live_guard.MARKERS``),
   and never a meeting that has attendees: deleting one sends a cancellation, or
-  answers the organizer.
+  answers the organizer. A contact is purged only after a fresh read of it shows a
+  marker: a purge can't be undone.
 * It sends only with ``--allow-send``: ``reply`` and ``accept``, once each, and only
   to the other test account. The calling test counts that send against its run's
   budget before it starts this process.
@@ -31,12 +37,17 @@ it: a sender is reported as ``account``, ``pair`` or ``other``.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import subprocess
 import sys
 import time
+import warnings
+from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 REPO = Path(__file__).resolve().parent.parent
 GRAPH = "https://graph.microsoft.com/v1.0"
@@ -135,20 +146,15 @@ class Mailbox:
 
     # Plain HTTP, raising on anything but success.
     def get(self, path: str, params: dict | None = None) -> dict:
-        response = self.http.get(path, params=params)
-        response.raise_for_status()
-        return response.json()
+        return _get(self.http, path, params)
 
     def get_all(self, path: str, params: dict | None = None, pages: int = 20) -> list[dict]:
-        found: list[dict] = []
-        page = self.get(path, params)
-        for _ in range(pages):
-            found += page.get("value", [])
-            link = page.get("@odata.nextLink")
-            if not link:
-                break
-            page = self.get(link)
-        return found
+        return _get_all(self.http, path, params, pages=pages)
+
+    @functools.cached_property
+    def contacts(self) -> Contacts:
+        """Marked contacts, found and purged: never left in Deleted Items."""
+        return Contacts(self.http)
 
     def role_of(self, address: str | None) -> str:
         return self.roles.get((address or "").strip().casefold(), "other")
@@ -203,6 +209,8 @@ class Mailbox:
         response.raise_for_status()
         return True
 
+    # Contacts: purged through `self.contacts` (`Contacts.purge`), never only deleted.
+
     # Events.
     def events(self, marker: str) -> list[dict]:
         found = []
@@ -234,6 +242,346 @@ class Mailbox:
                     }
                 )
         return found
+
+
+def _get(http, path: str, params: dict | None = None, headers: dict | None = None) -> dict:
+    response = http.get(path, params=params, headers=headers)
+    response.raise_for_status()
+    return response.json()
+
+
+class ListingTooLongError(RuntimeError):
+    """A listing ran past its page cap, so what it would report is incomplete."""
+
+
+def _get_all(
+    http, path: str, params: dict | None = None, headers: dict | None = None, pages: int = 20
+) -> list[dict]:
+    """Every row of a listing, following ``@odata.nextLink`` for up to ``pages`` pages.
+
+    Past the cap it raises (:class:`ListingTooLongError`) rather than stop quietly: a
+    leftovers count or a clean-up that missed rows would read as complete.
+    """
+    found: list[dict] = []
+    page = _get(http, path, params, headers)
+    for _ in range(pages - 1):
+        found += page.get("value", [])
+        link = page.get("@odata.nextLink")
+        if not link:
+            return found
+        page = _get(http, link, None, headers)
+    found += page.get("value", [])
+    if page.get("@odata.nextLink"):
+        raise ListingTooLongError(
+            f"{path} runs past {pages} pages; raise the cap rather than report part of it"
+        )
+    return found
+
+
+def _q(value: str) -> str:
+    return quote(value, safe="")
+
+
+# ── Contacts: purged, never left in Deleted Items ──────────────────────────
+#
+# On Outlook.com a contact DELETE only moves the contact to Deleted Items, where
+# neither /me/contacts nor a message listing shows it. A contact with a birthday has a
+# series on the read-only Birthdays calendar, which Graph refuses to delete, and which
+# stays while the contact sits there. Proven live (7a step 5, on the main test
+# account): Deleted Items' contacts list at /me/contactFolders/{its id}/contacts, and
+# `POST /me/contacts/{immutable id}/permanentDelete` there answers 204 and takes the
+# birthday series with it at once. Not yet proven: a purge of a contact still outside
+# Deleted Items, and a purge by a regular id. Each purge reports the way it went, so a
+# live run settles both.
+
+CONTACT_FIELDS = "id,displayName,givenName,middleName,surname,emailAddresses,parentFolderId"
+# Every contact request asks for immutable ids, which survive the move to Deleted
+# Items: one id names the contact before a soft delete and after it.
+IMMUTABLE_IDS = {"Prefer": 'IdType="ImmutableId"'}
+# How Graph says "not this way" rather than "failing": the next way is tried. Anything
+# else is raised at once, as for messages: a throttle or a server error, and a 403
+# too, which is also how a blocked account or a missing permission answers. An account
+# saying stop gets no further write.
+_NOT_THIS_WAY = (400, 404, 405, 501)
+# What a teardown reports for an id that no longer reads.
+GONE = "not found by its id, so nothing purged (already gone, or moved under another id)"
+
+
+class NotMarkedError(RuntimeError):
+    """A contact about to be purged carries no live-test marker: it is left alone."""
+
+
+class PurgeError(RuntimeError):
+    """A marked contact was not purged: no way was taken, or it still reads by its id."""
+
+
+def is_marked_contact(contact: dict) -> bool:
+    """Whether a contact's name carries a live-test marker (``live_guard.MARKERS``)."""
+    from tests.live_guard import MARKERS
+
+    names = [contact.get(k) or "" for k in ("displayName", "givenName", "middleName", "surname")]
+    return any(marker in name for name in names for marker in MARKERS)
+
+
+def contact_addresses(contact: dict) -> set[str]:
+    return {
+        (e.get("address") or "").strip().casefold()
+        for e in contact.get("emailAddresses") or []
+        if isinstance(e, dict)
+    } - {""}
+
+
+@dataclass(frozen=True)
+class FoundContact:
+    """A contact as one fresh read found it."""
+
+    row: dict
+    # Graph said the reply's ids are immutable (`Preference-Applied`).
+    immutable: bool
+    in_deleted_items: bool
+    # How "in Deleted Items" was decided, when not by the id read as every read asks.
+    note: str = ""
+
+
+class Contacts:
+    """Marked test contacts, found and purged, over ``http``: an ``httpx.Client`` already
+    pointed at Graph as the signed-in test account.
+
+    The one implementation ``clean``, ``leftovers`` and the live tests' clean-ups
+    (:func:`purge_test_contacts`) share.
+    """
+
+    def __init__(self, http) -> None:
+        self.http = http
+        self._deleted_items: tuple[str, str] | None = None
+
+    def deleted_items_ids(self) -> tuple[str, str]:
+        """Deleted Items' id read asking for immutable ids, as every contact read here
+        asks (and as the probe read it), then read without asking.
+
+        Folder ids are said not to change with the id family, but nothing has shown a
+        contact's ``parentFolderId`` and the folder's own id agree in either form, so a
+        contact is in Deleted Items when its folder is either one, and the report says
+        when it took the second.
+        """
+        if self._deleted_items is None:
+            path, select = "/me/mailFolders/deleteditems", {"$select": "id"}
+            asked = _get(self.http, path, select, IMMUTABLE_IDS)["id"]
+            plain = _get(self.http, path, select)["id"]
+            self._deleted_items = (asked, plain)
+        return self._deleted_items
+
+    def deleted_items_id(self) -> str:
+        return self.deleted_items_ids()[0]
+
+    def marked(self, *, deleted_items: bool = False) -> list[dict]:
+        """Marked contacts in the default Contacts folder, or in Deleted Items."""
+        path = (
+            f"/me/contactFolders/{_q(self.deleted_items_id())}/contacts"
+            if deleted_items
+            else "/me/contacts"
+        )
+        params = {"$select": CONTACT_FIELDS, "$top": "100"}
+        return [c for c in _get_all(self.http, path, params, IMMUTABLE_IDS) if is_marked_contact(c)]
+
+    def read(self, contact_id: str) -> FoundContact | None:
+        """The contact as Graph has it now; None only when it no longer reads by its id.
+
+        Read through /me/contacts, which reaches a contact in Deleted Items by its
+        immutable id (7a step 4); on a 404 there, through Deleted Items' own contact
+        folder, where a 400 or a 404 means it isn't there. If /me/contacts refuses the
+        id (400) while immutable ids are asked for, it is read once more without asking:
+        unproven either way, and the purge's report says so.
+        """
+        params = {"$select": CONTACT_FIELDS}
+        direct = f"/me/contacts/{_q(contact_id)}"
+        response = self.http.get(direct, params=params, headers=IMMUTABLE_IDS)
+        if response.status_code == 400:
+            response = self.http.get(direct, params=params)
+        if response.status_code == 404:
+            folder = f"/me/contactFolders/{_q(self.deleted_items_id())}/contacts"
+            response = self.http.get(
+                f"{folder}/{_q(contact_id)}", params=params, headers=IMMUTABLE_IDS
+            )
+            if response.status_code in (400, 404):
+                return None
+        response.raise_for_status()
+        applied = (response.headers.get("Preference-Applied") or "").lower()
+        row = response.json()
+        asked, plain = self.deleted_items_ids()
+        parent = row.get("parentFolderId")
+        if parent == asked:
+            return FoundContact(row, "immutableid" in applied, True)
+        if parent == plain:
+            note = " (by Deleted Items' id as read without immutable ids)"
+            return FoundContact(row, "immutableid" in applied, True, note)
+        return FoundContact(row, "immutableid" in applied, False)
+
+    def purge(self, contact_id: str) -> str | None:
+        """Purge one marked contact for good, wherever it is.
+
+        Returns the way it went, for the run to report: whether the id given was
+        regular or immutable, whether the contact was in Deleted Items, which request
+        Graph took, and which it refused first. None when the contact no longer reads.
+
+        A fresh read comes first, and a contact whose name carries no marker is never
+        purged (:class:`NotMarkedError`). The ways, in order: by the id given; by its
+        immutable id, when the id given was another; in Deleted Items, by its folder
+        (the probe's fallback). A contact outside Deleted Items that is refused every
+        way is moved there with a plain DELETE (its immutable id stays), read again,
+        and purged from there.
+
+        A purge counts only once the contact no longer reads by its id, directly or
+        through Deleted Items. If a purge outside Deleted Items only moved it there, it
+        is purged from there; if it still reads anywhere after that, :class:`PurgeError`
+        says where. A soft delete never passes for a purge.
+        """
+        first = self.read(contact_id)
+        if first is None:
+            return None
+        _require_marked_contact(first.row)
+        immutable_id = first.row["id"]
+        family = (
+            ("immutable id" if immutable_id == contact_id else "regular id")
+            if first.immutable
+            else "id (Graph gave no immutable id)"
+        )
+        where = "in" if first.in_deleted_items else "outside"
+        found_as = f"{family}, {where} Deleted Items{first.note}"
+        said: list[str] = []
+        refused: list[str] = []
+
+        found = first
+        way = self._try(self._ways(contact_id, found), refused)
+        if way is None and not found.in_deleted_items:
+            # Refused outside Deleted Items: move it to where a purge is proven.
+            self._move_to_deleted_items(immutable_id)
+            said.append("moved to Deleted Items")
+            found = self._read_marked(immutable_id)
+            way = self._try(self._ways(immutable_id, found), refused)
+        if way is None:
+            raise PurgeError(f"no way purged a marked contact ({found_as}): {', '.join(refused)}")
+        said.append(way)
+
+        after = self.read(immutable_id)
+        if after is not None and after.in_deleted_items and not found.in_deleted_items:
+            # Taken outside Deleted Items, and only moved there: purge it from there.
+            said.append("which only moved it to Deleted Items")
+            _require_marked_contact(after.row)
+            way = self._try(self._ways(immutable_id, after), refused)
+            if way is None:
+                raise PurgeError(
+                    "a purge only moved a marked contact to Deleted Items, and no way "
+                    f"purged it there: {', '.join(refused)}"
+                )
+            said.append(way)
+            after = self.read(immutable_id)
+        if after is not None:
+            if after.in_deleted_items:
+                place = f"in Deleted Items{after.note}"
+            elif after.row.get("parentFolderId") == first.row.get("parentFolderId"):
+                place = "where it was"
+            else:
+                place = "in another folder"
+            raise PurgeError(
+                f"Graph took the purge ({found_as}: {'; '.join(said)}), and the contact "
+                f"still reads by its id, {place}"
+            )
+        before = f" (refused first: {', '.join(refused)})" if refused else ""
+        return f"{found_as}: {'; '.join(said)}{before}"
+
+    # The steps of a purge.
+    def _read_marked(self, contact_id: str) -> FoundContact:
+        found = self.read(contact_id)
+        if found is None:
+            raise PurgeError("a marked contact could no longer be read by its immutable id")
+        _require_marked_contact(found.row)
+        return found
+
+    def _ways(self, contact_id: str, found: FoundContact) -> list[tuple[str, str]]:
+        row = found.row
+        ways = [("by its id", f"/me/contacts/{_q(contact_id)}/permanentDelete")]
+        if row["id"] != contact_id:
+            ways.append(("by its immutable id", f"/me/contacts/{_q(row['id'])}/permanentDelete"))
+        if found.in_deleted_items:
+            folder = f"/me/contactFolders/{_q(self.deleted_items_id())}/contacts/{_q(row['id'])}"
+            ways.append(("by its folder", f"{folder}/permanentDelete"))
+        return ways
+
+    def _try(self, ways: list[tuple[str, str]], refused: list[str]) -> str | None:
+        for label, path in ways:
+            response = self.http.post(path, headers=IMMUTABLE_IDS)
+            if response.is_success:
+                return label
+            if response.status_code not in _NOT_THIS_WAY:
+                response.raise_for_status()
+            refused.append(f"{label} {response.status_code}")
+        return None
+
+    def _move_to_deleted_items(self, contact_id: str) -> None:
+        response = self.http.delete(f"/me/contacts/{_q(contact_id)}", headers=IMMUTABLE_IDS)
+        if response.status_code == 404:
+            raise PurgeError("a marked contact was gone before it could be moved to Deleted Items")
+        response.raise_for_status()
+
+
+def _require_marked_contact(contact: dict) -> None:
+    if not is_marked_contact(contact):
+        raise NotMarkedError("refusing to purge a contact whose name carries no live-test marker")
+
+
+def purge_test_contacts(
+    credential, ids: Iterable[str | None], *, address: str | None = None, transport=None
+) -> list[str]:
+    """For a live test's ``finally``: purge the marked contacts it made.
+
+    ``ids`` are the contacts the test made or found, in either id family. ``address``,
+    for a test whose product call deleted its contact (undo removing one it created):
+    the marked contacts in Deleted Items that carry that address are purged too,
+    whatever their id has become.
+
+    Each id's outcome is reported as a run warning ("live observation (contact
+    purge)"): the way its purge went, or that it no longer read (``GONE``). A contact
+    that is not marked, or that wasn't purged, doesn't stop the others: the first such
+    failure is raised once every contact is tried. A throttle, a 403 or a server error
+    stops at once. In the test process, so the tier's guard holds each request;
+    ``transport`` is for the offline tests.
+    """
+    import httpx
+
+    token = credential.get_token(TOKEN_SCOPE).token
+    done: list[str] = []
+    failed: list[Exception] = []
+
+    def purge(contacts: Contacts, contact_id: str) -> None:
+        try:
+            way = contacts.purge(contact_id)
+        except (NotMarkedError, PurgeError) as error:
+            failed.append(error)
+        else:
+            done.append(way or GONE)
+
+    try:
+        with httpx.Client(
+            base_url=GRAPH,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=30,
+            transport=transport,
+        ) as http:
+            contacts = Contacts(http)
+            for contact_id in dict.fromkeys(i for i in ids if i):
+                purge(contacts, contact_id)
+            if address:
+                wanted = address.strip().casefold()
+                for row in contacts.marked(deleted_items=True):
+                    if wanted in contact_addresses(row):
+                        purge(contacts, row["id"])
+    finally:
+        for way in done:
+            warnings.warn(f"live observation (contact purge): {way}", stacklevel=2)
+    if failed:
+        raise failed[0]
+    return done
 
 
 def _require_marker(marker: str) -> str:
@@ -360,10 +708,11 @@ def cmd_leftovers(box: Mailbox, args) -> dict:
         ],
         "calendars": [],
         "events": [],
-        "contacts": [
-            c.get("displayName")
-            for c in box.get_all("/me/contacts", {"$select": "displayName", "$top": "250"})
-            if marked(c.get("displayName"))
+        "contacts": [_contact_name(c) for c in box.contacts.marked()],
+        # Soft-deleted, where no contact listing shows them; a birthday among them keeps
+        # its Birthdays-calendar series. `clean` purges them.
+        "contacts_in_deleted_items": [
+            _contact_name(c) for c in box.contacts.marked(deleted_items=True)
         ],
         "task_lists": [],
         "tasks": [],
@@ -391,6 +740,10 @@ def cmd_leftovers(box: Mailbox, args) -> dict:
     return {"leftovers": found, "total": sum(len(v) for v in found.values())}
 
 
+def _contact_name(contact: dict) -> str | None:
+    return contact.get("displayName") or contact.get("givenName")
+
+
 def _marked_folders(box: Mailbox, marked) -> list[dict]:
     """Mail folders whose name carries a marker: at the top of the tree, or deleted."""
     found = []
@@ -410,6 +763,10 @@ def cmd_clean(box: Mailbox, args) -> dict:
     never arrived leaves an item the test never learnt the id of. Messages, events
     with no attendees, contacts, To Do tasks and lists. A marked meeting with
     attendees is reported, not deleted: deleting it would send a cancellation.
+
+    Contacts are purged (:meth:`Contacts.purge`), those already in Deleted Items
+    first, then those in Contacts; ``contact_purges`` counts the ways they went, and
+    ``not_purged`` says why any one wasn't.
     """
     from tests.live_guard import MARKERS
 
@@ -425,11 +782,13 @@ def cmd_clean(box: Mailbox, args) -> dict:
         "messages": 0,
         "events": 0,
         "contacts": 0,
+        "contacts_in_deleted_items": 0,
         "tasks": 0,
         "task_lists": 0,
         "mail_folders": 0,
     }
     kept: list[str] = []
+    ways: dict[str, int] = {}
     for m in box.get_all("/me/messages", {"$select": "id,subject", "$top": "250"}):
         if marked(m.get("subject")):
             done["messages"] += box.permanently_delete(m["id"])
@@ -451,10 +810,18 @@ def cmd_clean(box: Mailbox, args) -> dict:
                 continue
             delete(f"/me/events/{e['id']}")
             done["events"] += 1
-    for c in box.get_all("/me/contacts", {"$select": "id,displayName", "$top": "250"}):
-        if marked(c.get("displayName")):
-            delete(f"/me/contacts/{c['id']}")
-            done["contacts"] += 1
+    not_purged: list[str] = []
+    for area, in_deleted_items in (("contacts_in_deleted_items", True), ("contacts", False)):
+        for c in box.contacts.marked(deleted_items=in_deleted_items):
+            try:
+                way = box.contacts.purge(c["id"])
+            except (NotMarkedError, PurgeError) as error:
+                # That contact only: the rest go on, and `leftovers` lists what stayed.
+                not_purged.append(f"{_contact_name(c)}: {error}")
+                continue
+            if way:
+                done[area] += 1
+                ways[way] = ways.get(way, 0) + 1
     for todo_list in box.get_all("/me/todo/lists"):
         if marked(todo_list.get("displayName")) and todo_list.get("wellknownListName") not in (
             "defaultList",
@@ -467,7 +834,7 @@ def cmd_clean(box: Mailbox, args) -> dict:
             if marked(t.get("title")):
                 delete(f"/me/todo/lists/{todo_list['id']}/tasks/{t['id']}")
                 done["tasks"] += 1
-    return {"deleted": done, "kept": kept}
+    return {"deleted": done, "kept": kept, "contact_purges": ways, "not_purged": not_purged}
 
 
 def check_leftovers(clean: bool = False) -> int:
@@ -485,6 +852,10 @@ def check_leftovers(clean: bool = False) -> int:
             if clean:
                 cleaned = run(role, "clean")
                 print(f"{role}: deleted {cleaned['deleted']}")
+                for way, count in cleaned.get("contact_purges", {}).items():
+                    print(f"  contacts purged, {way}: {count}")
+                for item in cleaned.get("not_purged", []):
+                    print(f"  not purged: {item}")
                 for item in cleaned["kept"]:
                     print(f"  kept, deleting it would send mail: {item}")
             answer = run(role, "leftovers")

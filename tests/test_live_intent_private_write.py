@@ -22,7 +22,8 @@ Nothing is sent: no test here calls a send, and every request is held to the
 tier's guard (``live_guard.NeverSends``). Drafts are addressed to
 ``live.write.guard@example.com`` with LIVE_WRITE_SUBJECT as their subject, a reply's
 included, so none names a real correspondent; the flag goes on such a draft; the
-task and the contact carry LIVE_WRITE_NAME. Each is deleted in a ``finally``, and a
+task and the contact carry LIVE_WRITE_NAME. Each is deleted in a ``finally`` (a
+contact purged, birthday and all: ``tests/live_mailbox.purge_test_contacts``), and a
 reply's original gets its read state back.
 
     scripts/live-tests.sh live_write -- tests/test_live_intent_private_write.py
@@ -46,10 +47,11 @@ from outlook_mcp.intents.compose import compose
 from outlook_mcp.intents.follow_up import follow_up
 from outlook_mcp.intents.save_contact import save_contact
 from outlook_mcp.intents.transport import IntentGraph
-from outlook_mcp.tools.contacts import create_contact, delete_contact
+from outlook_mcp.tools.contacts import create_contact
 from outlook_mcp.tools.mail_drafts import create_draft, delete_draft
 from outlook_mcp.tools.todo import delete_task
 from tests.conftest import LIVE_WRITE_NAME, LIVE_WRITE_SUBJECT
+from tests.live_mailbox import purge_test_contacts
 
 pytestmark = [pytest.mark.live_write, pytest.mark.asyncio]
 
@@ -320,9 +322,7 @@ async def test_save_contact_creates_then_updates_never_twice(client, live_write_
     finally:
         for row in await _contacts_with(client, CONTACT):
             made.add(row["id"])
-        for contact_id in made:
-            if contact_id:
-                await delete_contact(client.sdk_client, contact_id, config=live_write_config)
+        purge_test_contacts(client.credential, made)
 
 
 async def test_save_contact_finds_an_address_saved_in_mixed_case(client, live_write_config, me):
@@ -352,6 +352,4 @@ async def test_save_contact_finds_an_address_saved_in_mixed_case(client, live_wr
     finally:
         for row in await _contacts_with(client, MIXED.lower()):
             ids.add(row["id"])
-        for contact_id in ids:
-            if contact_id:
-                await delete_contact(client.sdk_client, contact_id, config=live_write_config)
+        purge_test_contacts(client.credential, ids)

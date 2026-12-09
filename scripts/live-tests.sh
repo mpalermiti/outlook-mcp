@@ -13,7 +13,8 @@
 #   preflight    scripts/preflight.py, the read-only endpoint sweep  (1a)
 #   leftovers    lists any marked item a run left on either account (read-only)
 #   clean        deletes those, where deleting one sends nothing (a meeting with
-#                attendees is listed, not deleted), then lists what is left
+#                attendees is listed, not deleted; a contact is purged, Deleted
+#                Items' too), then lists what is left
 #   status       `outlook-mcp status` for both accounts (read-only)
 #   offline      the offline suite, with no network and no account: the way to
 #                run it on another Python (--python 3.10)

@@ -27,7 +27,7 @@ Graph and read the result back:
 Nothing is sent: no test calls a send, drafts are addressed to
 ``live.write.guard@example.com``, and every request is held to the tier's guard
 (``live_guard.NeverSends``). Everything carries the live-write markers and is removed in
-a ``finally``.
+a ``finally``; the contact is purged (``tests/live_mailbox.purge_test_contacts``).
 
     scripts/live-tests.sh live_write -- tests/test_live_intent_undo_write.py
 """
@@ -52,10 +52,10 @@ from outlook_mcp.intents.compose import compose
 from outlook_mcp.intents.follow_up import follow_up
 from outlook_mcp.intents.save_contact import address_filter, save_contact
 from outlook_mcp.intents.transport import IntentGraph
-from outlook_mcp.tools.contacts import delete_contact
 from outlook_mcp.tools.mail_drafts import create_draft, delete_draft
 from outlook_mcp.tools.todo import delete_task
 from tests.conftest import LIVE_WRITE_NAME, LIVE_WRITE_SUBJECT
+from tests.live_mailbox import purge_test_contacts
 
 pytestmark = [pytest.mark.live_write, pytest.mark.asyncio]
 
@@ -370,6 +370,4 @@ async def test_a_contact_update_is_undone(client, live_write_config, me):
     finally:
         for row in await _contacts_with(client, UNDO_CONTACT):
             made.add(row["id"])
-        for contact_id in made:
-            if contact_id:
-                await delete_contact(client.sdk_client, contact_id, config=live_write_config)
+        purge_test_contacts(client.credential, made)

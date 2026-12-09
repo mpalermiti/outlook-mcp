@@ -13,7 +13,7 @@ scripts/live-tests.sh status        # both accounts signed in?
 
 Nothing in this repository names the accounts. The runner reads their addresses and volume names from an env file kept outside the repository (`--env-file`, or `OUTLOOK_MCP_LIVE_ENV_FILE`), and refuses one inside it. Docker needs the Claude Code sandbox off. Never sign a test account in on the host.
 
-Every live test refuses to start unless `/me` answers with one of the two accounts, and the saved sign-in record agrees (`tests/live_guard.py`). If `/me` fails, the test refuses; the record alone is never enough. The one exception is the optional own-mailbox `live` check in 1b. While a live test runs, every request it makes is held to its tier's rule before it leaves: `live` and `integration` may only read, `live_write` may change the mailbox but never send, and `live_send` sends only to the pair. That covers requests through the SDK, through a tool's own client, and raw `httpx` or `requests` calls. After a tier that writes, the runner lists any item a run left behind. `scripts/live-tests.sh clean` deletes those items, except any whose deletion would send mail.
+Every live test refuses to start unless `/me` answers with one of the two accounts, and the saved sign-in record agrees (`tests/live_guard.py`). If `/me` fails, the test refuses; the record alone is never enough. The one exception is the optional own-mailbox `live` check in 1b. While a live test runs, every request it makes is held to its tier's rule before it leaves: `live` and `integration` may only read, `live_write` may change the mailbox but never send, and `live_send` sends only to the pair. That covers requests through the SDK, through a tool's own client, and raw `httpx` or `requests` calls. After a tier that writes, the runner lists any item a run left behind, marked contacts in Deleted Items included. `scripts/live-tests.sh clean` deletes those items, except any whose deletion would send mail; a contact is purged, wherever it is, since a delete only moves it to Deleted Items.
 
 **Without the test accounts** (a contributor, or anyone who has not set up a pair):
 
@@ -94,13 +94,15 @@ Response-shape checks for each tool family. Read-only.
 scripts/live-tests.sh live_write
 ```
 
-It creates marked items on the main test account — short, bounded, attendee-free events (recurring ones included, with keys and attachments), contacts, tasks and drafts that are never sent — and deletes each one in a `finally`.
+It creates marked items on the main test account — short, bounded, attendee-free events (recurring ones included, with keys and attachments), contacts, tasks and drafts that are never sent — and deletes each one in a `finally`. Contacts are purged rather than deleted (`tests/live_mailbox.purge_test_contacts`), and the run's warnings say which way each purge went.
 
 It exists because recurrence cannot be validated any other way: a `PatternedRecurrence` that is well-formed to the SDK still 400s with `ErrorInvalidRecurrenceRange` if the range disagrees with the series master's start. `outlook_create_event` accepted a `recurrence` argument and silently discarded it for fourteen minor versions (#41) under a fully green mock suite — mocks assert what we *build*.
 
 Double-gated on purpose: the marker is deselected by default **and** the tier skips without `OUTLOOK_MCP_LIVE_WRITE=1`, which the runner sets for this tier alone. A cached token alone can never write to a calendar. Nothing in this tier, or in 1b or 1c, can send. Every request a test makes is checked before it leaves, and anything that would mail someone is refused: a send, reply, forward or RSVP; an invitation; a change to or deletion of a meeting with attendees (the guard reads an event's attendees before letting a change to it through); a forwarding rule; automatic replies; a calendar share. 1b and 1c are held to reads only. Run it if you changed a write path it covers: `tools/_recurrence.py`, `calendar_write.py`, `calendar_attachments.py`, `contacts.py`, `todo.py`, `todo_attachments.py` or `mail_drafts.py`. See the rules at the top of `tests/conftest.py` before adding to it.
 
 A create can succeed while its reply is lost (a dropped connection). The item then stays behind, because the test never learnt its id. The runner's check after the tier lists such items; run `scripts/live-tests.sh clean` to delete them.
+
+That check also counts marked contacts in Deleted Items, where earlier clean-ups soft-deleted them. While any are there, `live_write` exits 1 after its tests even when they all pass: the first `live_write` after this check arrived does, on an account that holds old ones, until `clean` purges them. Run `clean` first to avoid it.
 
 ## 1e. Send tier (mail and invitations between the two accounts)
 
