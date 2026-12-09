@@ -13,7 +13,7 @@ scripts/live-tests.sh status        # both accounts signed in?
 
 Nothing in this repository names the accounts. The runner reads their addresses and volume names from an env file kept outside the repository (`--env-file`, or `OUTLOOK_MCP_LIVE_ENV_FILE`), and refuses one inside it. Docker needs the Claude Code sandbox off. Never sign a test account in on the host.
 
-Every live test refuses to start unless `/me` answers with one of the two accounts, and the saved sign-in record agrees (`tests/live_guard.py`). If `/me` fails, the test refuses; the record alone is never enough. The one exception is the optional own-mailbox `live` check in 1b. While a live test runs, every request it makes is held to its tier's rule before it leaves: `live` and `integration` may only read, `live_write` may change the mailbox but never send, and `live_send` sends only to the pair. That covers requests through the SDK, through a tool's own client, and raw `httpx` or `requests` calls. After a tier that writes, the runner lists any item a run left behind. `scripts/live-tests.sh clean` deletes those items, except any whose deletion would send mail.
+Every live test refuses to start unless `/me` answers with one of the two accounts, and the saved sign-in record agrees (`tests/live_guard.py`). If `/me` fails, the test refuses; the record alone is never enough. The one exception is the optional own-mailbox `live` check in 1b. While a live test runs, every request it makes is held to its tier's rule before it leaves: `live` and `integration` may only read, `live_write` may change the mailbox but never send, and `live_send` sends only to the pair. That covers requests through the SDK, through a tool's own client, and raw `httpx` or `requests` calls. After a tier that writes, the runner lists any item a run left behind, marked contacts in Deleted Items included. `scripts/live-tests.sh clean` deletes those items, except any whose deletion would send mail; a contact is purged, wherever it is, since a delete only moves it to Deleted Items.
 
 **Without the test accounts** (a contributor, or anyone who has not set up a pair):
 
@@ -94,7 +94,7 @@ Response-shape checks for each tool family. Read-only.
 scripts/live-tests.sh live_write
 ```
 
-It creates marked items on the main test account — short, bounded, attendee-free events (recurring ones included, with keys and attachments), contacts, tasks and drafts that are never sent — and deletes each one in a `finally`.
+It creates marked items on the main test account — short, bounded, attendee-free events (recurring ones included, with keys and attachments), contacts, tasks and drafts that are never sent — and deletes each one in a `finally`. Contacts are purged rather than deleted (`tests/live_mailbox.purge_test_contacts`), and the run's warnings say which way each purge went.
 
 It exists because recurrence cannot be validated any other way: a `PatternedRecurrence` that is well-formed to the SDK still 400s with `ErrorInvalidRecurrenceRange` if the range disagrees with the series master's start. `outlook_create_event` accepted a `recurrence` argument and silently discarded it for fourteen minor versions (#41) under a fully green mock suite — mocks assert what we *build*.
 

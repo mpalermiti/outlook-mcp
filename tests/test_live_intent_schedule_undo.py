@@ -27,7 +27,9 @@ tools *send*. These assert what Graph *does* with it:
   - a tidy move of messages the test made, undone: the folder they go back to is read
     again (review of #299, R1) and they go back to it;
   - a contact ``outlook_save_contact`` made, undone: deleted with ``If-Match``, and no
-    longer among the contacts.
+    longer among the contacts. The delete only moves it to Deleted Items, so the
+    ``finally`` purges it from there, found by its marker and its address
+    (``tests/live_mailbox.purge_test_contacts``).
 
 Nothing is sent: no event has attendees, and every request is held to the tier's
 guard (``live_guard.NeverSends``). Everything carries the live-write markers and is
@@ -54,6 +56,7 @@ from outlook_mcp.intents.budget import RequestBudget
 from outlook_mcp.intents.save_contact import address_filter, save_contact
 from outlook_mcp.intents.transport import IntentGraph
 from tests.conftest import LIVE_WRITE_NAME, LIVE_WRITE_SUBJECT
+from tests.live_mailbox import purge_test_contacts
 
 ZONE = "UTC"
 TOOLS = frozenset(
@@ -570,9 +573,6 @@ async def test_a_saved_contact_is_undone(client, live_write_config, me):
         )
         assert op["id"] not in {c["id"] for c in listed.get("value") or []}
     finally:
-        for contact_id in made:
-            try:
-                await client.sdk_client.me.contacts.by_contact_id(contact_id).delete()
-            except Exception as error:  # noqa: BLE001 - a 404 means undo already removed it
-                if getattr(error, "response_status_code", None) != 404:
-                    raise
+        # Undo's delete moved the contact to Deleted Items: purge it there, by its id
+        # and by its marker and address, in case the move gave it another id.
+        purge_test_contacts(client.credential, made, address=UNDO_CONTACT)

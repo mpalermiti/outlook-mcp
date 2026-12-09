@@ -7,7 +7,9 @@ test here writes every parameter a tool accepts, reads the object back
 through the tool's own read path, and asserts each value persisted.
 
 Contacts have no outward side effect: nothing is emailed, nothing is shared.
-Everything created is deleted in a `finally` and named with LIVE_WRITE_NAME.
+Everything created is named with LIVE_WRITE_NAME and purged in a `finally`: a
+delete would only move it to Deleted Items, a birthday's calendar series with it
+(`tests/live_mailbox.purge_test_contacts`).
 
     scripts/live-tests.sh live_write   (RELEASING.md 1d)
 """
@@ -18,8 +20,9 @@ from contextlib import asynccontextmanager
 
 import pytest
 
-from outlook_mcp.tools.contacts import create_contact, delete_contact, get_contact, update_contact
+from outlook_mcp.tools.contacts import create_contact, get_contact, update_contact
 from tests.conftest import LIVE_WRITE_NAME
+from tests.live_mailbox import purge_test_contacts
 
 pytestmark = [pytest.mark.live_write, pytest.mark.asyncio]
 
@@ -31,7 +34,7 @@ async def _temporary_contact(client, config, **kwargs):
     try:
         yield contact_id
     finally:
-        await delete_contact(client.sdk_client, contact_id, config=config)
+        purge_test_contacts(client.credential, [contact_id])
 
 
 class TestCreateContactRoundTrip:
