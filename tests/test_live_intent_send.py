@@ -46,7 +46,7 @@ from outlook_mcp.intents.transport import IntentGraph, not_found
 from outlook_mcp.permissions import CATEGORY_MAIL_DRAFTS, CATEGORY_MAIL_SEND
 from outlook_mcp.tools.mail_drafts import send_draft
 from tests.conftest import LIVE_SEND_SUBJECT
-from tests.live_guard import settings_from
+from tests.live_guard import SendRefused, settings_from
 
 pytestmark = [pytest.mark.live_send, pytest.mark.asyncio]
 
@@ -209,11 +209,16 @@ async def _sent_copy(client, draft_id: str, marker: str) -> dict:
 
 
 def _answer(answer: object) -> str:
-    """One `/send`'s answer for the log: "sent", or the error's class, status and first
-    line. A guard refusal says why it stopped the request, and names no address."""
+    """One `/send`'s answer for the log: "sent", or the error's class, HTTP status and
+    Graph's error code. Only the guard's own refusal adds its first line, which says why
+    it stopped the request and names roles, never an address. Graph's text never: an
+    Exchange recipient error can name the recipient (review of 2f665e4, S3)."""
     if isinstance(answer, dict):
         return "sent"
-    head = f"{type(answer).__name__} {getattr(answer, 'status_code', '')}".strip()
+    parts = (getattr(answer, "status_code", None), getattr(answer, "error_code", None))
+    head = " ".join([type(answer).__name__, *(str(p) for p in parts if p not in (None, ""))])
+    if not isinstance(answer, SendRefused):
+        return head
     lines = str(answer).strip().splitlines()
     return f"{head}: {lines[0]}" if lines else head
 

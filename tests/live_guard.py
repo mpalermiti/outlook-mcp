@@ -449,14 +449,18 @@ _DRAFT_PEOPLE = ("toRecipients", "ccRecipients", "bccRecipients", "replyTo")
 # middleware (kiota's UrlReplaceHandler, with msgraph's pair). A request the guard builds
 # carries no kiota options, so msgraph_core's AsyncGraphTransport sends it straight out,
 # placeholder and all, and Graph knows no such user (live 7b step 1, P-S2). So the
-# guard's own looks name the path as Graph receives it.
-_SDK_ME = ("/users/me-token-to-replace/", "/me/")
+# guard's own looks name the path as Graph receives it. Only where the SDK puts it, the
+# first segment after the version: anywhere else the look keeps it and Graph refuses
+# the look, which refuses the request. A client without the SDK's middleware that sends
+# the placeholder itself has its draft look read from /me and is counted, then fails at
+# Graph: one unit of the budget for a send that cannot happen (review of 2f665e4, N1, N2).
+_SDK_ME = re.compile(r"^(/(?:v1\.0|beta))/users/me-token-to-replace/")
 
 
 def _as_graph_gets_it(url: str) -> str:
     """``url`` with the SDK's placeholder for ``/me`` put back, as its middleware does."""
     split = urlsplit(url)
-    return split._replace(path=split.path.replace(*_SDK_ME, 1)).geturl()
+    return split._replace(path=_SDK_ME.sub(r"\1/me/", split.path, count=1)).geturl()
 
 
 def draft_recipients_url(url: str) -> str:
@@ -697,17 +701,50 @@ def _json(content) -> Mapping | None:
     return value if isinstance(value, Mapping) else {"<not an object>": True}
 
 
-def _attendees_found(event_id: str, status: int, content) -> dict[str, tuple[str, ...]]:
-    """What a lookup of the event's attendees says, as ``meetings`` for classify."""
-    if status == 404:
-        return {}  # gone: there is no one to tell
-    if not 200 <= status < 300:
+# Graph's word that the item does not exist. Any other 404 (`ErrorInvalidUser` for a
+# user it has no such name for, `ResourceNotFound` for a path it has no route for, a body
+# it did not write) says the look itself was wrong, which the guard cannot tell from a
+# meeting (review of 2f665e4, S1).
+_GONE = "ErrorItemNotFound"
+
+
+def _error_code(content) -> str | None:
+    error = (_json(content) or {}).get("error")
+    code = error.get("code") if isinstance(error, Mapping) else None
+    return code if isinstance(code, str) else None
+
+
+def _attendees_found(event_id: str, status: int, content) -> dict[str, tuple[str, ...]] | None:
+    """What a look at the event's attendees says, as ``meetings`` for classify; None when
+    Graph says the event is gone, so there is no one to tell.
+
+    Anything else that is not a read of the attendees list refuses: another 404, any
+    other failure, and a 2xx without the list (``$select=attendees`` always answers with
+    it; a 204 or a minimal return is not "no attendees", review of 2f665e4, S2)."""
+    if status == 404 and _error_code(content) == _GONE:
+        return None
+    found = _folded(_json(content)) if 200 <= status < 300 else None
+    attendees = found.get("attendees") if isinstance(found, Mapping) else None
+    if not isinstance(attendees, list):
         raise SendRefused(
             f"Refused before it left: could not read the attendees of the event it would "
             f"change (HTTP {status}), so it cannot tell whether the change would mail them."
         )
-    attendees = _addresses((_folded(_json(content)) or {}).get("attendees"))
+    attendees = _addresses(attendees)
     return {event_id: attendees} if attendees else {}
+
+
+def _not_gone_after_all(looked_gone: bool, status: int) -> None:
+    """The tripwire behind a look that said the event was gone: a change that then
+    succeeds shows the look read something other than what the change acted on, and the
+    change may have mailed the event's attendees. That cannot be called back; it is made
+    loud the first time, instead of passing unseen (review of 2f665e4, S1)."""
+    if looked_gone and 200 <= status < 300:
+        raise SendRefused(
+            "Stopped after it left: the guard's look said the event did not exist, and the "
+            f"change succeeded (HTTP {status}), so the look read something else and the "
+            "change may have mailed the event's attendees. Fix the look before the next run."
+        )
 
 
 def _created_event(method: str, url: str, body: Mapping | None, status: int):
@@ -735,10 +772,19 @@ def _drafts_for(drafts: dict) -> dict:
 def _look_headers(headers) -> dict[str, str]:
     """What the guard's own look takes from the request it holds: the token, and the id
     preference, so an immutable id in the path is read as the request names it. Whether
-    Graph reads one without the preference is unproven (``live_mailbox.Contacts.read``)."""
+    Graph reads one without the preference is unproven (``live_mailbox.Contacts.read``).
+
+    Only the ``IdType`` part of ``Prefer``: another preference, ``return=minimal`` say,
+    could turn the look into a 2xx with nothing in it (review of 2f665e4, S2). Split as
+    ``outlook_mcp.intents.ids`` splits it; this module imports nothing from the package."""
     if headers is None:
         return {}
-    return {name: value for name in ("Authorization", "Prefer") if (value := headers.get(name))}
+    taken = {"Authorization": token} if (token := headers.get("Authorization")) else {}
+    parts = [p.strip() for p in (headers.get("Prefer") or "").split(",")]
+    id_form = [p for p in parts if p.partition("=")[0].strip().lower() == "idtype"]
+    if id_form:
+        taken["Prefer"] = ", ".join(id_form)
+    return taken
 
 
 @contextlib.contextmanager
@@ -750,7 +796,9 @@ def guarding(guard):
     open themselves (``$batch``, delta, MIME, upload sessions) and any raw call a
     test makes. A child process is not covered: ``tests/live_mailbox.py``, the
     only one the tiers start, keeps its own rules. A created event is remembered,
-    so a later change or delete of it is judged for what it sends.
+    so a later change or delete of it is judged for what it sends. A change the
+    attendees look let go because Graph said the event was gone, and that then
+    succeeds, fails loudly after it left (:func:`_not_gone_after_all`).
     """
     import httpx
 
@@ -777,8 +825,9 @@ def guarding(guard):
             )
             found = await async_send(client, look)
             drafts = _draft_people_found(draft, found.status_code, found.content)
-        guard.before(method, url, body, existing, **_drafts_for(drafts))
+        guard.before(method, url, body, existing or {}, **_drafts_for(drafts))
         response = await async_send(client, request, *args, **kwargs)
+        _not_gone_after_all(existing is None, response.status_code)
         attendees = _created_event(method, url, body, response.status_code)
         if attendees is not None:
             _remember(guard, await response.aread(), attendees)
@@ -803,8 +852,9 @@ def guarding(guard):
             )
             found = sync_send(client, look)
             drafts = _draft_people_found(draft, found.status_code, found.content)
-        guard.before(method, url, body, existing, **_drafts_for(drafts))
+        guard.before(method, url, body, existing or {}, **_drafts_for(drafts))
         response = sync_send(client, request, *args, **kwargs)
+        _not_gone_after_all(existing is None, response.status_code)
         attendees = _created_event(method, url, body, response.status_code)
         if attendees is not None:
             _remember(guard, response.read(), attendees)
@@ -839,8 +889,9 @@ def guarding(guard):
                 ).prepare()
                 found = session_send(session, look, timeout=30)
                 drafts = _draft_people_found(draft, found.status_code, found.content)
-            guard.before(method, url, body, existing, **_drafts_for(drafts))
+            guard.before(method, url, body, existing or {}, **_drafts_for(drafts))
             response = session_send(session, request, **kwargs)
+            _not_gone_after_all(existing is None, response.status_code)
             attendees = _created_event(method, url, body, response.status_code)
             if attendees is not None:
                 _remember(guard, response.content, attendees)

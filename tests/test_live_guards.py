@@ -11,8 +11,10 @@ is the real SDK over a transport that is a function.
 from __future__ import annotations
 
 import json
+from urllib.parse import urlsplit
 
 import pytest
+from kiota_abstractions.api_error import APIError
 
 from outlook_mcp.config import Config
 from outlook_mcp.tools.calendar_write import create_event, delete_event
@@ -32,6 +34,7 @@ from tests.live_guard import (
     WriteRefused,
     account_refusal,
     classify,
+    draft_recipients_url,
     draft_send_target,
     guarding,
     identity_of,
@@ -399,7 +402,8 @@ class _Recorder:
     """A Graph endpoint that records what reached it and answers like Graph.
 
     ``events`` holds the attendees of events that already exist, for the
-    guard's look before it lets a change through.
+    guard's look before it lets a change through. Any read or change of an event it
+    does not hold is answered 404 ``ErrorItemNotFound``, as Graph answers one.
     """
 
     def __init__(self, events: dict | None = None) -> None:
@@ -414,14 +418,16 @@ class _Recorder:
             return _no_such_user()
         if request.method == "POST" and request.url.path.endswith("/events"):
             sent = json.loads(request.content)
+            self.events["meeting-1"] = ()  # it exists now: a change to it is answered
             return httpx.Response(201, json={"id": "meeting-1", "subject": sent.get("subject")})
-        if request.method == "GET" and "/events/" in request.url.path:
+        if "/events/" in request.url.path:
             event_id = request.url.path.rsplit("/", 1)[-1]
             if event_id not in self.events:
                 return httpx.Response(404, json={"error": {"code": "ErrorItemNotFound"}})
-            if self.events[event_id] is None:
+            if request.method == "GET" and self.events[event_id] is None:
                 return httpx.Response(503, json={"error": {"code": "ServiceUnavailable"}})
-            return httpx.Response(200, json={"attendees": _who(*self.events[event_id])})
+            if request.method == "GET":
+                return httpx.Response(200, json={"attendees": _who(*self.events[event_id])})
         return httpx.Response(202 if request.method == "POST" else 204)
 
 
@@ -515,7 +521,10 @@ async def test_the_write_tier_may_not_change_an_existing_meeting():
         with pytest.raises(SendRefused, match="could not read the attendees"):
             await delete_event(sdk, "flaky", config=_CONFIG)
         await sdk.me.events.by_event_id("plain").patch(_subject("fine"))
-        await delete_event(sdk, "gone", config=_CONFIG)  # 404 on the look: no one to tell
+        # Graph says the item is gone (404 ErrorItemNotFound): no one to tell, so the
+        # delete goes, and Graph refuses it.
+        with pytest.raises(APIError):
+            await delete_event(sdk, "gone", config=_CONFIG)
 
         created = await create_event(
             sdk,
@@ -528,6 +537,7 @@ async def test_the_write_tier_may_not_change_an_existing_meeting():
         await delete_event(sdk, created["event_id"], config=_CONFIG)  # its own: no look
     assert ("PATCH", "/v1.0/me/events/meeting") not in graph.seen
     assert ("DELETE", "/v1.0/me/events/meeting") not in graph.seen
+    assert ("DELETE", "/v1.0/me/events/gone") in graph.seen
     assert created["event_id"] in guard.known
     assert graph.seen.count(("GET", "/v1.0/me/events/meeting-1")) == 0
 
@@ -659,6 +669,25 @@ def _people(to=(), cc=(), bcc=(), reply_to=()):
 def test_a_drafts_send_is_known_by_its_path(url, found):
     assert draft_send_target("POST", url) == found
     assert draft_send_target("GET", url) is None
+
+
+_PLACEHOLDER = "/users/me-token-to-replace"
+
+
+@pytest.mark.parametrize(
+    ("url", "look"),
+    [
+        (f"{GRAPH}{_PLACEHOLDER}/messages/d1/send", "/v1.0/me/messages/d1"),
+        (f"{GRAPH}/me/messages/d1/send", "/v1.0/me/messages/d1"),
+        # Not where the SDK writes it: kept, so Graph refuses the look (review, N1).
+        (
+            f"{GRAPH}{_PLACEHOLDER}-x/mailFolders{_PLACEHOLDER}/messages/d1/send",
+            f"/v1.0{_PLACEHOLDER}-x/mailFolders{_PLACEHOLDER}/messages/d1",
+        ),
+    ],
+)
+def test_a_look_puts_me_back_only_where_the_sdk_writes_it(url, look):
+    assert urlsplit(draft_recipients_url(url)).path == look
 
 
 def test_a_drafts_send_is_to_the_people_read_from_it():
@@ -800,3 +829,203 @@ async def test_the_other_tiers_refuse_a_drafts_send_without_reading_it():
         await client.post(f"{GRAPH}/me/messages/ok/send")
     assert graph.seen == []
     await client.aclose()
+
+
+# ── What the guard's own looks trust (review of 2f665e4, S1 and S2) ───────
+#
+# A look is a request the guard builds itself, so a mistake in building it (a wrong
+# path, a wrong id form) is answered with an error, never with "no one to tell". Only
+# Graph's word that the event is gone (404 `ErrorItemNotFound`) or a read of its
+# attendees list lets a change go, and a look carries only the request's id preference.
+# Each rule is held on all three clients `guarding` patches.
+
+_CLIENTS = ("async httpx", "sync httpx", "requests")
+_EVENT = f"{GRAPH}/me/events/e1"
+_ITEM_NOT_FOUND = (404, {"error": {"code": "ErrorItemNotFound"}})
+
+
+class _Looks:
+    """A Graph endpoint that answers the guard's look with ``look`` and the request
+    itself with ``write``, each a status and a JSON body (raw bytes, or None for none).
+    Records the method, path and ``Prefer`` of what reached it."""
+
+    def __init__(self, look, write=(204, None)) -> None:
+        self.look, self.write = look, write
+        self.seen: list[tuple[str, str, str | None]] = []
+
+    def answer(self, method: str, path: str, prefer: str | None) -> tuple[int, bytes]:
+        self.seen.append((method, path, prefer))
+        status, content = self.look if method == "GET" else self.write
+        if content is None:
+            return status, b""
+        return status, content if isinstance(content, bytes) else json.dumps(content).encode()
+
+    @property
+    def methods(self) -> list[str]:
+        return [method for method, _, _ in self.seen]
+
+
+async def _through(client: str, graph: _Looks, guard, method: str, url: str, prefer=None):
+    """``method url`` sent through one kind of client while ``guard`` holds it."""
+    import httpx
+    import requests
+
+    headers = {"Prefer": prefer} if prefer else None
+    if client == "requests":
+
+        def answer(session, request, **kwargs):
+            path = urlsplit(request.url).path
+            status, content = graph.answer(request.method, path, request.headers.get("Prefer"))
+            response = requests.Response()
+            response.status_code, response._content = status, content
+            return response
+
+        patch = pytest.MonkeyPatch()
+        patch.setattr(requests.Session, "send", answer)
+        try:
+            with guarding(guard):
+                requests.Session().request(method, url, headers=headers)
+        finally:
+            patch.undo()
+        return
+
+    def handler(request):
+        prefer = request.headers.get("Prefer")
+        status, content = graph.answer(request.method, request.url.path, prefer)
+        return httpx.Response(status, content=content)
+
+    transport = httpx.MockTransport(handler)
+    with guarding(guard):
+        if client == "sync httpx":
+            with httpx.Client(transport=transport) as sync_client:
+                sync_client.request(method, url, headers=headers)
+        else:
+            async with httpx.AsyncClient(transport=transport) as async_client:
+                await async_client.request(method, url, headers=headers)
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize(
+    "look",
+    [
+        (404, {"error": {"code": "ErrorInvalidUser"}}),
+        (404, {"error": {"code": "ResourceNotFound"}}),
+        (404, b"<html>Not Found</html>"),
+        (404, None),
+    ],
+    ids=["no-such-user", "no-such-route", "not-json", "no-body"],
+)
+async def test_only_graphs_item_not_found_says_an_event_is_gone(client, look):
+    """S1: a 404 for any other reason is a look that went wrong (live 7b step 1 found one:
+    the SDK's placeholder for /me), not an event with no one to tell."""
+    graph = _Looks(look)
+    with pytest.raises(SendRefused, match="could not read the attendees"):
+        await _through(client, graph, NeverSends(tier="live_write"), "DELETE", _EVENT)
+    assert graph.methods == ["GET"]
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+async def test_a_change_to_an_event_that_is_gone_still_goes(client):
+    """Deleting an event twice, or one already removed, is not refused: Graph says the
+    item is gone, and the change then fails at Graph."""
+    graph = _Looks(_ITEM_NOT_FOUND, write=_ITEM_NOT_FOUND)
+    await _through(client, graph, NeverSends(tier="live_write"), "DELETE", _EVENT)
+    assert graph.methods == ["GET", "DELETE"]
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize("method", ["DELETE", "PATCH"])
+async def test_a_change_that_succeeds_after_the_look_said_gone_fails_loudly(client, method):
+    """S1's tripwire: the look said the event did not exist, and the change succeeded,
+    so the look read something else. What was mailed cannot be called back, but the
+    first time it happens fails the test instead of passing unseen."""
+    graph = _Looks(_ITEM_NOT_FOUND, write=(204, None))
+    with pytest.raises(SendRefused, match="said the event did not exist"):
+        await _through(client, graph, NeverSends(tier="live_write"), method, _EVENT)
+    assert graph.methods == ["GET", method]
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize(
+    "look",
+    [
+        (204, None),
+        (200, {"id": "e1"}),
+        (200, {"attendees": None}),
+        (200, b"<html></html>"),
+    ],
+    ids=["no-content", "no-attendees-key", "attendees-null", "not-json"],
+)
+async def test_a_look_that_reads_no_attendees_list_refuses(client, look):
+    """S2: `$select=attendees` always answers with the list. A 2xx without it (a minimal
+    return, say) is not "no attendees"."""
+    graph = _Looks(look)
+    with pytest.raises(SendRefused, match="could not read the attendees"):
+        await _through(client, graph, NeverSends(tier="live_write"), "DELETE", _EVENT)
+    assert graph.methods == ["GET"]
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+async def test_an_event_whose_attendees_list_is_empty_may_change(client):
+    graph = _Looks((200, {"attendees": []}))
+    await _through(client, graph, NeverSends(tier="live_write"), "DELETE", _EVENT)
+    assert graph.methods == ["GET", "DELETE"]
+
+
+_ASKED = 'IdType="ImmutableId", return=minimal, outlook.timezone="UTC"'
+
+
+def _id_preferences():
+    from outlook_mcp.intents import ids
+
+    immutable = ids.IMMUTABLE_ID_PREFERENCE
+    return [
+        (_ASKED, immutable),
+        (ids.combine_prefer("odata.maxpagesize=10"), immutable),
+        ('return=minimal, IdType="RestId"', 'IdType="RestId"'),
+        ("return=minimal", None),
+        (None, None),
+    ]
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize(("asked", "looked"), _id_preferences())
+async def test_the_attendees_look_asks_only_for_the_changes_id_form(client, asked, looked):
+    """S2: the look reads the id in the path as the request names it, and takes no other
+    preference: one like `return=minimal` could make its answer a 2xx with no body."""
+    graph = _Looks((200, {"attendees": []}))
+    guard = NeverSends(tier="live_write")
+    await _through(client, graph, guard, "DELETE", _EVENT, prefer=asked)
+    (_, _, look), (_, _, change) = graph.seen
+    assert look == looked
+    assert change == asked
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize(("asked", "looked"), _id_preferences())
+async def test_the_drafts_look_asks_only_for_the_sends_id_form(client, asked, looked):
+    graph = _Looks((200, _people(to=(PAIR,))), write=(202, None))
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    await _through(client, graph, guard, "POST", f"{GRAPH}/me/messages/d1/send", prefer=asked)
+    (_, _, look), (_, _, sent) = graph.seen
+    assert look == looked
+    assert sent == asked and guard.used == 1
+
+
+# ── What the send tier writes to its log (review of 2f665e4, S3) ──────────
+
+
+def test_a_sends_answer_is_logged_without_graphs_own_words():
+    """`test_live_intent_send._answer`: Exchange's recipient errors can name the
+    recipient, so only the guard's own refusal, which names roles and never an address,
+    is logged as text. Any other error is its class, HTTP status and Graph's code."""
+    from outlook_mcp.errors import GraphAPIError
+    from tests.test_live_intent_send import _answer
+
+    assert _answer({"status": "sent"}) == "sent"
+    refusal = "Refused before it left: send a draft names no recipient."
+    assert _answer(SendRefused(f"{refusal}\nmore")) == f"SendRefused: {refusal}"
+    graph = GraphAPIError(400, "ErrorInvalidRecipients", f"Recipient {STRANGER} is invalid.")
+    assert _answer(graph) == "GraphAPIError 400 ErrorInvalidRecipients"
+    assert _answer(RuntimeError(f"no route to {STRANGER}")) == "RuntimeError"
