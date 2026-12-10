@@ -37,11 +37,12 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from outlook_mcp.auth import saved_username
+from outlook_mcp.errors import GraphAPIError
 from outlook_mcp.intents import draft_summary, ids
 from outlook_mcp.intents.budget import RequestBudget
 from outlook_mcp.intents.compose import compose
 from outlook_mcp.intents.send import send
-from outlook_mcp.intents.transport import IntentGraph
+from outlook_mcp.intents.transport import IntentGraph, not_found
 from outlook_mcp.permissions import CATEGORY_MAIL_DRAFTS, CATEGORY_MAIL_SEND
 from outlook_mcp.tools.mail_drafts import send_draft
 from tests.conftest import LIVE_SEND_SUBJECT
@@ -55,14 +56,22 @@ DELIVERED = ("--folder", "inbox", "--folder", "junkemail")
 EVERYWHERE = (*DELIVERED, "--folder", "sentitems", "--folder", "deleteditems")
 BODY = "Sent by outlook-mcp's live_send tier between its two test accounts. Safe to delete."
 TOOLS = frozenset({"outlook_compose", "outlook_send"})
+# P-F7: how long the sent draft's id is read for, and how often. Microsoft: "Getting the
+# message in Sent Items might not succeed immediately after sending the message. The
+# copy of the message is not created until the message successfully sends."
+SENT_COPY_WAIT = 60
+SENT_COPY_POLL = 5
 
 
 @pytest.fixture
-def client(send_graph_client, monkeypatch):
+def client(request, monkeypatch):
     """The send tier's Graph client, as a process with the intent tools builds it: every
-    SDK request asks for immutable ids too (decision D2), so P-F7 reads the same id."""
+    SDK request asks for immutable ids too (decision D2), so compose's draft id is
+    immutable and P-F7 reads the same id. The switch goes on before the client is built:
+    GraphClient reads it once, in its constructor, and one built first asks for nothing
+    (live 7b step 1: compose handed out a regular id, and P-F7 read a 404)."""
     monkeypatch.setattr(ids, "IMMUTABLE_IDS", True)
-    return send_graph_client
+    return request.getfixturevalue("send_graph_client")
 
 
 @pytest.fixture
@@ -141,7 +150,10 @@ async def _draft(client, draft_id: str) -> dict:
 
 
 def _arrived(mailbox, marker: str, *, at_least: int, wait: str, timeout: float = 420) -> list:
-    return mailbox.run(
+    """The pair's copies of ``marker``, in its Inbox or Junk Email. Where each landed is
+    recorded as a warning: the clean-up purges Junk Email too, so a junked send would
+    otherwise leave no trace in the log."""
+    got = mailbox.run(
         "pair",
         "find",
         "--marker",
@@ -153,6 +165,57 @@ def _arrived(mailbox, marker: str, *, at_least: int, wait: str, timeout: float =
         wait,
         timeout=timeout,
     )["messages"]
+    if got:
+        warnings.warn(
+            f"live observation ({marker.split()[-2]}): {len(got)} copy(ies) landed in "
+            + ", ".join(sorted(m["folder"] for m in got)),
+            stacklevel=2,
+        )
+    return got
+
+
+async def _sent_copy(client, draft_id: str, marker: str) -> dict:
+    """P-F7: the sent draft, read by its own id while Graph answers 404 or the id still
+    reads as a draft (on its way out), for up to ``SENT_COPY_WAIT`` seconds. When it
+    never reads as sent, Sent Items is listed (a GET) to tell a copy filed under another
+    id, which no code here can change, from none yet."""
+    waited = 0
+    while waited < SENT_COPY_WAIT:
+        await asyncio.sleep(SENT_COPY_POLL)
+        waited += SENT_COPY_POLL
+        try:
+            row = await _draft(client, draft_id)
+        except GraphAPIError as error:
+            if not not_found(error):
+                raise
+            continue
+        if row.get("isDraft") is not False:
+            continue
+        warnings.warn(
+            f"live observation (P-F7): the id read as sent after {waited} s", stacklevel=2
+        )
+        return row
+    listing = await _read(
+        client,
+        "/me/mailFolders/sentitems/messages",
+        {"$select": "id,subject,isDraft", "$orderby": "sentDateTime desc", "$top": "25"},
+    )
+    copies = [m for m in listing.get("value", []) if marker in (m.get("subject") or "")]
+    same = sum(m.get("id") == draft_id for m in copies)
+    pytest.fail(
+        f"P-F7: the draft's id did not read as sent for {SENT_COPY_WAIT} s after the send. "
+        f"Sent Items holds {len(copies)} copy(ies), {same} under the draft's id"
+    )
+
+
+def _answer(answer: object) -> str:
+    """One `/send`'s answer for the log: "sent", or the error's class, status and first
+    line. A guard refusal says why it stopped the request, and names no address."""
+    if isinstance(answer, dict):
+        return "sent"
+    head = f"{type(answer).__name__} {getattr(answer, 'status_code', '')}".strip()
+    lines = str(answer).strip().splitlines()
+    return f"{head}: {lines[0]}" if lines else head
 
 
 async def test_send_now_reaches_the_pair_once_and_reads_as_sent(
@@ -165,9 +228,10 @@ async def test_send_now_reaches_the_pair_once_and_reads_as_sent(
     try:
         ready = await _ready(client, config, me, marker)
         draft_id = ready["draft_id"]
-        seal = draft_summary.property_value(
-            await _draft(client, draft_id), draft_summary.COMPOSE_PROPERTY_ID
-        )
+        before = await _draft(client, draft_id)
+        # P-F7 needs an immutable id; a read asking for immutable ids answers with one.
+        assert before["id"] == draft_id, "compose handed out an id of another family"
+        seal = draft_summary.property_value(before, draft_summary.COMPOSE_PROPERTY_ID)
         assert seal == draft_summary.seal_of(me, draft_id), "the seal did not read back as written"
         assert draft_summary.seal_verifies(seal, me, draft_id)
 
@@ -177,8 +241,7 @@ async def test_send_now_reaches_the_pair_once_and_reads_as_sent(
         assert env["outcome"] == "sent"
         assert sends.reserved == 0, "the guard did not count the send"
 
-        await asyncio.sleep(5)
-        after = await _draft(client, draft_id)
+        after = await _sent_copy(client, draft_id, marker)
         sent_items = await _read(client, "/me/mailFolders/sentitems", {"$select": "id"})
         assert after["isDraft"] is False, "P-F7: the sent draft's id still reads as a draft"
         assert after["parentFolderId"] == sent_items["id"], "P-F7: not in Sent Items"
@@ -216,18 +279,19 @@ async def test_send_later_holds_the_mail_until_its_time(client, config, me, send
 
 
 async def _two_sends_at_once(client, config, draft_id: str) -> list[str]:
-    """P-S2: `/send` twice on one draft, with no wait between. What each answered."""
+    """P-S2: `/send` twice on one draft, with no wait between. What each answered.
+
+    Fails at once when the guard stopped both: neither left, so there is nothing to
+    wait for (live 7b step 1 waited 4 and 15 minutes for copies that could not come)."""
     answers = await asyncio.gather(
         send_draft(client.sdk_client, draft_id, config=config),
         send_draft(client.sdk_client, draft_id, config=config),
         return_exceptions=True,
     )
-    return [
-        "sent"
-        if isinstance(a, dict)
-        else f"{type(a).__name__} {getattr(a, 'status_code', '')}".strip()
-        for a in answers
-    ]
+    said = [_answer(a) for a in answers]
+    if all(s.startswith("SendRefused") for s in said):
+        pytest.fail(f"P-S2: the guard stopped both sends before they left: {said}")
+    return said
 
 
 async def test_p_s2_a_two_sends_of_one_draft(client, config, me, sends, pair_mailbox):

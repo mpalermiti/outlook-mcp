@@ -445,10 +445,23 @@ def draft_send_target(method: str, url: str) -> str | None:
 # What a draft's send would mail: its recipients, and Reply-To, where answers go.
 _DRAFT_PEOPLE = ("toRecipients", "ccRecipients", "bccRecipients", "replyTo")
 
+# The Graph SDK writes `/me` as this placeholder and puts `/me` back only inside its own
+# middleware (kiota's UrlReplaceHandler, with msgraph's pair). A request the guard builds
+# carries no kiota options, so msgraph_core's AsyncGraphTransport sends it straight out,
+# placeholder and all, and Graph knows no such user (live 7b step 1, P-S2). So the
+# guard's own looks name the path as Graph receives it.
+_SDK_ME = ("/users/me-token-to-replace/", "/me/")
+
+
+def _as_graph_gets_it(url: str) -> str:
+    """``url`` with the SDK's placeholder for ``/me`` put back, as its middleware does."""
+    split = urlsplit(url)
+    return split._replace(path=split.path.replace(*_SDK_ME, 1)).geturl()
+
 
 def draft_recipients_url(url: str) -> str:
     """Where to read the recipients of the draft ``url`` sends: the draft itself."""
-    split = urlsplit(url)
+    split = urlsplit(_as_graph_gets_it(url))
     raw = [r for r in split.path.split("/") if r]
     return f"{split.scheme}://{split.netloc}/{'/'.join(raw[:-1])}?$select={','.join(_DRAFT_PEOPLE)}"
 
@@ -483,7 +496,7 @@ def event_write_target(method: str, url: str) -> str | None:
 
 def attendees_url(url: str, event_id: str) -> str:
     """Where to read the attendees of the event ``url`` changes."""
-    split = urlsplit(url)
+    split = urlsplit(_as_graph_gets_it(url))
     raw = [r for r in split.path.split("/") if r]
     for i in range(len(raw) - 1, -1, -1):
         name = unquote(raw[i]).split("(", 1)[0].lower()
@@ -719,9 +732,13 @@ def _drafts_for(drafts: dict) -> dict:
     return {"drafts": drafts} if drafts else {}
 
 
-def _authorization(headers) -> dict[str, str]:
-    value = headers.get("Authorization") if headers is not None else None
-    return {"Authorization": value} if value else {}
+def _look_headers(headers) -> dict[str, str]:
+    """What the guard's own look takes from the request it holds: the token, and the id
+    preference, so an immutable id in the path is read as the request names it. Whether
+    Graph reads one without the preference is unproven (``live_mailbox.Contacts.read``)."""
+    if headers is None:
+        return {}
+    return {name: value for name in ("Authorization", "Prefer") if (value := headers.get(name))}
 
 
 @contextlib.contextmanager
@@ -748,7 +765,7 @@ def guarding(guard):
         target = guard.lookup(method, url)
         if target is not None:
             look = client.build_request(
-                "GET", attendees_url(url, target), headers=_authorization(request.headers)
+                "GET", attendees_url(url, target), headers=_look_headers(request.headers)
             )
             found = await async_send(client, look)
             existing = _attendees_found(target, found.status_code, found.content)
@@ -756,7 +773,7 @@ def guarding(guard):
         draft = guard.draft_lookup(method, url)
         if draft is not None:
             look = client.build_request(
-                "GET", draft_recipients_url(url), headers=_authorization(request.headers)
+                "GET", draft_recipients_url(url), headers=_look_headers(request.headers)
             )
             found = await async_send(client, look)
             drafts = _draft_people_found(draft, found.status_code, found.content)
@@ -774,7 +791,7 @@ def guarding(guard):
         target = guard.lookup(method, url)
         if target is not None:
             look = client.build_request(
-                "GET", attendees_url(url, target), headers=_authorization(request.headers)
+                "GET", attendees_url(url, target), headers=_look_headers(request.headers)
             )
             found = sync_send(client, look)
             existing = _attendees_found(target, found.status_code, found.content)
@@ -782,7 +799,7 @@ def guarding(guard):
         draft = guard.draft_lookup(method, url)
         if draft is not None:
             look = client.build_request(
-                "GET", draft_recipients_url(url), headers=_authorization(request.headers)
+                "GET", draft_recipients_url(url), headers=_look_headers(request.headers)
             )
             found = sync_send(client, look)
             drafts = _draft_people_found(draft, found.status_code, found.content)
@@ -810,7 +827,7 @@ def guarding(guard):
             target = guard.lookup(method, url)
             if target is not None:
                 look = requests.Request(
-                    "GET", attendees_url(url, target), headers=_authorization(request.headers)
+                    "GET", attendees_url(url, target), headers=_look_headers(request.headers)
                 ).prepare()
                 found = session_send(session, look, timeout=30)
                 existing = _attendees_found(target, found.status_code, found.content)
@@ -818,7 +835,7 @@ def guarding(guard):
             draft = guard.draft_lookup(method, url)
             if draft is not None:
                 look = requests.Request(
-                    "GET", draft_recipients_url(url), headers=_authorization(request.headers)
+                    "GET", draft_recipients_url(url), headers=_look_headers(request.headers)
                 ).prepare()
                 found = session_send(session, look, timeout=30)
                 drafts = _draft_people_found(draft, found.status_code, found.content)

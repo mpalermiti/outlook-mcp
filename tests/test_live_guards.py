@@ -380,6 +380,21 @@ def test_the_read_only_tiers_send_nothing_but_reads():
 # ── Through `guarding`: the real tools, the real SDK, and raw calls ───────
 
 
+def _to_me(request) -> bool:
+    """Whether a request names the signed-in mailbox as Graph receives it: `/me`.
+
+    The SDK writes `/me` as `/users/me-token-to-replace` and puts `/me` back only in
+    its own middleware, which a request the guard builds itself skips (live 7b step 1,
+    P-S2). Graph has no user by that name."""
+    return request.url.path.startswith("/v1.0/me/")
+
+
+def _no_such_user():
+    import httpx
+
+    return httpx.Response(404, json={"error": {"code": "ErrorInvalidUser"}})
+
+
 class _Recorder:
     """A Graph endpoint that records what reached it and answers like Graph.
 
@@ -395,6 +410,8 @@ class _Recorder:
         import httpx
 
         self.seen.append((request.method, request.url.path))
+        if not _to_me(request):
+            return _no_such_user()
         if request.method == "POST" and request.url.path.endswith("/events"):
             sent = json.loads(request.content)
             return httpx.Response(201, json={"id": "meeting-1", "subject": sent.get("subject")})
@@ -607,6 +624,8 @@ class _Drafts:
         import httpx
 
         self.seen.append((request.method, request.url.path))
+        if not _to_me(request):
+            return _no_such_user()
         draft_id = request.url.path.split("/messages/", 1)[-1].split("/", 1)[0]
         if request.method == "GET":
             people = self.drafts.get(draft_id)
@@ -699,6 +718,52 @@ def test_a_drafts_send_through_sync_httpx_is_read_and_held_too():
     assert guard.used == 1
     assert [p for m, p in graph.seen if m == "POST"] == ["/v1.0/me/messages/ok/send"]
     assert ("GET", "/v1.0/me/messages/cc") in graph.seen
+
+
+@pytest.mark.asyncio
+async def test_a_drafts_send_through_the_sdk_is_read_from_me():
+    """Live 7b step 1, P-S2: the classic `send_draft` goes through the SDK, whose URL
+    says `/users/me-token-to-replace` until its middleware rewrites it. The guard's own
+    look skips that middleware, so it must name `/me` itself, or Graph refuses the look
+    and the guard refuses every SDK send."""
+    from outlook_mcp.tools.mail_drafts import send_draft
+
+    graph = _Drafts({"ok": _people(to=(PAIR,)), "cc": _people(to=(PAIR,), cc=(STRANGER,))})
+    sdk = _graph_client_over(graph)
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    with guarding(guard):
+        with pytest.raises(SendRefused, match="other than the paired"):
+            await send_draft(sdk, "cc", config=_CONFIG)
+        await send_draft(sdk, "ok", config=_CONFIG)
+    assert guard.used == 1
+    looked = [p for m, p in graph.seen if m == "GET"]
+    assert looked == ["/v1.0/me/messages/cc", "/v1.0/me/messages/ok"]
+    assert [p for m, p in graph.seen if m == "POST"] == ["/v1.0/me/messages/ok/send"]
+
+
+@pytest.mark.asyncio
+async def test_a_drafts_look_asks_for_ids_as_its_send_does():
+    """The look reads the id in the send's path with the send's id preference: whether
+    Graph reads an immutable id without it is unproven (live_mailbox.Contacts.read)."""
+    import httpx
+
+    immutable = 'IdType="ImmutableId"'
+    asked = []
+
+    def graph(request):
+        if request.method == "GET":
+            asked.append(request.headers.get("Prefer"))
+            return httpx.Response(200, json=_people(to=(PAIR,)))
+        return httpx.Response(202)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(graph))
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    with guarding(guard):
+        await client.post(f"{GRAPH}/me/messages/d1/send", headers={"Prefer": immutable})
+    assert asked == [immutable] and guard.used == 1
+    await client.aclose()
 
 
 def test_a_drafts_send_through_requests_is_read_and_held_too():
