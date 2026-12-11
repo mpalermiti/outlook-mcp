@@ -30,7 +30,7 @@ from tests.intent_tidy_fakes import (
     message,
 )
 
-ALL = frozenset({"outlook_tidy", "outlook_carry_out"})
+ALL = frozenset({"outlook_tidy", "outlook_carry_out", "outlook_carry_out_far_reaching"})
 
 
 @pytest.fixture
@@ -286,41 +286,57 @@ async def test_a_blocked_plan_is_shown_and_never_stored(box, plan_store, config,
     assert len(plan_store) == 0
 
 
-async def test_from_now_on_rule_routes_far_and_needs_a_later_version(box, plan_store):
+async def test_from_now_on_rule_routes_far_and_is_stored_for_its_act_tool(box, plan_store):
+    """7b step 2: a rule keeps acting, so it routes `far_reaching`, and
+    `outlook_carry_out_far_reaching` carries it out: the plan is stored, its lines held
+    to 62 columns, its first "From now on, without asking: …" (§12.12)."""
     box.messages = [message(0, sender="n@example.com")]
     env = await plan(
         box,
         plan_store,
+        Config(mailbox_settings_write=True),
         action="move",
         to="Inbox/Receipts",
-        sender=["n@example.com", "example.org"],
+        sender=["n@example.com", "m@example.com"],
         from_now_on="rule",
     )
-    assert env["outcome"] == "blocked" and env["plan_id"] is None
+    assert env["outcome"] == "planned" and env["plan_id"] is not None
     shown = env["plan"]
     assert shown["route"] == "far_reaching"
-    assert shown["blocked"]["later_version"] is True
-    assert shown["says"][0] == (
-        "Review only: this plan can't be carried out — needs a later version"
-    )
-    assert shown["says"][1] == "From now on, without asking: move new mail from 2 senders"
-    assert shown["says"][2] == "The rule moves it to «Inbox/Receipts»"
-    assert shown["says"][3] == "Rule senders: n@example.com, example.org"
+    assert shown["says"][0] == "From now on, without asking: move new mail from 2 senders"
+    assert shown["says"][1] == "The rule moves it to «Inbox/Receipts»"
+    assert shown["says"][2] == "Rule senders: n@example.com, m@example.com"
+    assert all(says.display_width(line) <= 62 for line in shown["says"])
     rule = shown["from_now_on"]["rule"]
-    assert rule["name"] == f"outlook-mcp tidy 2026-12-03 {rule['name'][-6:]}"
-    assert rule["conditions"] == {
-        "from_addresses": ["n@example.com"],
-        "sender_contains": ["example.org"],
-    }
+    assert rule["name"] == f"outlook-mcp tidy 2026-12-03 {env['plan_id'][:6]}"
+    assert rule["conditions"] == {"from_addresses": ["n@example.com", "m@example.com"]}
     assert rule["actions"] == {"move_to_folder": RECEIPTS} and rule["deletes"] is False
     assert {"category": "mail_rules", "doing": None, "emails": False} in shown["needs"]
-    assert len(plan_store) == 0
+    assert [s["tool"] for s in env["next"]] == ["outlook_carry_out_far_reaching"]
+    assert plan_store.state_of(env["plan_id"]) == "issued"
     assert writes(box) == []
 
 
-async def test_a_deleting_rule_says_delete_first(box, plan_store):
+async def test_a_rule_without_the_setting_is_for_review_only(box, plan_store):
     box.messages = [message(0, sender="n@example.com")]
-    env = await plan(box, plan_store, action="delete", sender=["n@example.com"], from_now_on="rule")
+    env = await plan(box, plan_store, sender=["n@example.com"], from_now_on="rule")
+    assert env["outcome"] == "blocked" and env["plan_id"] is None
+    assert env["plan"]["blocked"]["needs_setting"] == ["mailbox_settings_write"]
+    assert env["plan"]["says"][0] == "Review only: this plan can't be carried out — needs a setting"
+    assert len(plan_store) == 0
+
+
+async def test_a_deleting_rule_says_delete_first_and_needs_a_later_version(box, plan_store):
+    box.messages = [message(0, sender="n@example.com")]
+    env = await plan(
+        box,
+        plan_store,
+        Config(mailbox_settings_write=True),
+        action="delete",
+        sender=["n@example.com"],
+        from_now_on="rule",
+    )
+    assert env["outcome"] == "blocked" and env["plan"]["blocked"]["later_version"] is True
     assert env["plan"]["says"][1] == "From now on, without asking, DELETE new mail from 1 sender"
     assert env["plan"]["from_now_on"]["rule"]["deletes"] is True
 
@@ -331,11 +347,11 @@ async def test_from_now_on_other_reads_the_override_as_it_is(box, plan_store):
     env = await plan(box, plan_store, sender=["n@example.com"], from_now_on="other")
     override = env["plan"]["from_now_on"]["override"]
     assert override == {"address": "n@example.com", "classify_as": "other", "was": "focused"}
-    assert env["plan"]["says"][1] == (
-        "From now on, without asking: new mail from one sender goes to Other"
+    assert env["plan"]["says"][0] == (
+        "From now on, without asking: one sender's mail goes to Other"
     )
-    assert env["plan"]["says"][2] == "That sender: n@example.com"
-    assert env["plan"]["route"] == "far_reaching" and env["outcome"] == "blocked"
+    assert env["plan"]["says"][1] == "That sender: n@example.com"
+    assert env["plan"]["route"] == "far_reaching" and env["outcome"] == "planned"
 
 
 # ── Refusals before any request ───────────────────────────────────────────
@@ -355,6 +371,7 @@ async def test_from_now_on_other_reads_the_override_as_it_is(box, plan_store):
         ({"older_than": "next tuesday"}, "older_than"),
         ({"from_now_on": "rule"}, "needs sender"),
         ({"from_now_on": "rule", "sender": ["a@b.com"], "action": "flag"}, "can't keep doing"),
+        ({"from_now_on": "rule", "sender": ["a@b.com", "b.com"]}, "addresses or domains"),
         ({"from_now_on": "other", "sender": ["a@b.com", "c@d.com"]}, "exactly one sender"),
         ({"from_now_on": "other", "sender": ["b.com"]}, "exactly one sender"),
         ({"from_now_on": "always"}, "from_now_on"),

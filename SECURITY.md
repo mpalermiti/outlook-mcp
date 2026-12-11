@@ -141,7 +141,12 @@ outlook-mcp is designed with security in mind:
   recomputed from the draft at the send and compared line for line; it needs `mail_send`, as
   the classic sends do. Claude Code 2.1.340 offers "Yes, and don't ask again" at
   `outlook_send`'s approval prompt; choosing it removes the per-send approval this design
-  relies on.
+  relies on. A plan that keeps acting (an inbox rule or a Focused Inbox setting from
+  `outlook_tidy`, or undoing such a rule; not yet in a release) is carried out only by
+  `outlook_carry_out_far_reaching`, under a summary whose first line reads "From now on,
+  without asking: …"; a rule needs `mail_rules` and `mailbox_settings_write`, never
+  forwards, redirects or stops the rules after it, and one that would mark mail read or
+  delete it is refused in this version.
 - **Input validation:** All Graph IDs, emails, dates, KQL queries, folder names and event keys are validated before use
 - **Atomic writes:** Config files are written atomically to prevent corruption
 - **Symlink rejection:** Config loader refuses symlinked files

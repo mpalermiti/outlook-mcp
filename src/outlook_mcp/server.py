@@ -2692,6 +2692,28 @@ async def outlook_carry_out(
 @mcp.tool()
 @_compact_answer
 @_wrap_tool_errors
+async def outlook_carry_out_far_reaching(
+    ctx: Context,
+    summary: list[str],
+    plan_id: str,
+    skip: list[int] | None = None,
+) -> dict:
+    """Do an approved plan that emails people or keeps acting: pass its
+    `says` unchanged as summary. skip: item numbers to leave out."""
+    return await intent_act.carry_out(
+        _get_graph_client(ctx),
+        tool="outlook_carry_out_far_reaching",
+        summary=summary,
+        plan_id=plan_id,
+        skip=skip,
+        config=_get_config(ctx),
+        account=auth.saved_username(),
+    )
+
+
+@mcp.tool()
+@_compact_answer
+@_wrap_tool_errors
 async def outlook_send(ctx: Context, summary: list[str], handle: str) -> dict:
     """Send one draft outlook_compose made. summary: its ready_to_send.summary, unchanged;
     refused if the draft no longer matches it."""

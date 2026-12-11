@@ -177,6 +177,7 @@ def test_a_plan_from_another_process_is_unknown_here(act):
         from tests.intent_plan_fakes import check, clear_item, make, summarize
         for kind in plans.PLAN_TYPES:
             plans.KINDS[kind] = plans.PlanKind(summarize=summarize, check=check)
+        plans.BUILT = {route: frozenset(plans.PLAN_TYPES) for route in plans.BUILT}
         made = datetime.now(timezone.utc).replace(microsecond=0)
         preview = store.STORE.issue(make("clear_time", [clear_item()], made=made))
         print(json.dumps({"plan_id": preview["plan_id"], "says": preview["says"]}))
@@ -365,8 +366,8 @@ def test_the_wrong_act_tool_runs_nothing(plan_store, clock, act, kind, items, wr
             "rule": {
                 "name": "outlook-mcp tidy 2026-12-03 abcdef",
                 "conditions": {"from_addresses": ["n@example.com"]},
-                "actions": {"delete": True},
-                "deletes": True,
+                "actions": {"move_to_folder": "AAMkArchive"},
+                "deletes": False,
             }
         }
     preview = _issue(plan_store, clock, kind, items, **fields)

@@ -581,16 +581,27 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # second argument: send 103, the fourteen 2,393; default + intents 85 / 13,598;
 # `intents` alone 23 / 3,597; all groups 92 / 14,753. No raise; the instructions are
 # unchanged at 3,988.
-INTENT_TOOLS_CEILING = 2_394
-INTENTS_SELECTION_CEILING = 13_600
+#
+# 7b step 2, `outlook_carry_out_far_reaching` (§12.8): 122, a 126-character description
+# in the two lines an approval prompt folds to (P-UI1 amendment, item 4) and the three
+# arguments `outlook_carry_out` takes, under a longer name; carry_out is 120. The fifteen
+# are 2,515; default + intents 86 / 13,721; `intents` alone 24 / 3,719; all groups
+# 93 / 14,875. Raised by the new tool's 122 alone, as §18 says each 7b step does (well
+# under the plan's ~200 a tool): 2,394 to 2,516, 13,600 to 13,722, and `intents` alone
+# 3,614 to 3,736. No other tool's schema changed. The instructions are unchanged at
+# 3,988: the plan bullet already says to show `says` and pass it unchanged, once the
+# person approves, to the act tool `next` offers, which is now either act tool.
+INTENT_TOOLS_CEILING = 2_516
+INTENTS_SELECTION_CEILING = 13_722
 
 # `intents` on its own (the contracts' template selection, §10.7): the intent tools,
 # the follow-up core of seven classic tools their suggestions point to (§10.5) and
 # the two account tools. Measured 14 / 2,162 with the core; 7 / 1,063 before it;
 # 18 / 2,821 with the four private tools (raised with the intent tools' ceiling above);
 # 20 / 3,177 with tidy and carry_out too; 22 / 3,474 with schedule and undo; 23 / 3,598
-# with send (7b step 1), raised by its 104.
-INTENTS_ALONE_CEILING = 3_614
+# with send (7b step 1), raised by its 104; 24 / 3,719 with carry_out_far_reaching (7b
+# step 2), raised by its 122.
+INTENTS_ALONE_CEILING = 3_736
 
 
 def test_the_intent_tools_fit_their_own_ceiling_and_leave_the_default_alone():
@@ -607,7 +618,7 @@ def test_the_intent_tools_fit_their_own_ceiling_and_leave_the_default_alone():
     for e in intent_tools:
         reads = e["name"] in toolsets.READ_ONLY
         assert e["annotations"]["readOnlyHint"] is reads, e["name"]
-        if e["name"] in ("outlook_carry_out", "outlook_send"):
+        if e["name"] in ("outlook_carry_out", "outlook_carry_out_far_reaching", "outlook_send"):
             assert e["annotations"]["destructiveHint"] is True
         else:
             assert reads or e["annotations"]["destructiveHint"] is False, e["name"]

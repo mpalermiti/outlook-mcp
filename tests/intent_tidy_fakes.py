@@ -102,6 +102,14 @@ class TidyMailbox:
         }
     )
     writes: list[Seen] = field(default_factory=list)
+    # Inbox rules, Graph-shaped (7b step 2): the listing pages `rules_page` at a time,
+    # and `rules_endless` gives every page a next link (a listing that never ends).
+    rules: list[dict] = field(default_factory=list)
+    rules_page: int = 50
+    rules_endless: bool = False
+    # The next rule POST, or override write, answers this (status, body) instead.
+    rule_post: tuple[int, dict] | None = None
+    override_write: tuple[int, dict] | None = None
 
     WELL_KNOWN = {
         "msgfolderroot": ROOT,
@@ -130,7 +138,75 @@ class TidyMailbox:
         graph.on(r"/me/inferenceClassification/overrides", lambda s, m: page(self.overrides))
         graph.on(r"/me/messages/([^/]+)/move", self._move, method="POST")
         graph.on(r"/me/messages/([^/]+)", self._patch, method="PATCH")
+        graph.on(r"/me/mailFolders/inbox/messageRules", self._list_rules)
+        graph.on(r"/me/mailFolders/inbox/messageRules", self._post_rule, method="POST")
+        graph.on(r"/me/mailFolders/inbox/messageRules/([^/]+)", self._get_rule)
+        graph.on(r"/me/mailFolders/inbox/messageRules/([^/]+)", self._delete_rule, method="DELETE")
+        graph.on(r"/me/inferenceClassification/overrides", self._post_override, method="POST")
+        graph.on(
+            r"/me/inferenceClassification/overrides/([^/]+)", self._patch_override, method="PATCH"
+        )
         return graph
+
+    # ── Inbox rules and Focused Inbox overrides (7b step 2) ─────────────
+
+    def _list_rules(self, seen: Seen, match) -> dict:
+        start = int(seen.params.get("$skiptoken") or 0)
+        body: dict = {"value": [dict(r) for r in self.rules[start : start + self.rules_page]]}
+        if self.rules_endless or start + self.rules_page < len(self.rules):
+            body["@odata.nextLink"] = (
+                f"{GRAPH}/me/mailFolders/inbox/messageRules?$skiptoken={start + self.rules_page}"
+            )
+        return body
+
+    def _post_rule(self, seen: Seen, match):
+        self.writes.append(seen)
+        if self.rule_post is not None:
+            forced, self.rule_post = self.rule_post, None
+            return forced
+        rule = {
+            "id": f"AQAAARule{len(self.rules) + 1}=",
+            "hasError": False,
+            "isReadOnly": False,
+            **seen.body,
+        }
+        self.rules.append(rule)
+        return 201, dict(rule)
+
+    def rule(self, rule_id: str) -> dict | None:
+        return next((r for r in self.rules if r.get("id") == rule_id), None)
+
+    def _get_rule(self, seen: Seen, match):
+        row = self.rule(match.group(1))
+        return dict(row) if row else error(404, "ErrorItemNotFound")
+
+    def _delete_rule(self, seen: Seen, match):
+        self.writes.append(seen)
+        row = self.rule(match.group(1))
+        if row is None:
+            return error(404, "ErrorItemNotFound")
+        self.rules.remove(row)
+        return 204, None
+
+    def _post_override(self, seen: Seen, match):
+        self.writes.append(seen)
+        if self.override_write is not None:
+            forced, self.override_write = self.override_write, None
+            return forced
+        row = {"id": f"ov-{len(self.overrides) + 1}", **seen.body}
+        self.overrides.append(row)
+        return 201, dict(row)
+
+    def _patch_override(self, seen: Seen, match):
+        self.writes.append(seen)
+        if self.override_write is not None:
+            forced, self.override_write = self.override_write, None
+            return forced
+        row = next((o for o in self.overrides if o.get("id") == match.group(1)), None)
+        if row is None:
+            return error(404, "ErrorItemNotFound")
+        row.update(seen.body)
+        return dict(row)
 
     # ── Folders ─────────────────────────────────────────────────────────
 

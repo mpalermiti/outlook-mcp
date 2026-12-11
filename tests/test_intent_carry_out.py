@@ -270,42 +270,26 @@ async def test_an_altered_stored_plan_fails_its_seal_and_is_discarded(box, plan_
 
 
 async def test_a_far_reaching_plan_is_refused_as_the_wrong_tool(box, plan_store):
-    # The tidy tool never stores one (it needs a later version); put one in directly.
+    # A rule keeps acting: tidy stores it for the far-reaching tool (7b step 2).
     box.messages = [message(0, sender="n@example.com")]
-    env = await tidy.plan_tidy(
-        box.graph.graph_client(),
-        action="mark_read",
-        sender=["n@example.com"],
-        from_now_on="rule",
-        config=Config(),
-        zone=ZONE,
-        signed_in=ACCOUNT,
-        now=NOW,
-        plan_store=plan_store,
-    )
-    shown = env["plan"]
-    rebuilt = {k: v for k, v in shown.items() if k != "blocked"}
-    rebuilt["says"] = shown["says"][1:]
-    rebuilt["plan_id"] = plans.new_plan_id()
-    rebuilt["from_now_on"]["rule"]["name"] = tidy.rule_name(rebuilt)
-    rebuilt["ids"] = ["AAMkMsg000"]
-    plan_store.issue(rebuilt)
-    box.graph.seen.clear()
-    refused = await _refused(
+    env = await make_plan(
         box,
         plan_store,
-        {"plan": rebuilt, "plan_id": rebuilt["plan_id"]},
-        "plan_wrong_tool",
+        sender=["n@example.com"],
+        from_now_on="rule",
+        config=Config(mailbox_settings_write=True),
     )
+    assert env["plan"]["route"] == "far_reaching"
+    refused = await _refused(box, plan_store, env, "plan_wrong_tool")
     assert FAR in str(refused)
     assert requests(box) == 0
-    assert plan_store.state_of(rebuilt["plan_id"]) == "issued"
+    assert plan_store.state_of(env["plan_id"]) == "issued"
 
 
-async def test_the_far_tool_is_not_one_this_version_has(box, plan_store):
+async def test_a_tool_that_carries_out_no_plans_is_a_bug(box, plan_store):
     env = await make_plan(box, plan_store)
     with pytest.raises(ValueError, match="not an act tool"):
-        await run(box, plan_store, env, tool=FAR)
+        await run(box, plan_store, env, tool="outlook_send")
     assert requests(box) == 0
 
 

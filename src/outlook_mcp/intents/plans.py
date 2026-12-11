@@ -67,10 +67,22 @@ PLAN_TOOLS = {kind: f"outlook_{kind}" for kind in PLAN_TYPES}
 MAILBOX, FAR_REACHING = shapes.MAILBOX, shapes.FAR_REACHING
 ACT_TOOLS = {MAILBOX: "outlook_carry_out", FAR_REACHING: "outlook_carry_out_far_reaching"}
 ROUTE_OF_TOOL = {tool: route for route, tool in ACT_TOOLS.items()}
-# The act tools this version registers. A plan whose route needs another is built in
-# full, for review, and never stored (§5.8): it "needs a later version". 7b adds the
-# far-reaching tool here, and nothing else changes.
-BUILT_ACT_TOOLS = frozenset({ACT_TOOLS[MAILBOX]})
+# The plan types this version carries out, per route (§12.8, decided in 7b step 0; it
+# replaces 7a's `BUILT_ACT_TOOLS`). A plan whose type isn't built for its route is shown
+# in full, for review, and never stored (§5.8): it "needs a later version". It is
+# checked three times, each failing closed: when planning (`blocked_for`), by
+# `store.issue`, and by both act tools before any request (`plan_not_built`).
+# 7b step 2 adds tidy and undo on the far-reaching route; schedule and change_meeting
+# follow in step 3, answer_invites and clear_time in step 4.
+BUILT: dict[str, frozenset[str]] = {
+    MAILBOX: frozenset({"tidy", "schedule", "undo"}),
+    FAR_REACHING: frozenset({"tidy", "undo"}),
+}
+# A tidy rule's actions that stay unbuilt whatever `BUILT` says of tidy (§12.12): a
+# rule that marks new mail read, or deletes it unread, could answer read-receipt
+# requests on every message it touches, from then on. They wait for the live check
+# run with the owner's Outlook.com read-receipt setting (§14, §18).
+RULE_ACTIONS_NOT_BUILT = frozenset({"mark_as_read", "delete"})
 _EFFECT = {
     MAILBOX: "changes only your own mailbox, once",
     FAR_REACHING: "reaches other people or keeps acting",
@@ -197,12 +209,23 @@ def transaction_id(plan_id: str, index: int) -> str:
 
 
 def units(plan: Mapping[str, Any]) -> list:
-    """tidy's message ids, or any other type's items."""
-    return list(plan["ids"] if plan["type"] == "tidy" else plan["items"])
+    """tidy's message ids, or any other type's items. A tidy that keeps acting has one
+    more: its rule or override, last, number N+1 after its N messages (§12.12)."""
+    if plan["type"] != "tidy":
+        return list(plan["items"])
+    lasting = plan.get("from_now_on")
+    return [*plan["ids"], *([lasting] if lasting is not None else [])]
 
 
 def item_count(plan: Mapping[str, Any]) -> int:
     return len(units(plan))
+
+
+def skippable(plan: Mapping[str, Any]) -> int:
+    """How many of a plan's items ``skip`` may name: all of them, but for a tidy that
+    keeps acting, whose rule or override the person approved as line 1 with the rest
+    (§12.12, decided in 7b step 0): only its messages."""
+    return len(plan["ids"]) if plan["type"] == "tidy" else item_count(plan)
 
 
 def item_ref(plan: Mapping[str, Any], index: int) -> str | None:
@@ -216,11 +239,13 @@ def item_ref(plan: Mapping[str, Any], index: int) -> str | None:
     return unit.get("id")
 
 
-def parse_skip(skip: object, count: int) -> frozenset[int]:
+def parse_skip(skip: object, count: int, *, lasting: bool = False) -> frozenset[int]:
     """``skip``'s item numbers (from 1, as the plan numbers them) as 0-based indexes.
 
     It only removes items: a number outside the plan, a repeat, a non-integer, or
-    more than ``SKIP_MAX`` of them is refused (``ValueError``).
+    more than ``SKIP_MAX`` of them is refused (``ValueError``). ``count`` is what may be
+    skipped (``skippable``); with ``lasting``, item ``count + 1`` is the plan's rule or
+    override, which is refused with its own reason.
     """
     if skip is None:
         return frozenset()
@@ -232,8 +257,15 @@ def parse_skip(skip: object, count: int) -> frozenset[int]:
     for number in skip:
         if isinstance(number, bool) or not isinstance(number, int):
             raise ValueError("skip takes item numbers, like [3, 17]")
+        if lasting and number == count + 1:
+            raise ValueError(
+                f"skip: item {number} is what this plan sets up from now on (a rule or "
+                "override), approved with the rest. Make a plan without from_now_on to "
+                "leave it out."
+            )
         if not 1 <= number <= count:
-            raise ValueError(f"skip: there is no item {number}; this plan has {count}")
+            total = count + (1 if lasting else 0)
+            raise ValueError(f"skip: there is no item {number}; this plan has {total}")
         if number - 1 in seen:
             raise ValueError(f"skip: item {number} is named twice")
         seen.add(number - 1)
@@ -720,6 +752,54 @@ def validate_plan(plan: Mapping[str, Any]) -> None:
         raise _too_large("64 KiB")
 
 
+# ── §12.8 What this version carries out ───────────────────────────────────
+
+
+def _unbuilt_rule(plan: Mapping[str, Any]) -> bool:
+    """A tidy rule that would mark new mail read or delete it (§12.12)."""
+    rule = _mapping(_mapping(plan.get("from_now_on")).get("rule"))
+    return bool(set(_mapping(rule.get("actions"))) & RULE_ACTIONS_NOT_BUILT)
+
+
+def is_built(plan: Mapping[str, Any]) -> bool:
+    """Whether this version can carry ``plan`` out: its type has a summarizer here
+    (``KINDS``) and is built for the route its items give (``BUILT``), and it is not a
+    rule this version leaves unbuilt. Anything that can't be told (an unknown type, an
+    item ``route`` can't read) is not built: this fails closed."""
+    kind = plan.get("type") if isinstance(plan, Mapping) else None
+    if kind not in PLAN_TYPES or kind not in KINDS:
+        return False
+    try:
+        units(plan)
+        actual = route(plan)
+    except (KeyError, TypeError, ValueError):
+        return False
+    if kind not in BUILT.get(actual, frozenset()):
+        return False
+    return not (kind == "tidy" and _unbuilt_rule(plan))
+
+
+def not_built_what(plan: Mapping[str, Any]) -> str:
+    """What this version can't carry out, in server words for ``plan_not_built``: the
+    type and its effect, never a value the plan holds."""
+    kind = plan.get("type") if isinstance(plan, Mapping) else None
+    if kind not in PLAN_TYPES:
+        return "a plan of a type it doesn't know"
+    if kind == "tidy" and _unbuilt_rule(plan):
+        return "a tidy plan whose rule marks mail read or deletes it"
+    try:
+        effect = _EFFECT[route(plan)]
+    except (KeyError, TypeError, ValueError):
+        return f"this {kind} plan"
+    return f"a {kind} plan that {effect}"
+
+
+def check_built(plan: Mapping[str, Any]) -> None:
+    """Refuse (``plan_not_built``) a plan this version can't carry out (§12.8)."""
+    if not is_built(plan):
+        raise PlanRefusedError("plan_not_built", what=not_built_what(plan))
+
+
 # ── §5.8 Blocked plans ────────────────────────────────────────────────────
 
 
@@ -731,15 +811,14 @@ def blocked_for(config: Config, plan: Mapping[str, Any]) -> dict | None:
     """
     missing = missing_categories(config, needs(plan))
     settings = [s for s in needs_settings(plan) if not getattr(config, s)]
-    act_tool = ACT_TOOLS[route(plan)]
-    later = act_tool not in BUILT_ACT_TOOLS
+    later = not is_built(plan)
     if not (later or config.read_only or missing or settings):
         return None
     parts = []
     if later:
         parts.append(
-            f"This plan {_EFFECT[route(plan)]}, so it is carried out by {act_tool}, which "
-            "a later version of this server adds."
+            f"This version can't carry out {not_built_what(plan)}: a later version of this "
+            "server can."
         )
     if config.read_only:
         parts.append("The server is in read-only mode, so this plan can't be carried out.")
@@ -806,17 +885,26 @@ _TIDY_MOVES = frozenset({"archive", "move", "delete"})
 SCHEDULE_ACT_REQUESTS = 6
 
 
+# A tidy that keeps acting (§12.8): a rule's 10 pages of the rules listing and its
+# POST; an override's 5 pages of overrides and its write.
+RULE_ACT_REQUESTS = 11
+OVERRIDE_ACT_REQUESTS = 6
+
+
 def act_ceiling(plan: Mapping[str, Any]) -> int:
-    """Counted Graph requests a carry-out may make (§1.8): tidy 2 + items + 2, plus the
-    target folder's reads for a move; schedule 6; undo 4 per item + 4 (a read, a read
-    again alone if its batch reply doesn't confirm the id family, an event's calendar,
-    a write; plus the default calendar), and when mail moves, the well-known folders' ids
-    and each folder mail goes back to with its parents (review of #299, R1); the others
-    2 per item + 2."""
+    """Counted Graph requests a carry-out may make (§1.8): tidy 2 + messages + 2, plus
+    the target folder's reads for a move, plus a rule's 11 or an override's 6 (§12.8);
+    schedule 6; undo 4 per item + 4 (a read, a read again alone if its batch reply
+    doesn't confirm the id family, an event's calendar, a write; plus the default
+    calendar), and when mail moves, the well-known folders' ids and each folder mail
+    goes back to with its parents (review of #299, R1); the others 2 per item + 2."""
     count = item_count(plan)
     if plan["type"] == "tidy":
         reads = TIDY_TARGET_READS if plan.get("action") in _TIDY_MOVES else 0
-        return 4 + count + reads
+        lasting = _mapping(plan.get("from_now_on"))
+        more = RULE_ACT_REQUESTS if "rule" in lasting else 0
+        more += OVERRIDE_ACT_REQUESTS if "override" in lasting else 0
+        return 4 + len(plan["ids"]) + reads + more
     if plan["type"] == "schedule":
         return SCHEDULE_ACT_REQUESTS
     if plan["type"] == "undo":

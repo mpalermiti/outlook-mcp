@@ -70,6 +70,9 @@ def test_the_scan_finds_every_tool_that_can_send():
         "outlook_delete_rule",
         # The intent tools' act tool for one draft (§9.3), found by its literal gate (§9.4).
         "outlook_send",
+        # The act tool for plans that reach people or keep acting (§12.8), found by its
+        # literal `check_sends_mail` (§9.4).
+        "outlook_carry_out_far_reaching",
     }
 
 

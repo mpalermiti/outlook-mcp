@@ -101,6 +101,7 @@ TOOL_GROUPS: dict[str, str] = {
     "outlook_schedule": INTENTS,
     "outlook_undo": INTENTS,
     "outlook_carry_out": INTENTS,
+    "outlook_carry_out_far_reaching": INTENTS,
     "outlook_send": INTENTS,
     "outlook_compose": INTENTS,
     "outlook_capture_task": INTENTS,
@@ -287,6 +288,10 @@ DESTRUCTIVE: set[str] = {
     # Carries out a stored plan: it deletes (to Deleted Items) and moves. Never sends
     # (intent contracts §9.1, §9.4).
     "outlook_carry_out",
+    # Carries out a stored plan that reaches people or keeps acting (§12.8): in 7b step 2,
+    # an inbox rule or a Focused Inbox override, and undo's delete of a rule. Gates
+    # `mail_send` through a literal `check_sends_mail`, which the send scan finds (§9.4).
+    "outlook_carry_out_far_reaching",
     # Sends one draft outlook_compose made, as its summary reads (§9.3): it can't be undone.
     "outlook_send",
     "outlook_send_message",

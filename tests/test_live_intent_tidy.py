@@ -17,6 +17,13 @@ the tools *send*. These assert what Graph *does* with it:
   messages are unsent items, and every request is held to ``NeverSends``. Everything
   carries the live-write markers and is removed in a ``finally``, messages first,
   then the folders.
+- 7b step 2 (§12.12), written and not yet run: ``live`` reads the inbox rules in the
+  plan's terms, a listing row and the same rule read by its id; ``live_write`` carries
+  out, with ``outlook_carry_out_far_reaching``, a tidy that adds a rule and one that sets
+  a Focused Inbox override, both for a made-up ``example.com`` sender no real mail comes
+  from, reads each back as Graph holds it, and undoes the rule. A rule or override the
+  test made is removed in its ``finally`` whatever failed: ``scripts/live-tests.sh
+  leftovers`` doesn't list rules or overrides.
 """
 
 from __future__ import annotations
@@ -28,7 +35,7 @@ import pytest
 
 from outlook_mcp.config import Config
 from outlook_mcp.errors import PlanRefusedError
-from outlook_mcp.intents import act, receipts, store, tidy
+from outlook_mcp.intents import act, inbox_rules, receipts, store, tidy, undo
 from outlook_mcp.intents.budget import RequestBudget
 from outlook_mcp.intents.envelope import utc
 from outlook_mcp.intents.people import parse_time, sender_of
@@ -143,6 +150,24 @@ class TestTidyQueries:
     async def test_the_overrides_read(self, real_graph_client):
         async with IntentGraph(real_graph_client.credential, RequestBudget(10)) as graph:
             assert await tidy._override_was(graph, "nobody.at.all@example.com") is None
+
+    async def test_the_inbox_rules_read_in_the_plans_terms(self, real_graph_client):
+        """7b step 2: the rules listing (at most 10 pages) reaches its end, and a rule read
+        by its id gives what its listing row gives, as `inbox_rules.view` reads them:
+        undo compares a rule read by id with the snapshot of a POST's reply. Rows a tidy
+        rule never matches (`view` is None) are counted, not shown: their names are the
+        account owner's."""
+        async with IntentGraph(real_graph_client.credential, RequestBudget(12)) as graph:
+            rows, whole = await inbox_rules.list_rules(graph)
+            assert whole, "the inbox rules listing didn't end within 10 pages"
+            if not rows:
+                pytest.skip("the account has no inbox rule")
+            first = rows[0]
+            by_id = await graph.get(inbox_rules.rule_path(first["id"]), ids=False)
+        assert by_id.get("id") == first["id"]
+        assert inbox_rules.view(by_id) == inbox_rules.view(first)
+        unreadable = sum(1 for r in rows if inbox_rules.view(r) is None)
+        assert 0 <= unreadable <= len(rows)
 
     async def test_a_whole_plan_against_the_inbox_writes_nothing(self, real_graph_client):
         plan_store = store.PlanStore()
@@ -368,3 +393,213 @@ async def _settle() -> None:
     import asyncio
 
     await asyncio.sleep(2)
+
+
+# ── live_write: a rule and an override, carried out far-reaching (7b step 2) ──
+
+FAR = "outlook_carry_out_far_reaching"
+# A made-up sender no real mail comes from: the rule and the override this test makes
+# can't act on the account's own or seeded mail while they exist.
+RULE_SENDER = "outlook-mcp-live-rule@example.com"
+
+
+async def _make_message_from(sdk, made: _Made, folder_id: str, n: int, sender: str) -> str:
+    """An unsent item in ``folder_id`` whose `from` is ``sender``, so a tidy selection by
+    sender finds it. Nothing is sent: it is only saved."""
+    from msgraph.generated.models.body_type import BodyType
+    from msgraph.generated.models.email_address import EmailAddress
+    from msgraph.generated.models.item_body import ItemBody
+    from msgraph.generated.models.message import Message
+    from msgraph.generated.models.recipient import Recipient
+
+    message = await sdk.me.mail_folders.by_mail_folder_id(folder_id).messages.post(
+        Message(
+            subject=f"{LIVE_WRITE_SUBJECT} rule {n}",
+            body=ItemBody(content_type=BodyType.Text, content=LIVE_WRITE_SUBJECT),
+            from_=Recipient(email_address=EmailAddress(address=sender)),
+            is_read=False,
+        )
+    )
+    made.messages.append(message.id)
+    # Unread, whatever a create leaves it as, so mark_read has something to do.
+    await sdk.me.messages.by_message_id(message.id).patch(Message(is_read=False))
+    return message.id
+
+
+async def _remove_rules_named(client, name: str | None) -> None:
+    """Delete every inbox rule named ``name`` (the plan's own, server-made), whatever the
+    test reached: a rule left behind would keep acting on the test account."""
+    if not name:
+        return
+    async with IntentGraph(client.credential, RequestBudget(30)) as graph:
+        rows, _ = await inbox_rules.list_rules(graph)
+        for row in rows:
+            if row.get("displayName") == name and isinstance(row.get("id"), str):
+                await graph.delete(inbox_rules.rule_path(row["id"]))
+
+
+async def _remove_override(client, address: str) -> None:
+    """The test's own clean-up of the override it made, through the SDK, as the classic
+    `outlook_delete_inbox_override` removes one (`IntentGraph.delete` removes only what
+    undo removes)."""
+    async with IntentGraph(client.credential, RequestBudget(10)) as graph:
+        row, _ = await inbox_rules.read_override(graph, address)
+    if row is None or not isinstance(row.get("id"), str):
+        return
+    overrides = client.sdk_client.me.inference_classification.overrides
+    await overrides.by_inference_classification_override_id(row["id"]).delete()
+
+
+async def _carry(client, plan_store, account, env, config, tool=FAR) -> dict:
+    return await act.carry_out(
+        client,
+        tool=tool,
+        summary=env["plan"]["says"],
+        plan_id=env["plan_id"],
+        skip=None,
+        config=config,
+        account=account,
+        plan_store=plan_store,
+    )
+
+
+@pytest.mark.live_write
+@pytest.mark.asyncio
+async def test_a_rule_is_carried_out_far_reaching_read_back_and_undone(real_graph_client):
+    """§12.12: a tidy that moves three messages the test made and adds a rule for a
+    made-up sender. The mailbox tool refuses it; the far-reaching tool moves the messages,
+    then writes the rule after every existing one. The rule, read by its id, is what the
+    receipt's snapshot says (the shape undo relies on). Undo then deletes it, and puts the
+    messages back. About 21 writes on the main account; nothing is sent."""
+    sdk = real_graph_client.sdk_client
+    me = await sdk.me.get()
+    account = (me.user_principal_name or me.mail or "").lower()
+    assert account, "the signed-in account has no name"
+    config = Config(mailbox_settings_write=True)
+    made = _Made()
+    plan_store = store.PlanStore()
+    rule_name = None
+    try:
+        source = await _make_folder(sdk, made, "rule-from")
+        target = await _make_folder(sdk, made, "rule-to")
+        ids = [await _make_message_from(sdk, made, source, n, RULE_SENDER) for n in range(3)]
+        await _settle()
+        env = await tidy.plan_tidy(
+            real_graph_client,
+            action="move",
+            folder=source,
+            to=target,
+            sender=[RULE_SENDER],
+            from_now_on="rule",
+            config=config,
+            zone=ZONE,
+            signed_in=account,
+            plan_store=plan_store,
+        )
+        assert env["outcome"] == "planned", (env["outcome"], env.get("understood"))
+        assert env["plan"]["route"] == "far_reaching"
+        assert env["plan"]["says"][0] == "From now on, without asking: move new mail from 1 sender"
+        rule_name = env["plan"]["from_now_on"]["rule"]["name"]
+
+        # The mailbox tool refuses it, with nothing written.
+        with pytest.raises(PlanRefusedError) as refused:
+            await _carry(
+                real_graph_client, plan_store, account, env, config, tool="outlook_carry_out"
+            )
+        assert refused.value.code == "plan_wrong_tool"
+
+        result = await _carry(real_graph_client, plan_store, account, env, config)
+        assert [i["status"] for i in result["items"]] == ["done"] * 4, result["items"]
+        ops = receipts.expand(receipts.validate_receipt(result["receipt"], account=account))
+        assert [o["op"] for o in ops] == ["moved"] * 3 + ["created"]
+        made.messages += [o["id"] for o in ops[:3] if o["id"] not in made.messages]
+        created = ops[-1]
+        assert created["kind"] == "rule"
+        assert result["receipt"]["cannot_undo"][0]["ref"] == created["id"]
+
+        # The rule as Graph holds it: read by its id, it is the receipt's snapshot.
+        async with IntentGraph(real_graph_client.credential, RequestBudget(12)) as graph:
+            live = await graph.get(inbox_rules.rule_path(created["id"]), ids=False)
+            rows, whole = await inbox_rules.list_rules(graph)
+        assert inbox_rules.matches_snapshot(live, created["snapshot"]), inbox_rules.view(live)
+        assert live["isEnabled"] is True and not live["actions"].get("stopProcessingRules")
+        assert inbox_rules.view(live)["conditions"] == {"from_addresses": [RULE_SENDER]}
+        assert inbox_rules.view(live)["actions"] == {"move_to_folder": target}
+        others = [r.get("sequence") for r in rows if r.get("id") != created["id"]]
+        assert all(live["sequence"] > s for s in others if isinstance(s, int)), "not last"
+
+        # Undo deletes the rule and moves the messages back.
+        undo_env = await undo.plan_undo(
+            real_graph_client,
+            receipt=result["receipt"],
+            config=config,
+            signed_in=account,
+            plan_store=plan_store,
+        )
+        assert undo_env["outcome"] == "planned", undo_env["understood"]
+        assert undo_env["plan"]["says"][:2] == [
+            "Can't be undone: delete your rule from tidy",
+            f"Rule: {rule_name}",
+        ]
+        undone = await _carry(real_graph_client, plan_store, account, undo_env, config)
+        assert [i["status"] for i in undone["items"]] == ["done"] * 4, undone["items"]
+        async with IntentGraph(real_graph_client.credential, RequestBudget(12)) as graph:
+            rows, _ = await inbox_rules.list_rules(graph)
+        assert created["id"] not in {r.get("id") for r in rows}
+        redo = receipts.expand(receipts.validate_receipt(undone["receipt"], account=account))
+        made.messages += [o["id"] for o in redo if o["id"] not in made.messages]
+        assert [(await _state(sdk, o["id"])).parent_folder_id for o in redo] == [source] * 3
+        assert len(ids) == 3
+    finally:
+        await _remove_rules_named(real_graph_client, rule_name)
+        await _remove(sdk, made)
+
+
+@pytest.mark.live_write
+@pytest.mark.asyncio
+async def test_an_override_is_carried_out_far_reaching_and_read_back(real_graph_client):
+    """§12.12: a tidy that marks three test messages read and sends their made-up sender's
+    mail to Focused Inbox's Other: the override is posted after the messages, read back,
+    and removed by the test (undo leaves an override by hand in 7b). About 16 writes on the
+    main account; nothing is sent."""
+    sdk = real_graph_client.sdk_client
+    me = await sdk.me.get()
+    account = (me.user_principal_name or me.mail or "").lower()
+    assert account, "the signed-in account has no name"
+    made = _Made()
+    plan_store = store.PlanStore()
+    try:
+        source = await _make_folder(sdk, made, "override")
+        for n in range(3):
+            await _make_message_from(sdk, made, source, n, RULE_SENDER)
+        await _settle()
+        async with IntentGraph(real_graph_client.credential, RequestBudget(10)) as graph:
+            before, _ = await inbox_rules.read_override(graph, RULE_SENDER)
+        assert before is None, "a test override was left behind by an earlier run"
+        env = await tidy.plan_tidy(
+            real_graph_client,
+            action="mark_read",
+            folder=source,
+            sender=[RULE_SENDER],
+            from_now_on="other",
+            config=Config(),
+            zone=ZONE,
+            signed_in=account,
+            plan_store=plan_store,
+        )
+        assert env["outcome"] == "planned", (env["outcome"], env.get("understood"))
+        assert env["plan"]["says"][0] == (
+            "From now on, without asking: one sender's mail goes to Other"
+        )
+        result = await _carry(real_graph_client, plan_store, account, env, Config())
+        assert [i["status"] for i in result["items"]] == ["done"] * 4, result["items"]
+        ops = receipts.expand(receipts.validate_receipt(result["receipt"], account=account))
+        assert ops[-1]["kind"] == "override"
+        assert ops[-1]["snapshot"] == {"address": RULE_SENDER, "classify_as": "other", "was": None}
+        async with IntentGraph(real_graph_client.credential, RequestBudget(10)) as graph:
+            after, _ = await inbox_rules.read_override(graph, RULE_SENDER)
+        assert inbox_rules.classify_as(after) == "other"
+        assert after.get("id") == ops[-1]["id"]
+    finally:
+        await _remove_override(real_graph_client, RULE_SENDER)
+        await _remove(sdk, made)

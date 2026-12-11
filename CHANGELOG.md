@@ -15,6 +15,19 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `outlook_compose` returns `ready_to_send`, the summary `outlook_send` accepts and the handle it takes, or null with `understood.not_ready` saying why, and `next` offers `outlook_send`. It takes `send_at`, a send time 5 minutes to 30 days ahead, held on the draft until it is sent. Every draft it writes carries its seal.
 - The one-time tip on a classic send, reply or forward now names `outlook_compose`, saying it drafts and sends once approved.
 - The send tier's guard reads a draft's recipients and Reply-To before letting its send through, and holds them to the pair (`tests/live_guard.py`); the other tiers' file check also refuses the intent send path. The live tests are written (`tests/test_live_intent_send.py`, six sends: P-S2 and P-F7) and not yet run.
+- `outlook_carry_out_far_reaching` (intents preview, 7b step 2): carries out a plan the person approved that keeps acting after the call or reaches other people. It takes what `outlook_carry_out` takes, `summary`, `plan_id` and `skip`, and refuses a plan meant for that tool, naming it; `outlook_carry_out` still refuses one meant for this.
+  - In this version it carries out an `outlook_tidy` plan that adds an inbox rule or a Focused Inbox setting, and an `outlook_undo` plan that deletes a rule tidy made. Meetings and invitations come in a later version: their plans are still shown for review only.
+  - It checks `read_only` and every category the plan needs before any request; `mail_send` goes through the same send gate as the classic tools, saying what would be emailed; and a rule plan made while `mailbox_settings_write` was on is refused if it has been turned off since.
+  - The messages are done first. The rule or setting is written last, as the plan's last item, and only when no message was left undone; a rerun does the rest.
+  - Needs the plan's categories (`mail_rules` and `mailbox_settings_write` for a rule) and is marked destructive.
+- `outlook_tidy`'s `from_now_on` can now be carried out (it was shown for review only).
+  - `"rule"` adds an inbox rule that keeps archiving, moving or categorizing new mail from the senders named: addresses or domains, not both, since Outlook runs a rule only on mail that meets every condition. A domain is written and shown as `@example.com`, so it doesn't also match `notexample.com`. The rule goes after every existing rule, never stops the rules after it, never forwards or redirects, and an enabled rule that already does the same is left as it is. When an earlier rule stops the rules after it, the answer says the new one may not see all its mail.
+  - A rule that marks mail read or deletes it is still shown for review only, "needs a later version": it could answer read receipts on every message it touches, and the live check that would clear it needs a setting changed by hand in Outlook on the web.
+  - `"other"` sends one sender's mail to Focused Inbox's Other, changing the sender's setting in place when there is one; one changed since the plan was made refuses the plan.
+  - The plan's lines hold to 62 columns, its first "From now on, without asking: …".
+  - The receipt records the rule as Graph made it, and that a rule may act on mail before it is undone.
+- `outlook_undo` deletes a rule `outlook_tidy` made, while it is still switched on and as tidy made it (its place in the order aside); one changed, switched off or gone is left with what to do by hand. Its two lines come first: "Can't be undone: delete your rule from tidy", then the rule's name. A Focused Inbox setting is still put back by hand.
+- A plan this version can't carry out is refused three times over: shown for review only when planned, never stored, and refused by both act tools before any request.
 
 ### Changed (preview)
 - `outlook_find` (intents preview) lists without search words.

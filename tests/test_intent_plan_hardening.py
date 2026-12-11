@@ -582,7 +582,7 @@ def test_a_claim_carries_the_settings_its_plan_needs():
         "rule": {
             "name": "outlook-mcp tidy 2026-12-03 abcdef",
             "conditions": {"from_addresses": ["n@example.com"]},
-            "actions": {"mark_as_read": True},
+            "actions": {"move_to_folder": "AAMkArchive"},
             "deletes": False,
         }
     }

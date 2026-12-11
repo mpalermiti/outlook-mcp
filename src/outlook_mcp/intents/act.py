@@ -1,4 +1,5 @@
-"""The act tools' shared procedure (contracts §5.10), and ``outlook_carry_out``.
+"""The act tools' shared procedure (contracts §5.10): ``outlook_carry_out`` and
+``outlook_carry_out_far_reaching`` (§12.8).
 
 An act tool takes a ``plan_id`` and the ``summary`` the person approved, and carries
 out exactly the plan the server stored. Nothing else it is sent is trusted.
@@ -7,24 +8,32 @@ The steps, in order:
 
 1. **Claim** (``store.claim``, one locked block): find the plan, verify its seal,
    refuse it if running, expired, finished (unless this is a replay of the same
-   summary, which returns the stored outcome and acts on nothing) or made for another
-   sign-in.
+   summary, which returns the stored outcome and acts on nothing), made for another
+   sign-in, or one this version can't carry out (``plan_not_built``, §12.8).
 2. **Recompute** from the stored items: the summary, refusing any difference
    (``plan_summary_mismatch``) before anything else; the route, refusing a plan meant
    for the other act tool (``plan_wrong_tool``); the needs.
-3. **Gate,** before any Graph request: ``read_only``, then each needed category. This
-   tool can never need ``mail_send`` or ``mail_rules``, or a setting: a plan that
-   would is refused here even if the route check let it through.
+3. **Gate,** before any Graph request: ``read_only``, then each needed category.
+   ``outlook_carry_out`` can never need ``mail_send`` or ``mail_rules``, or a setting:
+   a plan that would is refused here even if the route check let it through.
+   ``outlook_carry_out_far_reaching`` gates ``mail_send`` through a literal
+   ``check_sends_mail`` with its own name, so the send scan finds it (§9.4), and a
+   setting turned off since the plan was made refuses (``plan_needs_setting``).
 4. **Read live state,** recompute the route from it, and refuse a plan it made
-   stricter (``plan_changed``). For tidy: one membership listing of the source folder.
+   stricter (``plan_changed``). For tidy: one membership listing of the source folder;
+   for an override, the sender's override, which must still be as the plan read it.
 5. **Write,** in ``$batch``es of 20, in plan order, marking each item in flight just
-   before its write. No new batch starts after 45 seconds.
+   before its write. What reaches no one comes first; what keeps acting (a rule or an
+   override) last, and only when no earlier item of the run was left unattempted.
+   No new batch starts after 45 seconds.
 6. **Return** every item's result and a sealed receipt of everything every run of the
-   plan did. Nothing is raised once anything was written.
+   plan did, with a ``cannot_undo`` entry for a rule (§6.1). Nothing is raised once
+   anything was written.
 
-``outlook_carry_out`` carries out ``mailbox`` plans only: one-time changes to the
-user's own mailbox that reach no one and leave nothing acting. In this version that
-is tidy (§5.4); the far-reaching tool is a later version's.
+``outlook_carry_out`` carries out ``mailbox`` plans: one-time changes to the user's own
+mailbox that reach no one and leave nothing acting. ``outlook_carry_out_far_reaching``
+carries out ``far_reaching`` ones: in 7b step 2, a tidy that adds a rule or a Focused
+Inbox override, and an undo that deletes a rule tidy made (``plans.BUILT``).
 """
 
 from __future__ import annotations
@@ -43,18 +52,27 @@ from outlook_mcp.errors import (
     PlanRefusedError,
     ReadOnlyError,
 )
-from outlook_mcp.intents import plans, receipts, shapes, tidy
+from outlook_mcp.intents import inbox_rules, plans, receipts, shapes, tidy
 from outlook_mcp.intents.budget import BudgetExhausted, RequestBudget
 from outlook_mcp.intents.envelope import build_envelope
 from outlook_mcp.intents.resolver import _graph_time
 from outlook_mcp.intents.store import STORE, Claim, PlanStore, Replay, item_result
 from outlook_mcp.intents.transport import MAX_BATCH, IntentGraph
-from outlook_mcp.permissions import CATEGORY_MAIL_RULES, CATEGORY_MAIL_SEND, check_permission
+from outlook_mcp.permissions import (
+    CATEGORY_MAIL_RULES,
+    CATEGORY_MAIL_SEND,
+    check_permission,
+    check_sends_mail,
+)
 
 if TYPE_CHECKING:
     from outlook_mcp.config import Config
 
 CARRY_OUT = "outlook_carry_out"
+CARRY_OUT_FAR_REACHING = "outlook_carry_out_far_reaching"
+# What a `mail_send` need with no words of its own would email (never expected: every
+# such need `plans.needs` builds names what it does).
+_EMAILS = "email the people this plan names"
 # What `outlook_carry_out` may never need: anything that reaches people or keeps acting.
 _NEVER_ON_THE_MAILBOX_ROUTE = frozenset({CATEGORY_MAIL_SEND, CATEGORY_MAIL_RULES})
 OUTCOMES = ("carried_out", "partly_carried_out")
@@ -74,6 +92,13 @@ def gate(claim: Claim, config: Config, tool: str) -> None:
     list. On ``outlook_carry_out`` a need for ``mail_send`` or ``mail_rules``, or for a
     setting, means the plan reaches people or keeps acting: the route check refused
     that already, and this refuses it again rather than trust one check.
+
+    On ``outlook_carry_out_far_reaching`` (§12.8), in this order: read-only; each
+    category but ``mail_send`` (``mail_rules`` included); each ``mail_send`` need
+    through the literal ``check_sends_mail`` with this tool's name, so the send scan
+    finds it (§9.4) and the refusal says what would be emailed; then a needed setting
+    that is off (``mailbox_settings_write``, for a rule), which refuses with
+    ``plan_needs_setting``: the plan was made while it was on.
     """
     if config.read_only:
         raise ReadOnlyError(tool)
@@ -85,8 +110,23 @@ def gate(claim: Claim, config: Config, tool: str) -> None:
                 effect=plans._EFFECT[plans.FAR_REACHING],
                 tool=plans.ACT_TOOLS[plans.FAR_REACHING],
             )
+        for need in claim.needs:
+            check_permission(config, need["category"], tool)
+        return
     for need in claim.needs:
-        check_permission(config, need["category"], tool)
+        if need["category"] != CATEGORY_MAIL_SEND:
+            check_permission(config, need["category"], tool)
+    for need in claim.needs:
+        if need["category"] == CATEGORY_MAIL_SEND:
+            check_sends_mail(
+                config,
+                "outlook_carry_out_far_reaching",
+                need["doing"] or _EMAILS,
+                emails=need["emails"],
+            )
+    for setting in claim.needs_settings:
+        if not getattr(config, setting, False):
+            raise PlanRefusedError("plan_needs_setting", setting=setting)
 
 
 # ── tidy (§5.4, §5.10 steps 4-5, §5.11) ───────────────────────────────────
@@ -251,9 +291,17 @@ def _graph_code(reply: Mapping[str, Any]) -> tuple[str | None, str | None]:
 
 
 async def run_tidy(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline) -> list[dict]:
-    """Carry out a tidy plan's messages; one ``ItemResult`` per planned message."""
+    """Carry out a tidy plan: one ``ItemResult`` per planned message, then, for a plan
+    that keeps acting, one more for its rule or override (number N+1, §12.12).
+
+    What reaches no one goes first: the messages. The rule or override is written last,
+    and only when no message of this run was left unattempted (a deadline, a run stopped
+    by a 401 or 403, a listing that didn't reach its end): a lasting change never goes
+    ahead of a one-time one that didn't happen (§12.8)."""
     plan = claim.plan
     ids: list[str] = plan["ids"]
+    count = len(ids)
+    lasting = plan.get("from_now_on")
     action = plan["action"]
     results: dict[int, dict] = {}
 
@@ -266,41 +314,210 @@ async def run_tidy(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
         if index not in results:
             result(index, "skipped_by_request")
     todo = claim.todo()
+    messages = [index for index in todo if index < count]
+    last = lasting is not None and count in todo
+    stopped = False
     if todo:
         if action in tidy.MOVES:
             await _check_target(graph, plan)
-        listed, whole = await _membership(graph, plan)
+        override = None
+        if last and "override" in lasting:
+            # Read before any write: an override the person changed since the plan
+            # refuses the whole plan, with nothing written (§12.12).
+            override = await _override_now(graph, lasting["override"])
         # Live state can't widen a tidy plan's route, but the check runs for every type.
         claim.check_live_route({})
-        work: list[Write] = []
-        for index in todo:
-            row = listed.get(ids[index])
-            if row is None:
-                # Not in the folder, or no longer matching: never touched. A blind move
-                # would undo the person's own filing (§5.11).
-                if whole:
-                    result(index, "gone", "not_in_folder")
-                else:
-                    result(index, "not_attempted", "membership_unconfirmed")
-                continue
-            if _already_so(action, row, plan):
-                result(index, "already_so")
-                continue
-            try:
-                op = _op_before(plan, ids[index], row)
-            except ValueError:
-                result(index, "failed", "unrecordable")
-                continue
-            work.append(
-                Write(
-                    index,
-                    _write_for(plan, ids[index], row),
-                    op,
-                    lambda reply: _op_after(plan, reply),
-                )
+        if messages:
+            stopped = await _write_messages(graph, claim, deadline, messages, result)
+        if last:
+            unattempted = any(
+                r["status"] == "not_attempted" for i, r in results.items() if i < count
             )
-        await send_batches(graph, claim, deadline, work, result)
-    return [results[index] for index in range(len(ids))]
+            if stopped or unattempted:
+                result(count, "not_attempted", "stopped" if stopped else "waits_for_messages")
+            elif not deadline.may_start():
+                result(count, "not_attempted", "deadline")
+            elif "rule" in lasting:
+                results[count] = await _write_rule(graph, claim, lasting["rule"])
+            else:
+                results[count] = await _write_override(graph, claim, lasting["override"], override)
+    return [results[index] for index in range(plans.item_count(plan))]
+
+
+async def _write_messages(
+    graph: IntentGraph,
+    claim: Claim,
+    deadline: plans.ActDeadline,
+    todo: list[int],
+    result: Callable[..., None],
+) -> bool:
+    """tidy's messages (§5.11): one membership listing, then the writes in batches.
+    Returns whether the run was stopped."""
+    plan = claim.plan
+    ids: list[str] = plan["ids"]
+    action = plan["action"]
+    listed, whole = await _membership(graph, plan)
+    work: list[Write] = []
+    for index in todo:
+        row = listed.get(ids[index])
+        if row is None:
+            # Not in the folder, or no longer matching: never touched. A blind move
+            # would undo the person's own filing (§5.11).
+            if whole:
+                result(index, "gone", "not_in_folder")
+            else:
+                result(index, "not_attempted", "membership_unconfirmed")
+            continue
+        if _already_so(action, row, plan):
+            result(index, "already_so")
+            continue
+        try:
+            op = _op_before(plan, ids[index], row)
+        except ValueError:
+            result(index, "failed", "unrecordable")
+            continue
+        work.append(
+            Write(
+                index,
+                _write_for(plan, ids[index], row),
+                op,
+                lambda reply: _op_after(plan, reply),
+            )
+        )
+    return await send_batches(graph, claim, deadline, work, result)
+
+
+# ── What keeps acting: a rule or an override (§12.12) ─────────────────────
+
+_OVERRIDE_CHANGED = "the Focused Inbox override for this sender changed since the plan was made"
+# Any id: a receipt op is built from the plan before the write, so a write never goes
+# out without one; the id Graph gives replaces this one after.
+_PROBE_ID = "AQAAAProbe="
+
+
+def _id_of(reply: Mapping[str, Any]) -> str | None:
+    try:
+        return shapes.check_id(reply.get("id"))
+    except ValueError:
+        return None
+
+
+async def _override_now(graph: IntentGraph, override: Mapping[str, Any]) -> tuple[str, Any]:
+    """The sender's override as it is now, judged against the plan: ``already_so``;
+    ``unlisted`` when it isn't found and the listing didn't reach its end; ``write`` with
+    the row to change, or ``None`` to post a new one. One that is neither as planned nor
+    as the plan read it (``was``) refuses the plan (``plan_changed``)."""
+    row, whole = await inbox_rules.read_override(graph, override["address"])
+    if row is None and not whole:
+        return "unlisted", None
+    now = inbox_rules.classify_as(row)
+    if now == override["classify_as"]:
+        return "already_so", None
+    if now != override["was"]:
+        raise PlanRefusedError("plan_changed", changes=_OVERRIDE_CHANGED)
+    return "write", row
+
+
+async def _write_override(
+    graph: IntentGraph, claim: Claim, override: Mapping[str, Any], found: tuple[str, Any] | None
+) -> dict:
+    """One write: a PATCH of the sender's override when there is one (Graph refuses a
+    second POST for a sender, as the classic tool found), else a POST. Recorded as
+    ``created override`` with ``was`` (§12.12), which undo leaves by hand in 7b."""
+    index = len(claim.plan["ids"])
+    verdict, row = found or ("unlisted", None)
+    if verdict == "already_so":
+        return item_result_for(claim, index, "already_so")
+    if verdict != "write":
+        return item_result_for(claim, index, "failed", "overrides_unlisted")
+    snapshot = {
+        "address": override["address"],
+        "classify_as": override["classify_as"],
+        "was": override["was"],
+    }
+    try:
+        receipts.created("override", _PROBE_ID, snapshot=snapshot)
+    except ValueError:
+        return item_result_for(claim, index, "failed", "unrecordable")
+    if row is not None:
+        existing = _id_of(row)
+        if existing is None:
+            return item_result_for(claim, index, "failed", "override_unaddressable")
+        path, body = inbox_rules.override_path(existing), {"classifyAs": override["classify_as"]}
+        method = "PATCH"
+    else:
+        existing = None
+        path = inbox_rules.OVERRIDES
+        body = {
+            "classifyAs": override["classify_as"],
+            "senderEmailAddress": {"address": override["address"]},
+        }
+        method = "POST"
+
+    def after(reply: Mapping[str, Any]) -> list[dict]:
+        made = existing or _id_of(reply)
+        return [receipts.created("override", made, snapshot=snapshot)] if made else []
+
+    done, _ = await send_one(
+        claim, index, lambda: graph.write(method, path, body, ids=False), after=after
+    )
+    return done
+
+
+async def _write_rule(graph: IntentGraph, claim: Claim, rule: Mapping[str, Any]) -> dict:
+    """List the inbox rules (at most 10 pages), then one POST of the rule after every
+    one of them (§12.12):
+
+    - a listing that doesn't reach its end leaves it unwritten (``rules_unlisted``):
+      "highest + 1" can't be known;
+    - an enabled rule doing the same already is ``already_done``, nothing written;
+    - an earlier enabled rule that stops processing is named in
+      ``understood.rule_may_not_run``;
+    - the POST is sent again only after a 429; a 5xx or no answer is
+      ``unknown_outcome`` and never sent again.
+
+    Recorded as ``created rule`` with Graph's reply, in the plan's terms, as its
+    ``snapshot`` (the rule as sent when the reply can't be read so: undo then finds the
+    live rule unlike it and leaves it by hand), and a ``cannot_undo`` entry: a rule may
+    act on mail before it is undone."""
+    index = len(claim.plan["ids"])
+    planned = inbox_rules.planned(rule)
+    sent = {
+        "name": rule["name"],
+        "conditions": planned["conditions"],
+        "actions": planned["actions"],
+    }
+    try:
+        receipts.created("rule", _PROBE_ID, snapshot=sent)
+        inbox_rules.wire(rule, sequence=1)
+    except ValueError:
+        return item_result_for(claim, index, "failed", "unrecordable")
+    rows, whole = await inbox_rules.list_rules(graph)
+    if not whole:
+        return item_result_for(claim, index, "failed", "rules_unlisted")
+    if any(inbox_rules.same_rule(row, rule) for row in rows):
+        return item_result_for(claim, index, "already_done")
+    if stops := inbox_rules.stoppers(rows):
+        claim.notes["rule_may_not_run"] = inbox_rules.may_not_run(stops)
+    body = inbox_rules.wire(rule, sequence=inbox_rules.next_sequence(rows))
+
+    def after(reply: Mapping[str, Any]) -> list[dict]:
+        made = _id_of(reply)
+        if made is None:
+            return []
+        return [receipts.created("rule", made, snapshot=inbox_rules.snapshot_of(reply) or sent)]
+
+    def cannot(reply: Mapping[str, Any]) -> list[dict]:
+        return [receipts.cannot_undo("rule_acted", _id_of(reply))]
+
+    done, _ = await send_one(
+        claim,
+        index,
+        lambda: graph.write("POST", inbox_rules.RULES, body, ids=False),
+        after=after,
+        cannot=cannot,
+    )
+    return done
 
 
 @dataclass(frozen=True)
@@ -427,13 +644,16 @@ async def send_one(
     *,
     after: Callable[[Mapping[str, Any]], list[dict]],
     records: bool = True,
+    cannot: Callable[[Mapping[str, Any]], list[dict]] | None = None,
 ) -> tuple[dict, bool]:
-    """One write of one item, outside a ``$batch``: an event's create or change, and
-    undo's contact, event and task writes (§5.10 step 5). Marked in flight first; sent
-    once, and again only after a 429 (``IntentGraph.write``, ``delete``).
+    """One write of one item, outside a ``$batch``: an event's create or change, a rule
+    or an override, and undo's contact, event, task and rule writes (§5.10 step 5).
+    Marked in flight first; sent once, and again only after a 429
+    (``IntentGraph.write``, ``delete``).
 
-    - done: its receipt ops (``after(reply)``), or ``not_in_receipt`` when it should
-      have had one (``records``) and Graph's reply couldn't make it;
+    - done: its receipt ops (``after(reply)``) and ``cannot_undo`` entries
+      (``cannot(reply)``), or ``not_in_receipt`` when it should have had an op
+      (``records``) and Graph's reply couldn't make it;
     - a 404 is ``gone``; a 412 (``If-Match`` found it changed) is ``failed`` with
       ``changed_since``; any other 4xx is ``failed``, and a 401 or 403 stops the run;
     - a 5xx or no answer is ``unknown_outcome``: it may have happened, so it stays in
@@ -462,8 +682,17 @@ async def send_one(
         return item_result_for(
             claim, index, "unknown_outcome", "no_answer", type(error).__name__
         ), True
-    ops = after(reply if isinstance(reply, Mapping) else {})
-    claim.done(index, ops)
+    answer = reply if isinstance(reply, Mapping) else {}
+    try:
+        ops = after(answer)
+    except (TypeError, ValueError):
+        # Done in Graph whatever the receipt holds: never fail the call after a write.
+        ops = []
+    try:
+        entries = cannot(answer) if cannot is not None else []
+    except (TypeError, ValueError):
+        entries = []
+    claim.done(index, ops, entries)
     return item_result_for(
         claim, index, "done", None if ops or not records else "not_in_receipt"
     ), False
@@ -496,8 +725,10 @@ def _envelope(
     made: list[dict] | None,
     requests: int,
     replayed: bool,
+    notes: Mapping[str, str] | None = None,
 ) -> dict:
     understood = {"plan_id": plan_id, "type": kind, "skip": skip, "replayed": replayed}
+    understood.update(notes or {})
     env = build_envelope(
         tool=tool,
         outcome=outcome,
@@ -531,7 +762,7 @@ async def carry_out(
     deadline: plans.ActDeadline | None = None,
 ) -> dict:
     """§5.10: carry out the stored plan ``plan_id`` exactly as ``summary`` reads."""
-    if tool not in plans.BUILT_ACT_TOOLS:
+    if tool not in plans.ROUTE_OF_TOOL:
         raise ValueError(f"{tool} is not an act tool this version carries plans out with")
     plan_store = plan_store if plan_store is not None else STORE
     moment = now or _now()
@@ -553,23 +784,22 @@ async def carry_out(
         )
     claim = held
     try:
+        # The claim refused a plan this version can't carry out; checked again here,
+        # before the gates and any request, rather than trust one check (§12.8).
+        plans.check_built(claim.plan)
         gate(claim, config, tool)
         runner = RUNNERS.get(claim.plan["type"])
         if runner is None:
-            raise PlanRefusedError(
-                "plan_wrong_tool",
-                effect=plans._EFFECT[plans.route(claim.plan)],
-                tool=plans.ACT_TOOLS[plans.route(claim.plan)],
-            )
+            raise PlanRefusedError("plan_not_built", what=plans.not_built_what(claim.plan))
         spent = RequestBudget(plans.act_ceiling(claim.plan))
         async with IntentGraph(graph_client.credential, spent) as graph:
             try:
                 items = await runner(graph, claim, deadline or plans.ActDeadline())
             except BudgetExhausted:  # pragma: no cover - the ceiling covers every request
                 raise ValueError("The plan used up its request ceiling.") from None
-        ops = claim.ops()
+        ops, cannot = claim.ops(), claim.cannot()
         made = None
-        if ops:
+        if ops or cannot:
             made = receipts.build_receipts(
                 from_tool=tool,
                 run=claim.plan_id,
@@ -577,6 +807,7 @@ async def carry_out(
                 account=claim.plan["account"],
                 id_family=receipts.id_family_now(),
                 ops=ops,
+                cannot=cannot,
             )
         outcome = claim.finish(items, made)
         return _envelope(
@@ -590,6 +821,7 @@ async def carry_out(
             made=made,
             requests=spent.spent,
             replayed=False,
+            notes=claim.notes,
         )
     finally:
         claim.release()

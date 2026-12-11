@@ -1,8 +1,10 @@
-"""``outlook_tidy``: plan a cleanup of one folder (contracts §5.4 tidy, §4, §5.9, §12.6).
+"""``outlook_tidy``: plan a cleanup of one folder (contracts §5.4 tidy, §4, §5.9, §12.6,
+§12.12).
 
 A plan tool. It reads, builds a plan, stores it (``store.STORE``) and writes nothing
-to the mailbox. The person approves the plan's ``says`` lines, and
-``outlook_carry_out`` (``act.py``) carries out exactly the stored plan.
+to the mailbox. The person approves the plan's ``says`` lines, and the act tool its
+route names (``act.py``) carries out exactly the stored plan: ``outlook_carry_out``,
+or ``outlook_carry_out_far_reaching`` for a plan that keeps acting.
 
 **What a plan covers.** The **oldest 100** messages of one folder that match a
 selection, received ascending (§4.3, §5.9), each one:
@@ -23,17 +25,23 @@ Only mail received before the plan was made is selected (``as_of``). ``mark_read
 selects unread mail and ``mark_unread`` read mail unless told otherwise, and
 ``unflag`` flagged mail, so the count is what will change.
 
-**From now on.** A rule, or a Focused Inbox override (``from_now_on="other"``), keeps
-acting after the call, so such a plan routes ``far_reaching`` (§5.2), whose act tool a
-later version adds: the plan comes back for review only (``blocked``, "needs a later
-version") and is not stored.
+**From now on** (7b step 2, §12.12). A rule, or a Focused Inbox override
+(``from_now_on="other"``), keeps acting after the call, so such a plan routes
+``far_reaching`` (§5.2) and ``outlook_carry_out_far_reaching`` carries it out: the
+messages first, then the rule or override. Its first line is "From now on, without
+asking: …". A rule names addresses or domains, never both: Outlook runs a rule only on
+mail that meets every condition, so the two in one rule would match nothing. A rule
+that marks mail read or deletes it is still planned in full but comes back for review
+only (``blocked``, "needs a later version", ``plans.RULE_ACTIONS_NOT_BUILT``): it could
+answer read receipts from then on, and the live check that would clear it needs the
+owner's Outlook.com setting.
 
 **What the person reads** (``summarize``): at most 10 lines, from fixed templates.
-Every line of a plan that can be carried out holds to 62 columns (``says.PROMPT_WIDTH``,
-as schedule and undo), and a last check refuses one that doesn't. P-UI1 on Claude Code
-2.1.340 (2026-12-09): a line of 66 to 70 columns wraps onto a second row of an
+Every line holds to 62 columns (``says.PROMPT_WIDTH``, as schedule and undo), a rule's
+and an override's too, and a last check refuses a plan that doesn't. P-UI1 on Claude
+Code 2.1.340 (2026-12-09): a line of 66 to 70 columns wraps onto a second row of an
 80-column approval prompt, and tidy's longest summary at 70 hid its first line on
-80×24. A rule's lines (far-reaching, blocked until 7b step 2) are that step's.
+80×24.
 Folder paths and category names are the user's own words and may be
 right-to-left, so each sits in its line's «…» slot (``says.py``, review R2-2).
 Senders are addresses, which are ASCII. Nothing here is other people's text but the
@@ -286,9 +294,19 @@ def rule_name(plan: Mapping[str, Any]) -> str:
     return f"outlook-mcp tidy {made:%Y-%m-%d} {plan['plan_id'][:6]}"
 
 
+# Outlook runs a rule only on mail that meets every one of its conditions, so a rule
+# with both addresses and domains would match nothing (decided in 7b step 2).
+MIXED_RULE = (
+    "A rule takes addresses or domains, not both: Outlook runs a rule only on mail that "
+    "meets every condition, so one rule with both would match nothing. Make one plan for "
+    "the addresses and one for the domains."
+)
+
+
 def rule_for(plan: Mapping[str, Any]) -> dict:
     """The rule a ``from_now_on="rule"`` plan would create: its senders, and the action
-    it keeps doing to their new mail (§5.4). Refuses an action no rule can take."""
+    it keeps doing to their new mail (§5.4). Refuses an action no rule can take, and
+    addresses and domains in one rule."""
     selection, action, target = plan["selection"], plan["action"], plan["target"]
     conditions: dict[str, Any] = {}
     if selection["from"]:
@@ -297,6 +315,8 @@ def rule_for(plan: Mapping[str, Any]) -> dict:
         conditions["sender_contains"] = list(selection["from_domain"])
     if not conditions:
         raise ValueError("from_now_on needs sender: a rule acts on mail from named senders.")
+    if len(conditions) > 1:
+        raise ValueError(MIXED_RULE)
     if action in ("archive", "move"):
         actions: dict[str, Any] = {"move_to_folder": target["folder_id"]}
     elif action == "delete":
@@ -616,33 +636,43 @@ def _sender_lines(plan: Mapping[str, Any], room: int) -> list[str]:
     return lines
 
 
+# What a rule keeps doing, after "From now on, without asking: " (7b step 2, §12.12):
+# each within 62 columns at "10 senders", the most a rule names (a category's "new" and
+# mark-read's word order are what make them fit). A delete opens its own line.
+_RULE_FIRST = {
+    "archive": "archive new mail from {who}",
+    "move": "move new mail from {who}",
+    "categorize": "categorize mail from {who}",
+    "mark_read": "mark mail from {who} as read",
+}
+# §12.12: the override's first line, reworded to fit 62 (60 columns).
+OVERRIDE_FIRST = f"{FROM_NOW_ON}one sender's mail goes to Other"
+
+
 def _from_now_on_lines(plan: Mapping[str, Any]) -> list[str]:
     later = plan["from_now_on"]
     if later is None:
         return []
     if "override" in later:
-        return [
-            f"{FROM_NOW_ON}new mail from one sender goes to Other",
-            f"That sender: {later['override']['address']}",
-        ]
+        return [OVERRIDE_FIRST, f"That sender: {later['override']['address']}"]
     rule, action, target = later["rule"], plan["action"], plan["target"]
     senders = [*rule["conditions"].get("from_addresses", [])]
-    senders += rule["conditions"].get("sender_contains", [])
+    # A domain is shown as the rule writes it, `@` + the domain (§12.12).
+    senders += ["@" + d for d in rule["conditions"].get("sender_contains", [])]
     who = "1 sender" if len(senders) == 1 else f"{len(senders)} senders"
     if action == "delete":
         lines = [f"From now on, without asking, DELETE new mail from {who}"]
         lines.append("The rule moves it to Deleted Items")
     else:
-        lines = [f"{FROM_NOW_ON}{_RULE_VERBS[action]} new mail from {who}"]
+        lines = [FROM_NOW_ON + _RULE_FIRST[action].format(who=who)]
         if action in ("archive", "move"):
             before = "The rule moves it to "
             lines.append(
                 slot_line(before, _path(target["folder_path"], before), width=PROMPT_WIDTH)
             )
         elif action == "categorize":
-            # A rule is far-reaching and blocked in 1.36: its lines are 7b step 2's, and
-            # this one keeps the width that shows a 35-column category whole.
-            lines.append(slot_line("The rule adds the category ", target["category"]))
+            # 21 columns before the slot leave room for the 35 a category may have.
+            lines.append(slot_line("The rule's category: ", target["category"], width=PROMPT_WIDTH))
         else:
             lines.append("The rule marks it read")
     packed, rest = _packed(("Rule senders: ", "More rule senders: "), senders)
@@ -666,10 +696,11 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
     if room < 2:
         raise ValueError("this plan's summary would pass 10 lines")
     lines = [*head, *_sender_lines(plan, room)]
-    # The last check (review of #312, N4): a plan that can be carried out never shows a
-    # line its approval prompt would wrap. A template that grows past 62 refuses the plan
+    # The last check (review of #312, N4; a rule's and an override's lines too from 7b
+    # step 2): a plan never shows a line its approval prompt would wrap. A line that
+    # grows past 62 (an override's sender too long for its line, say) refuses the plan
     # rather than push line 1 off an 80x24 screen.
-    if plan["from_now_on"] is None and any(display_width(x) > PROMPT_WIDTH for x in lines):
+    if any(display_width(x) > PROMPT_WIDTH for x in lines):
         raise ValueError(
             f"A line of this plan's summary is wider than the {PROMPT_WIDTH} columns an "
             "approval shows, so nothing was planned."
@@ -1207,6 +1238,8 @@ async def plan_tidy(
     )
     if from_now_on == "rule" and not (selection["from"] or selection["from_domain"]):
         raise ValueError('from_now_on="rule" needs sender: a rule acts on named senders.')
+    if from_now_on == "rule" and selection["from"] and selection["from_domain"]:
+        raise ValueError(MIXED_RULE)
     if from_now_on == "rule" and action not in (*_RULE_VERBS, "delete"):
         raise ValueError(f"A rule can't keep doing {action}. Leave from_now_on out.")
     if from_now_on == "other":
@@ -1301,8 +1334,13 @@ async def plan_tidy(
     else:
         preview = _preview(plan_store.issue(plan))
         plan_id, outcome = plan["plan_id"], "planned"
-        # A stored plan routes `mailbox` in this version: a far-reaching one is blocked.
-        offers = [suggestion("carry_out", "outlook_carry_out", {"plan_id": plan_id})]
+        # The act tool the plan's route names (§1.7): the far-reaching one for a rule or
+        # an override (7b step 2). Each named as written, so the hint scan reads it.
+        if plan["route"] == plans.FAR_REACHING:
+            offer = suggestion("carry_out", "outlook_carry_out_far_reaching", {"plan_id": plan_id})
+        else:
+            offer = suggestion("carry_out", "outlook_carry_out", {"plan_id": plan_id})
+        offers = [offer]
     env = build_envelope(
         tool=TOOL,
         outcome=outcome,

@@ -115,6 +115,8 @@ class _Entry:
     units: list[str]
     state: str = ISSUED
     ops: list[dict] = field(default_factory=list, repr=False)
+    # `cannot_undo` entries (§6.1) the runs recorded: a rule's "may already have acted".
+    cannot: list[dict] = field(default_factory=list, repr=False)
     finished_at: datetime | None = None
     outcome: str | None = None
     results: list[dict] | None = field(default=None, repr=False)
@@ -283,12 +285,14 @@ class PlanStore:
         """Store a plan a plan tool built; return the preview: exactly what was stored.
 
         The plan is checked in full first (``plans.validate_plan``): a blocked plan, or
-        one that breaks any rule, is never stored.
+        one that breaks any rule, is never stored; nor is one this version can't carry
+        out on its route (``plan_not_built``, §12.8).
         """
         with self._lock:
             now = self._clock()
             self._prune(now)
             plans.validate_plan(plan)
+            plans.check_built(plan)
             plan_id = plan["plan_id"]
             if plan_id in self._entries or plan_id in self._tombstones:
                 raise ValueError("this plan_id was already issued")
@@ -380,6 +384,9 @@ class PlanStore:
             partly = entry.state == PARTLY
             if not isinstance(account, str) or account.strip().casefold() != plan["account"]:
                 raise PlanRefusedError("plan_account", partly=partly)
+            # Before anything reads the plan by its type: one this version can't carry
+            # out, an unknown type included, is refused, however it got here (§12.8).
+            plans.check_built(plan)
             says = plans.summarize(plan)
             if says != plan["says"]:
                 # The server can no longer reproduce what the person was shown.
@@ -403,7 +410,8 @@ class PlanStore:
             except PlanRefusedError as refusal:
                 # Say that part of a partly-run plan was already carried out.
                 raise refusal.again(partly=partly) from None
-            skipped = plans.parse_skip(skip, len(entry.units))
+            lasting = plans.skippable(plan) < len(entry.units)
+            skipped = plans.parse_skip(skip, plans.skippable(plan), lasting=lasting)
             needs = plans.needs(plan)
             prior, entry.state = entry.state, RUNNING
             return Claim(
@@ -442,6 +450,9 @@ class Claim:
         self._open = True
         self._wrote = False
         self._finished = False
+        # What a run tells the agent beyond its items (a rule that may never run, say):
+        # server words, added to the answer's `understood`; never stored.
+        self.notes: dict[str, str] = {}
 
     @property
     def plan_id(self) -> str:
@@ -493,20 +504,36 @@ class Claim:
         """A call that failed definitely (a 4xx): the item may be tried again."""
         self._set(index, PENDING, (PENDING, IN_FLIGHT))
 
-    def done(self, index: int, ops: Iterable[Mapping[str, Any]] = ()) -> None:
-        """Mark an item done and record the receipt ops it produced (expanded)."""
+    def done(
+        self,
+        index: int,
+        ops: Iterable[Mapping[str, Any]] = (),
+        cannot: Iterable[Mapping[str, Any]] = (),
+    ) -> None:
+        """Mark an item done and record the receipt ops it produced (expanded), and any
+        ``cannot_undo`` entries (§6.1) for what no op can reverse."""
         recorded = [dict(op) for op in ops]
         for op in recorded:
             receipts.check_op(op)
+        entries = [dict(entry) for entry in cannot]
+        for entry in entries:
+            if set(entry) != {"what", "ref"} or entry["what"] not in receipts.CANNOT_UNDO.values():
+                raise ValueError("a cannot_undo entry is one of the server's fixed texts")
         self._set(index, DONE, (PENDING, IN_FLIGHT))
         with self._store._lock:
             self._entry.ops.extend(recorded)
+            self._entry.cannot.extend(entries)
             self._wrote = True
 
     def ops(self) -> list[dict]:
         """Every op recorded for this plan, across runs, in the order done (§5.5)."""
         with self._store._lock:
             return json.loads(json.dumps(self._entry.ops))
+
+    def cannot(self) -> list[dict]:
+        """Every ``cannot_undo`` entry recorded for this plan, across runs."""
+        with self._store._lock:
+            return json.loads(json.dumps(self._entry.cannot))
 
     def finish(self, results: list[dict], made: list[dict] | None) -> str:
         """Record the run's ``ItemResult``s and receipts; return the outcome.

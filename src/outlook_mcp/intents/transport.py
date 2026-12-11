@@ -277,11 +277,14 @@ class IntentGraph:
 
     async def delete(self, path: str, *, if_match: str | None = None) -> None:
         """One counted DELETE: undo's hard delete of an event, contact or To Do task the
-        server created (contracts §6.2), and nothing else (a message is only ever moved
-        to Deleted Items, the house rule). Sent once, and again only after a 429, as
-        ``write`` is; ``if_match`` is the etag the item must still have."""
+        server created (contracts §6.2), or of an inbox rule tidy made (7b step 2,
+        §12.12), and nothing else (a message is only ever moved to Deleted Items, the
+        house rule). Sent once, and again only after a 429, as ``write`` is;
+        ``if_match`` is the etag the item must still have (a rule has none)."""
         if not _DELETE_URL.fullmatch(path):
-            raise ValueError("IntentGraph.delete removes only an event, a contact or a task")
+            raise ValueError(
+                "IntentGraph.delete removes only an event, a contact, a task or an inbox rule"
+            )
         self.budget.spend(1)
         await self._send(
             "DELETE",
@@ -516,7 +519,10 @@ _WRITE_BACKOFF = 2.0
 _sleep = asyncio.sleep
 _MOVE_URL = re.compile(r"/me/messages/[^/?#]+/move")
 _PATCH_URL = re.compile(r"/me/messages/[^/?#]+")
-_DELETE_URL = re.compile(r"/me/(?:events|contacts)/[^/?#]+|/me/todo/lists/[^/?#]+/tasks/[^/?#]+")
+_DELETE_URL = re.compile(
+    r"/me/(?:events|contacts)/[^/?#]+|/me/todo/lists/[^/?#]+/tasks/[^/?#]+"
+    r"|/me/mailFolders/inbox/messageRules/[^/?#]+"
+)
 _SEND_URL = re.compile(r"/me/messages/[^/?#]+/send")
 _NO_ANSWER = {
     "status": 0,

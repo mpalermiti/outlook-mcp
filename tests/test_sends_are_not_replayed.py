@@ -158,6 +158,12 @@ NOT_EXERCISED: dict[str, str] = {
         "raw path, not the SDK: tests/test_intent_send.py holds that a 5xx or no answer "
         "is never sent again and says the message may have gone, and that a 429 is"
     ),
+    # The act tool for plans that reach people or keep acting (7b step 2): its writes go
+    # through the counted raw path too, and in this version none of them sends mail.
+    "outlook_carry_out_far_reaching": (
+        "raw path, not the SDK: tests/test_intent_carry_out_far_reaching.py holds that a "
+        "5xx on a rule's POST is unknown_outcome and never sent again, on a rerun too"
+    ),
 }
 
 # (tool, path the write is sent to, the call, answers it needs first, where to check)

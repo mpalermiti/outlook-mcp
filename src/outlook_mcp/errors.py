@@ -466,6 +466,16 @@ _PLAN_REFUSALS: dict[str, tuple[str, str | None]] = {
         "This plan failed the server's integrity check and was discarded. Nothing was done.",
         "Make the plan again.",
     ),
+    # 7b step 0 (§11.1, §12.8): the far-reaching tool's settings gate, and the check
+    # each act tool makes that this version can carry the plan out on its route.
+    "plan_needs_setting": (
+        "Carrying out this plan needs the {setting} setting, which is off. Nothing was done.",
+        LEAVE_SETTINGS_TO_THE_USER,
+    ),
+    "plan_not_built": (
+        "This version can't carry out {what}. Nothing was done.",
+        "It needs a later version of the server.",
+    ),
 }
 PLAN_REFUSAL_CODES = frozenset(_PLAN_REFUSALS)
 # A refusal of a plan an earlier call carried out in part must not say nothing was done.
