@@ -135,7 +135,12 @@ outlook-mcp is designed with security in mind:
   call. Plans wait in the server's memory (at most 64, 15 minutes each), sealed with a key that
   exists only in the running process, and are never written to disk or logged. The four tools
   that write once stay in the user's own mailbox, and `read_only` and each write's category
-  are checked before any request.
+  are checked before any request. Each plan is approved on its own, and the approval prompt
+  shows its whole summary (at most 8 lines, so it fits an 80x24 terminal). Claude Code 2.1.346
+  offers "Yes, and don't ask again for this tool in this project" at `outlook_carry_out`'s
+  approval prompt (2.1.340 offered only Yes and No there). Choosing it lets every later
+  plan in that project be carried out without a prompt, which removes the per-plan approval
+  this design relies on; leave it unchosen. The server can't take the option away.
 - **Input validation:** All Graph IDs, emails, dates, KQL queries, folder names and event keys are validated before use
 - **Atomic writes:** Config files are written atomically to prevent corruption
 - **Symlink rejection:** Config loader refuses symlinked files
