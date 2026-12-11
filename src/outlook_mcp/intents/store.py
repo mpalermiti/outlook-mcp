@@ -458,6 +458,12 @@ class Claim:
     def plan_id(self) -> str:
         return self._entry.plan_id
 
+    @property
+    def partly(self) -> bool:
+        """Whether an earlier call carried out part of this plan: a refusal of this call
+        must not say nothing was done (§11.1)."""
+        return self._prior == PARTLY
+
     def __enter__(self) -> Claim:
         return self
 

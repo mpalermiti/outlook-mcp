@@ -47,6 +47,7 @@ from urllib.parse import quote
 import httpx
 
 from outlook_mcp.errors import (
+    RULE_LIST_DENIED,
     AuthRequiredError,
     GraphAPIError,
     PlanRefusedError,
@@ -297,7 +298,12 @@ async def run_tidy(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
     What reaches no one goes first: the messages. The rule or override is written last,
     and only when no message of this run was left unattempted (a deadline, a run stopped
     by a 401 or 403, a listing that didn't reach its end): a lasting change never goes
-    ahead of a one-time one that didn't happen (§12.8)."""
+    ahead of a one-time one that didn't happen (§12.8).
+
+    Before any write, what would refuse the whole plan is read: the target folder, an
+    override as it is now, and the inbox rules' first page (a mailbox that refuses its
+    rules listing refuses the plan with nothing written: review of 9c575ca, B1). A rule
+    or override an earlier run left in flight is looked for, never written again (S2)."""
     plan = claim.plan
     ids: list[str] = plan["ids"]
     count = len(ids)
@@ -308,8 +314,9 @@ async def run_tidy(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
     def result(index: int, status: str, code: str | None = None, message: str | None = None):
         results[index] = item_result_for(claim, index, status, code, message)
 
-    for index, earlier in claim.earlier().items():
-        result(index, earlier)
+    earlier = claim.earlier()
+    for index, status in earlier.items():
+        result(index, status)
     for index in claim.skip:
         if index not in results:
             result(index, "skipped_by_request")
@@ -325,6 +332,8 @@ async def run_tidy(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
             # Read before any write: an override the person changed since the plan
             # refuses the whole plan, with nothing written (§12.12).
             override = await _override_now(graph, lasting["override"])
+        if last and "rule" in lasting:
+            await _rules_readable(graph)
         # Live state can't widen a tidy plan's route, but the check runs for every type.
         claim.check_live_route({})
         if messages:
@@ -341,6 +350,9 @@ async def run_tidy(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
                 results[count] = await _write_rule(graph, claim, lasting["rule"])
             else:
                 results[count] = await _write_override(graph, claim, lasting["override"], override)
+    if lasting is not None and earlier.get(count) == "unknown_outcome":
+        # In flight when an earlier run ended: looked for, never written again.
+        results[count] = await _look_for_lasting(graph, claim, lasting)
     return [results[index] for index in range(plans.item_count(plan))]
 
 
@@ -393,6 +405,16 @@ _OVERRIDE_CHANGED = "the Focused Inbox override for this sender changed since th
 # Any id: a receipt op is built from the plan before the write, so a write never goes
 # out without one; the id Graph gives replaces this one after.
 _PROBE_ID = "AQAAAProbe="
+# What an item whose outcome stays unknown says, naming the rule by the server's own
+# name so the person can find it (review of 9c575ca, S2).
+_RULE_UNKNOWN = (
+    "Graph didn't say whether the rule «{name}» was made. Look for it in Outlook's inbox "
+    "rules; it was not sent again."
+)
+_OVERRIDE_UNKNOWN = (
+    "Graph didn't say whether this sender's Focused Inbox setting was changed; it was not "
+    "sent again."
+)
 
 
 def _id_of(reply: Mapping[str, Any]) -> str | None:
@@ -400,6 +422,50 @@ def _id_of(reply: Mapping[str, Any]) -> str | None:
         return shapes.check_id(reply.get("id"))
     except ValueError:
         return None
+
+
+async def _rules_readable(graph: IntentGraph) -> None:
+    """The inbox rules' first page, read before any write (review of 9c575ca, B1): some
+    personal mailboxes refuse every rules listing (``errors.RULE_LIST_DENIED``), and the
+    rule can't be placed after the others without it. A refusal here raises with nothing
+    written; a 403 says why in ``RULE_LIST_DENIED``'s words."""
+    try:
+        await graph.get(inbox_rules.RULES, ids=False)
+    except GraphAPIError as error:
+        if error.status_code == 403:
+            error.action = RULE_LIST_DENIED
+        raise
+
+
+async def _rules_listed(graph: IntentGraph) -> tuple[list[dict], bool, str | None]:
+    """The rules listing after a write: never raises (§5.10 step 7). The rows, whether the
+    listing reached its end, and, when it failed, a code saying why."""
+    try:
+        rows, whole = await inbox_rules.list_rules(graph)
+    except GraphAPIError as error:
+        return [], False, "rules_unreadable_403" if error.status_code == 403 else "rules_unreadable"
+    except (httpx.HTTPError, ValueError):
+        return [], False, "rules_unreadable"
+    return rows, whole, None
+
+
+def _rule_ops(rule: Mapping[str, Any], reply: Mapping[str, Any]) -> list[dict]:
+    """``created rule`` from Graph's reply (or the row found), its snapshot the rule as
+    Graph holds it; the rule as sent when the reply can't be read that way, or the
+    receipt refuses what Graph gave (review N6). Empty when it names no id."""
+    made = _id_of(reply)
+    if made is None:
+        return []
+    sent = inbox_rules.as_sent(rule)
+    snapshot = inbox_rules.snapshot_of(reply) or sent
+    try:
+        return [receipts.created("rule", made, snapshot=snapshot)]
+    except ValueError:
+        return [receipts.created("rule", made, snapshot=sent)]
+
+
+def _rule_cannot(reply: Mapping[str, Any]) -> list[dict]:
+    return [receipts.cannot_undo("rule_acted", _id_of(reply))]
 
 
 async def _override_now(graph: IntentGraph, override: Mapping[str, Any]) -> tuple[str, Any]:
@@ -418,6 +484,14 @@ async def _override_now(graph: IntentGraph, override: Mapping[str, Any]) -> tupl
     return "write", row
 
 
+def _override_snapshot(override: Mapping[str, Any]) -> dict:
+    return {
+        "address": override["address"],
+        "classify_as": override["classify_as"],
+        "was": override["was"],
+    }
+
+
 async def _write_override(
     graph: IntentGraph, claim: Claim, override: Mapping[str, Any], found: tuple[str, Any] | None
 ) -> dict:
@@ -430,11 +504,7 @@ async def _write_override(
         return item_result_for(claim, index, "already_so")
     if verdict != "write":
         return item_result_for(claim, index, "failed", "overrides_unlisted")
-    snapshot = {
-        "address": override["address"],
-        "classify_as": override["classify_as"],
-        "was": override["was"],
-    }
+    snapshot = _override_snapshot(override)
     try:
         receipts.created("override", _PROBE_ID, snapshot=snapshot)
     except ValueError:
@@ -461,63 +531,109 @@ async def _write_override(
     done, _ = await send_one(
         claim, index, lambda: graph.write(method, path, body, ids=False), after=after
     )
+    if done["status"] == "gone":
+        # The override was removed between the read and the PATCH: not set, so not
+        # finished (review N7). The unit is pending again; a rerun reads it afresh.
+        return item_result_for(claim, index, "failed", "override_gone")
+    if done["status"] == "unknown_outcome":
+        return item_result_for(claim, index, "unknown_outcome", done["code"], _OVERRIDE_UNKNOWN)
     return done
 
 
 async def _write_rule(graph: IntentGraph, claim: Claim, rule: Mapping[str, Any]) -> dict:
-    """List the inbox rules (at most 10 pages), then one POST of the rule after every
-    one of them (§12.12):
+    """List the inbox rules (at most 10 pages), then one POST of the rule asked to go
+    after every one of them (§12.12):
 
-    - a listing that doesn't reach its end leaves it unwritten (``rules_unlisted``):
-      "highest + 1" can't be known;
+    - a listing that fails or doesn't reach its end leaves it unwritten
+      (``rules_unreadable``, ``rules_unlisted``) and returns, never raises: messages
+      may already have moved (review of 9c575ca, B1);
     - an enabled rule doing the same already is ``already_done``, nothing written;
-    - an earlier enabled rule that stops processing is named in
+    - an earlier enabled rule that may stop the rest is named in
       ``understood.rule_may_not_run``;
-    - the POST is sent again only after a 429; a 5xx or no answer is
-      ``unknown_outcome`` and never sent again.
+    - the POST is sent again only after a 429; a 5xx or no answer is looked for at once
+      by its name and contents, and recorded when found (S2); never sent again;
+    - Graph's reply is held to what was approved and to where it was asked to go, and a
+      difference is said in ``understood.rule_stored_unlike_approved`` (S3).
 
     Recorded as ``created rule`` with Graph's reply, in the plan's terms, as its
-    ``snapshot`` (the rule as sent when the reply can't be read so: undo then finds the
-    live rule unlike it and leaves it by hand), and a ``cannot_undo`` entry: a rule may
-    act on mail before it is undone."""
+    ``snapshot``, and a ``cannot_undo`` entry: a rule may act on mail before it is
+    undone."""
     index = len(claim.plan["ids"])
-    planned = inbox_rules.planned(rule)
-    sent = {
-        "name": rule["name"],
-        "conditions": planned["conditions"],
-        "actions": planned["actions"],
-    }
     try:
-        receipts.created("rule", _PROBE_ID, snapshot=sent)
+        receipts.created("rule", _PROBE_ID, snapshot=inbox_rules.as_sent(rule))
         inbox_rules.wire(rule, sequence=1)
     except ValueError:
         return item_result_for(claim, index, "failed", "unrecordable")
-    rows, whole = await inbox_rules.list_rules(graph)
+    rows, whole, failure = await _rules_listed(graph)
+    if failure is not None:
+        why = "refused to list" if failure.endswith("403") else "couldn't list"
+        message = f"Graph {why} the inbox rules, so the rule was not written."
+        return item_result_for(claim, index, "failed", "rules_unreadable", message)
     if not whole:
         return item_result_for(claim, index, "failed", "rules_unlisted")
     if any(inbox_rules.same_rule(row, rule) for row in rows):
         return item_result_for(claim, index, "already_done")
     if stops := inbox_rules.stoppers(rows):
         claim.notes["rule_may_not_run"] = inbox_rules.may_not_run(stops)
-    body = inbox_rules.wire(rule, sequence=inbox_rules.next_sequence(rows))
+    sequence = inbox_rules.next_sequence(rows)
+    body = inbox_rules.wire(rule, sequence=sequence)
 
     def after(reply: Mapping[str, Any]) -> list[dict]:
-        made = _id_of(reply)
-        if made is None:
-            return []
-        return [receipts.created("rule", made, snapshot=inbox_rules.snapshot_of(reply) or sent)]
-
-    def cannot(reply: Mapping[str, Any]) -> list[dict]:
-        return [receipts.cannot_undo("rule_acted", _id_of(reply))]
+        if parts := inbox_rules.differences(reply, rule, sequence=sequence):
+            claim.notes["rule_stored_unlike_approved"] = inbox_rules.stored_unlike(parts)
+        return _rule_ops(rule, reply)
 
     done, _ = await send_one(
         claim,
         index,
         lambda: graph.write("POST", inbox_rules.RULES, body, ids=False),
         after=after,
-        cannot=cannot,
+        cannot=_rule_cannot,
     )
+    if done["status"] == "unknown_outcome":
+        return await _look_for_rule(graph, claim, rule, done["code"])
     return done
+
+
+async def _look_for_rule(
+    graph: IntentGraph, claim: Claim, rule: Mapping[str, Any], code: str | None
+) -> dict:
+    """A rule whose POST outcome is unknown, looked for by the server's own name and the
+    same contents (§12.12; review of 9c575ca, S2). Found: recorded as made, with its
+    snapshot and ``cannot_undo`` entry, so undo can delete it. Not found, or the listing
+    unreadable: still ``unknown_outcome``, in flight, never sent again, naming the rule."""
+    index = len(claim.plan["ids"])
+    rows, _, _ = await _rules_listed(graph)
+    for row in rows:
+        if row.get("displayName") == rule["name"] and inbox_rules.same_rule(row, rule):
+            claim.done(index, _rule_ops(rule, row), _rule_cannot(row))
+            return item_result_for(claim, index, "done", "found_after_unknown_outcome")
+    message = _RULE_UNKNOWN.format(name=rule["name"])
+    return item_result_for(claim, index, "unknown_outcome", code or "no_answer", message)
+
+
+async def _look_for_override(graph: IntentGraph, claim: Claim, override: Mapping[str, Any]) -> dict:
+    """An override whose write's outcome is unknown, read again: as planned now, it is
+    recorded as set; anything else stays ``unknown_outcome`` and is never sent again."""
+    index = len(claim.plan["ids"])
+    try:
+        row, _ = await inbox_rules.read_override(graph, override["address"])
+    except (GraphAPIError, httpx.HTTPError, ValueError):
+        row = None
+    made = _id_of(row) if isinstance(row, Mapping) else None
+    if made is not None and inbox_rules.classify_as(row) == override["classify_as"]:
+        op = receipts.created("override", made, snapshot=_override_snapshot(override))
+        claim.done(index, [op])
+        return item_result_for(claim, index, "done", "found_after_unknown_outcome")
+    return item_result_for(claim, index, "unknown_outcome", "no_answer", _OVERRIDE_UNKNOWN)
+
+
+async def _look_for_lasting(graph: IntentGraph, claim: Claim, lasting: Mapping[str, Any]) -> dict:
+    """A rerun's rule or override that an earlier run left in flight (§5.6): looked for,
+    never written again (review of 9c575ca, S2)."""
+    if "rule" in lasting:
+        return await _look_for_rule(graph, claim, lasting["rule"], None)
+    return await _look_for_override(graph, claim, lasting["override"])
 
 
 @dataclass(frozen=True)
@@ -627,11 +743,21 @@ async def send_batches(
     return stopped
 
 
+def _safe_code(code: object) -> str | None:
+    """A code fit for an ``ItemResult``: plain printable ASCII, at most 120 characters.
+    Graph's error code goes through here on every path, so a code ``check_plain`` would
+    refuse can never raise after a write (review of 9c575ca, B1)."""
+    if not isinstance(code, str) or not code:
+        return None
+    code = code[:120]
+    return code if code.isascii() and code.isprintable() else None
+
+
 def item_result_for(
     claim: Claim, index: int, status: str, code: str | None = None, message: str | None = None
 ) -> dict:
     """An ``ItemResult`` for the plan's item ``index`` (from 0), numbered from 1."""
-    safe_code = code[:120] if code else None
+    safe_code = _safe_code(code)
     return item_result(
         index + 1, plans.item_ref(claim.plan, index), status, code=safe_code, message=message
     )
@@ -784,19 +910,25 @@ async def carry_out(
         )
     claim = held
     try:
-        # The claim refused a plan this version can't carry out; checked again here,
-        # before the gates and any request, rather than trust one check (§12.8).
-        plans.check_built(claim.plan)
-        gate(claim, config, tool)
-        runner = RUNNERS.get(claim.plan["type"])
-        if runner is None:
-            raise PlanRefusedError("plan_not_built", what=plans.not_built_what(claim.plan))
-        spent = RequestBudget(plans.act_ceiling(claim.plan))
-        async with IntentGraph(graph_client.credential, spent) as graph:
-            try:
-                items = await runner(graph, claim, deadline or plans.ActDeadline())
-            except BudgetExhausted:  # pragma: no cover - the ceiling covers every request
-                raise ValueError("The plan used up its request ceiling.") from None
+        try:
+            # The claim refused a plan this version can't carry out; checked again here,
+            # before the gates and any request, rather than trust one check (§12.8).
+            plans.check_built(claim.plan)
+            gate(claim, config, tool)
+            runner = RUNNERS.get(claim.plan["type"])
+            if runner is None:
+                raise PlanRefusedError("plan_not_built", what=plans.not_built_what(claim.plan))
+            spent = RequestBudget(plans.act_ceiling(claim.plan))
+            async with IntentGraph(graph_client.credential, spent) as graph:
+                try:
+                    items = await runner(graph, claim, deadline or plans.ActDeadline())
+                except BudgetExhausted:  # pragma: no cover - the ceiling covers every request
+                    raise ValueError("The plan used up its request ceiling.") from None
+        except PlanRefusedError as refusal:
+            # A refusal of a plan an earlier call carried out in part never says nothing
+            # was done (§11.1; review of 9c575ca, N8): reruns are routine for far-reaching
+            # plans, whose rule waits for every message.
+            raise refusal.again(partly=claim.partly) from None
         ops, cannot = claim.ops(), claim.cannot()
         made = None
         if ops or cannot:

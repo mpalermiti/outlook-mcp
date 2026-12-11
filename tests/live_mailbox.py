@@ -25,7 +25,10 @@ Guarded on its own, whatever the caller asks:
 * It deletes only items that carry a live-test marker (``tests/live_guard.MARKERS``),
   and never a meeting that has attendees: deleting one sends a cancellation, or
   answers the organizer. A contact is purged only after a fresh read of it shows a
-  marker: a purge can't be undone.
+  marker: a purge can't be undone. An inbox rule or Focused Inbox override, which has
+  no subject, is removed only when it is for ``live_guard.LIVE_RULE_SENDER`` (a rule
+  also carrying tidy's own name and no other condition): ``is_test_rule``,
+  ``is_test_override``.
 * It sends only with ``--allow-send``: ``reply`` and ``accept``, once each, and only
   to the other test account. The calling test counts that send against its run's
   budget before it starts this process.
@@ -847,6 +850,71 @@ def cmd_accept(box: Mailbox, args) -> dict:
     return {"accepted": True}
 
 
+# ── Inbox rules and Focused Inbox overrides the live tests made (7b step 2) ──
+#
+# Neither has a subject to mark. A test's rule is named as tidy names its rules
+# ("outlook-mcp tidy <date> <id>") and matches mail from one sender only, the made-up
+# `live_guard.LIVE_RULE_SENDER`; a test's override is for that sender. Both must hold
+# before anything is listed or removed: a rule tidy made for the owner never names that
+# sender, and a rule anyone else made never carries tidy's name.
+
+RULES = "/me/mailFolders/inbox/messageRules"
+OVERRIDES = "/me/inferenceClassification/overrides"
+
+
+def _blank(value) -> bool:
+    return value is None or value is False or value == [] or value == {} or value == ""
+
+
+def is_test_rule(rule: dict) -> bool:
+    """Whether an inbox rule is one a live test made: tidy's name, and its only condition
+    mail from `LIVE_RULE_SENDER`, exactly."""
+    from outlook_mcp.intents.shapes import RULE_NAME_RE
+    from tests.live_guard import LIVE_RULE_SENDER
+
+    if not isinstance(rule, dict) or not RULE_NAME_RE.fullmatch(str(rule.get("displayName"))):
+        return False
+    conditions = rule.get("conditions")
+    if not isinstance(conditions, dict):
+        return False
+    set_ = {k: v for k, v in conditions.items() if not k.startswith("@odata.") and not _blank(v)}
+    if set(set_) != {"fromAddresses"} or not isinstance(set_["fromAddresses"], list):
+        return False
+    addresses = [
+        ((entry.get("emailAddress") or {}).get("address") or "").strip().casefold()
+        for entry in set_["fromAddresses"]
+        if isinstance(entry, dict)
+    ]
+    return addresses == [LIVE_RULE_SENDER]
+
+
+def is_test_override(override: dict) -> bool:
+    """Whether a Focused Inbox override is one a live test made: for `LIVE_RULE_SENDER`."""
+    from tests.live_guard import LIVE_RULE_SENDER
+
+    sender = override.get("senderEmailAddress") if isinstance(override, dict) else None
+    address = (sender or {}).get("address") if isinstance(sender, dict) else None
+    return (address or "").strip().casefold() == LIVE_RULE_SENDER
+
+
+def _test_rules(box: Mailbox) -> tuple[list[dict], str | None]:
+    """The live tests' rules on this account, and why they couldn't be listed (a mailbox
+    that refuses its rules listing, as some personal ones do, has none of ours)."""
+    try:
+        return [r for r in box.get_all(RULES, pages=10) if is_test_rule(r)], None
+    except Exception as error:  # noqa: BLE001 - reported, never guessed past
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        return [], f"inbox rules not listed ({status or type(error).__name__})"
+
+
+def _test_overrides(box: Mailbox) -> tuple[list[dict], str | None]:
+    try:
+        return [o for o in box.get_all(OVERRIDES, pages=10) if is_test_override(o)], None
+    except Exception as error:  # noqa: BLE001 - reported, never guessed past
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        return [], f"Focused Inbox overrides not listed ({status or type(error).__name__})"
+
+
 def cmd_leftovers(box: Mailbox, args) -> dict:
     """Every item on this account that still carries a live-test marker. Read-only."""
     from tests.live_guard import MARKERS
@@ -873,6 +941,12 @@ def cmd_leftovers(box: Mailbox, args) -> dict:
         # The mail folders a live_write test made (tidy's), at the top or in Deleted Items.
         "mail_folders": [f.get("displayName") for f in _marked_folders(box, marked)],
     }
+    rules, rules_note = _test_rules(box)
+    overrides, overrides_note = _test_overrides(box)
+    # A rule's name is the server's own; an override is named by what it is, never by
+    # an address.
+    found["inbox_rules"] = [r.get("displayName") for r in rules]
+    found["overrides"] = ["the live tests' sender, sorted by Focused Inbox" for _ in overrides]
     for cal in box.get_all("/me/calendars", {"$select": "id,name"}):
         if marked(cal.get("name")):
             found["calendars"].append(cal.get("name"))
@@ -891,7 +965,8 @@ def cmd_leftovers(box: Mailbox, args) -> dict:
             for t in box.get_all(f"/me/todo/lists/{todo_list['id']}/tasks", {"$top": "100"})
             if marked(t.get("title"))
         ]
-    return {"leftovers": found, "total": sum(len(v) for v in found.values())}
+    notes = [n for n in (rules_note, overrides_note) if n]
+    return {"leftovers": found, "total": sum(len(v) for v in found.values()), "notes": notes}
 
 
 def _contact_name(contact: dict) -> str | None:
@@ -953,12 +1028,15 @@ def cmd_clean(box: Mailbox, args) -> dict:
         "tasks": 0,
         "task_lists": 0,
         "mail_folders": 0,
+        "inbox_rules": 0,
+        "overrides": 0,
     }
     kept: list[str] = []
     ways: dict[str, int] = {}
     not_purged: list[str] = []
+    notes: list[str] = []
     try:
-        _clean(box, marked, delete, done, kept, ways, not_purged)
+        _clean(box, marked, delete, done, kept, ways, not_purged, notes)
         capped = False
     except WriteCapReachedError:
         capped = True
@@ -967,14 +1045,26 @@ def cmd_clean(box: Mailbox, args) -> dict:
         "kept": kept,
         "contact_purges": ways,
         "not_purged": not_purged,
+        "notes": notes,
         "writes": box.http.used,
         "max_writes": cap,
         "capped": capped,
     }
 
 
-def _clean(box, marked, delete, done, kept, ways, not_purged) -> None:
-    """`clean`'s deletes, in order, until done or until the write cap stops them."""
+def _clean(box, marked, delete, done, kept, ways, not_purged, notes) -> None:
+    """`clean`'s deletes, in order, until done or until the write cap stops them. The live
+    tests' inbox rules and overrides go first: they keep acting while they exist (they
+    match only a made-up sender, but they are the account owner's settings)."""
+    rules, rules_note = _test_rules(box)
+    for rule in rules:
+        delete(f"{RULES}/{_q(rule['id'])}")
+        done["inbox_rules"] += 1
+    overrides, overrides_note = _test_overrides(box)
+    for override in overrides:
+        delete(f"{OVERRIDES}/{_q(override['id'])}")
+        done["overrides"] += 1
+    notes += [note for note in (rules_note, overrides_note) if note]
     for m in box.get_all("/me/messages", {"$select": "id,subject", "$top": "250"}):
         if marked(m.get("subject")):
             done["messages"] += box.permanently_delete(m["id"])
@@ -1053,6 +1143,8 @@ def check_leftovers(clean: bool = False) -> int:
                     print(f"  not purged: {item}")
                 for item in cleaned["kept"]:
                     print(f"  kept, deleting it would send mail: {item}")
+                for note in cleaned.get("notes", []):
+                    print(f"  note: {note}")
             answer = run(role, "leftovers")
         except MailboxError as exc:
             if role == "main":
@@ -1061,6 +1153,8 @@ def check_leftovers(clean: bool = False) -> int:
             continue
         total += answer["total"]
         print(f"{role}: {answer['total']} marked item(s) left")
+        for note in answer.get("notes", []):
+            print(f"  note: {note}")
         for area, items in answer["leftovers"].items():
             for item in items:
                 print(f"  {area}: {item}")

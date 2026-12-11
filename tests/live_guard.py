@@ -67,6 +67,11 @@ LIVE_WRITE_SUBJECT = "[outlook-mcp live-write guard] safe to delete"
 LIVE_WRITE_NAME = "LiveWriteGuard-SafeToDelete"
 LIVE_SEND_SUBJECT = "[outlook-mcp live-send guard] safe to delete"
 MARKERS = (LIVE_WRITE_SUBJECT, LIVE_WRITE_NAME, LIVE_SEND_SUBJECT)
+# An inbox rule or Focused Inbox override has no subject to mark (7b step 2): the live
+# tests make theirs for this made-up sender, at a reserved domain no mail comes from,
+# and a rule also carries tidy's own name. `live_mailbox` finds and removes exactly
+# those (`is_test_rule`, `is_test_override`), never anything else.
+LIVE_RULE_SENDER = "outlook-mcp-live-rule@example.com"
 
 
 def _address(value: str | None) -> str | None:

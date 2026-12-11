@@ -113,6 +113,21 @@ if TYPE_CHECKING:
 
 TOOL = "outlook_undo"
 UNDO_MAX = plans.TIDY_MAX_MESSAGES
+# What keeps acting, reversed: a rule's delete, an override's. A tidy run records at most
+# one, beside up to 100 message changes, so undo takes 100 changes plus that one (decided
+# in 7b step 2, fix round 1: a 100-message tidy that adds a rule left a 101-change receipt
+# undo refused, and a plan that can be carried out must be undoable).
+LASTING_REVERSALS = frozenset(
+    {("delete_rule", "rule"), ("delete_override", "override"), ("restore_override", "override")}
+)
+
+
+def _counted(reversals: list[Mapping[str, Any]]) -> tuple[int, int]:
+    """How many reversals count against ``UNDO_MAX``, and how many keep acting."""
+    lasting = sum(1 for r in reversals if (r.get("op"), r.get("kind")) in LASTING_REVERSALS)
+    return len(reversals) - lasting, lasting
+
+
 DELETED_ITEMS = receipts.DELETED_ITEMS
 # The reversals this version plans, as (op, kind): what 7a's tools record. The rest of
 # §6.2.1 is by hand (`not_built`).
@@ -701,7 +716,11 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
         *_effect_lines(plan["items"], _folders_by_ref(plan)),
         *_left_lines(plan["not_undone"]),
     ]
-    if len(lines) > plans.SAYS_MAX_LINES:
+    # Deleting a rule changes what keeps acting: its approval shows at most 8 lines, as a
+    # tidy that sets one does (P-UI1 on Claude Code 2.1.346; tidy.FAR_REACHING_MAX_LINES).
+    deletes_a_rule = any(item.get("op") == "delete_rule" for item in plan["items"])
+    most = tidy.FAR_REACHING_MAX_LINES if deletes_a_rule else plans.SAYS_MAX_LINES
+    if len(lines) > most:
         raise ValueError(TOO_MANY_KINDS)
     return lines
 
@@ -779,8 +798,11 @@ def check(plan: Mapping[str, Any]) -> None:
     hard deletes come last, the folders mail goes back to are each held once, and what
     was left out adds up."""
     items = plan["items"]
-    if len(items) > UNDO_MAX:
-        raise ValueError(f"an undo plan reverses at most {UNDO_MAX} changes")
+    changes, lasting = _counted(items)
+    if changes > UNDO_MAX or lasting > 1:
+        raise ValueError(
+            f"an undo plan reverses at most {UNDO_MAX} changes and one rule or override"
+        )
     hard_seen = False
     for n, item in enumerate(items, 1):
         op, kind = item.get("op"), item.get("kind")
@@ -943,9 +965,11 @@ async def plan_undo(
     verified = receipts.validate_receipt(receipt, account=account)
     data = verified.data
     reversals = receipts.reverse_ops(verified)
-    if len(reversals) > UNDO_MAX:
+    changes, lasting = _counted(reversals)
+    if changes > UNDO_MAX or lasting > 1:
         raise ValueError(
             f"This receipt lists {len(reversals)} changes; undo reverses at most {UNDO_MAX} "
+            "and one rule or override "
             "at once."
         )
     left: list[dict] = []
@@ -995,7 +1019,8 @@ async def plan_undo(
             reason: BY_HAND[reason] for reason in dict.fromkeys(entry["reason"] for entry in listed)
         },
     }
-    sections = [section("left_out", listed, cap=UNDO_MAX)]
+    # 100 changes, the rule or override, and the receipt's own cannot_undo entry.
+    sections = [section("left_out", listed, cap=UNDO_MAX + 2)]
     if not planned:
         env = build_envelope(
             tool=TOOL,
@@ -1055,7 +1080,7 @@ async def plan_undo(
         outcome=outcome,
         as_of=moment,
         understood=understood,
-        sections=[section("reversals", numbered, cap=UNDO_MAX), *sections],
+        sections=[section("reversals", numbered, cap=UNDO_MAX + 1), *sections],
         failed_sections=[],
         graph_requests=spent.spent,
         next=build_next(offers, loaded_tools),

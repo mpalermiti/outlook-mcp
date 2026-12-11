@@ -885,10 +885,12 @@ _TIDY_MOVES = frozenset({"archive", "move", "delete"})
 SCHEDULE_ACT_REQUESTS = 6
 
 
-# A tidy that keeps acting (§12.8): a rule's 10 pages of the rules listing and its
-# POST; an override's 5 pages of overrides and its write.
-RULE_ACT_REQUESTS = 11
-OVERRIDE_ACT_REQUESTS = 6
+# A tidy that keeps acting (§12.8): a rule's first page of the rules listing read before
+# any write (review of 9c575ca, B1), its 10 pages before the POST, the POST, and 10 more
+# to look for it when the POST's outcome is unknown (S2): 22. An override's 5 pages read
+# before any write, its write, and 5 more to look for it: 11.
+RULE_ACT_REQUESTS = 22
+OVERRIDE_ACT_REQUESTS = 11
 
 
 def act_ceiling(plan: Mapping[str, Any]) -> int:

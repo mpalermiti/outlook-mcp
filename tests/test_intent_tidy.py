@@ -351,6 +351,8 @@ async def test_from_now_on_other_reads_the_override_as_it_is(box, plan_store):
         "From now on, without asking: one sender's mail goes to Other"
     )
     assert env["plan"]["says"][1] == "That sender: n@example.com"
+    # The person once pinned this sender to Focused: the summary says so (review N2).
+    assert env["plan"]["says"][2] == "That sender is set to always go to Focused now"
     assert env["plan"]["route"] == "far_reaching" and env["outcome"] == "planned"
 
 

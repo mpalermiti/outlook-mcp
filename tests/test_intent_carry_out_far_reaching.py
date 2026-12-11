@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 from datetime import timedelta
 
+import httpx
 import pytest
 
 from outlook_mcp.config import Config
@@ -31,6 +32,7 @@ from outlook_mcp.intents.says import FROM_NOW_ON, PROMPT_WIDTH, display_width
 from tests.intent_tidy_fakes import (
     ACCOUNT,
     ARCHIVE,
+    DELETED,
     NOW,
     RECEIPTS,
     ZONE,
@@ -233,7 +235,10 @@ async def test_a_rule_line_never_passes_62_columns(box, plan_store):
 async def test_a_domain_shows_and_is_written_with_its_at_sign(box, plan_store):
     box.messages = [message(i, sender="a@example.org") for i in range(2)]
     env = await make_plan(box, plan_store, action="categorize", to="News", sender=["example.org"])
-    assert "Rule senders: @example.org" in env["plan"]["says"]
+    # Said on the consent screen: the rule matches any sender containing it (S1).
+    assert env["plan"]["says"][0].endswith("categorize mail from 1 domain")
+    assert "Senders containing: @example.org" in env["plan"]["says"]
+    assert "@example.org.example.net" in env["understood"]["rule_matches"]
     await run(box, plan_store, env)
     (post,) = rule_posts(box)
     assert post.body["conditions"] == {"senderContains": ["@example.org"]}
@@ -343,7 +348,8 @@ async def test_a_rules_listing_that_doesnt_end_leaves_the_rule_unwritten(box, pl
     assert result["items"][3]["code"] == "rules_unlisted"
     assert rule_posts(box) == []
     listings = [s for s in box.graph.operations if s.path == RULES_PATH and s.method == "GET"]
-    assert len(listings) == 10
+    # The first page before any write (B1), then the 10 pages before the POST.
+    assert len(listings) == 11
     assert result["outcome"] == "partly_carried_out"
     assert plan_store.state_of(env["plan_id"]) == "partly"
 
@@ -462,9 +468,11 @@ async def test_skip_takes_only_the_messages_numbers(box, plan_store):
 async def test_the_rules_ceiling_covers_ten_pages_and_the_post(box, plan_store):
     env = await make_plan(box, plan_store)
     plan = stored(plan_store, env)
-    assert plans.act_ceiling(plan) == 4 + 3 + plans.TIDY_TARGET_READS + 11
+    # A rule: the first page before any write, 10 before the POST, the POST, and 10 to
+    # look for it after an unknown outcome. An override: 5, its write, 5.
+    assert plans.act_ceiling(plan) == 4 + 3 + plans.TIDY_TARGET_READS + 22
     other = await make_plan(box, plan_store, from_now_on="other", action="mark_read")
-    assert plans.act_ceiling(stored(plan_store, other)) == 4 + 3 + 6
+    assert plans.act_ceiling(stored(plan_store, other)) == 4 + 3 + 11
 
 
 # ── Overrides ─────────────────────────────────────────────────────────────
@@ -759,3 +767,281 @@ def test_the_description_fits_the_two_lines_an_approval_prompt_folds_to():
     assert len(lines) <= 2
     assert all(len(line) <= 68 for line in lines), lines
     assert "summary" in tool.description and "skip" in tool.description
+
+
+# ── Fix round 1: the review of 9c575ca (B1, S1-S3, nits) and P-UI1 on 2.1.346 ──
+
+from outlook_mcp.errors import RULE_LIST_DENIED, GraphAPIError  # noqa: E402
+from outlook_mcp.intents import inbox_rules  # noqa: E402
+
+
+def _rules_answer_after(box, n: int, answer):
+    """The rules listing answers normally ``n`` times, then ``answer`` (a (status, body),
+    or an exception to raise, as no answer at all)."""
+    calls = {"n": 0}
+
+    def handler(seen, match):
+        calls["n"] += 1
+        if calls["n"] <= n:
+            return box._list_rules(seen, match)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    box.graph.on(r"/me/mailFolders/inbox/messageRules", handler)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (403, {"error": {"code": "ErrorAccessDenied", "message": "no"}}),
+        (503, {"error": {"code": "ServiceUnavailable", "message": "busy"}}),
+        httpx.ConnectError("dropped"),
+    ],
+    ids=["403", "503", "no-answer"],
+)
+async def test_b1_a_rules_listing_that_fails_after_the_messages_returns_their_receipt(
+    box, plan_store, answer
+):
+    """§5.10 step 7: nothing is raised once anything was written. The messages moved;
+    their results and receipt come back, and the rule is `failed`, unwritten."""
+    env = await make_plan(box, plan_store)
+    _rules_answer_after(box, 1, answer)  # the first page before any write reads fine
+    result = await run(box, plan_store, env)
+    assert [i["status"] for i in result["items"]] == ["done"] * 3 + ["failed"]
+    assert result["items"][3]["code"] == "rules_unreadable"
+    assert "rule was not written" in result["items"][3]["message"]
+    ops = receipts.expand(receipts.validate_receipt(result["receipt"], account=ACCOUNT))
+    assert [o["op"] for o in ops] == ["moved"] * 3
+    assert rule_posts(box) == []
+    assert plan_store.state_of(env["plan_id"]) == "partly"
+
+
+async def test_b1_a_mailbox_that_refuses_its_rules_refuses_the_plan_before_any_write(
+    box, plan_store
+):
+    env = await make_plan(box, plan_store)
+    _rules_answer_after(box, 0, (403, {"error": {"code": "ErrorAccessDenied", "message": "x"}}))
+    with pytest.raises(GraphAPIError) as refused:
+        await run(box, plan_store, env)
+    assert refused.value.action == RULE_LIST_DENIED
+    assert writes(box) == []
+    assert plan_store.state_of(env["plan_id"]) == "issued"
+
+
+async def test_b1_a_rule_is_never_planned_on_a_mailbox_that_refuses_its_rules(box, plan_store):
+    box.messages = [message(i) for i in range(2)]
+    _rules_answer_after(box, 0, (403, {"error": {"code": "ErrorAccessDenied", "message": "x"}}))
+    with pytest.raises(GraphAPIError) as refused:
+        await make_plan(box, plan_store)
+    assert refused.value.action == RULE_LIST_DENIED
+    assert len(plan_store) == 0
+
+
+async def test_b1_a_graph_code_no_result_can_hold_never_raises_after_a_write(box, plan_store):
+    env = await make_plan(box, plan_store)
+    box.rule_post = (400, {"error": {"code": "Bad‮code", "message": "no"}})
+    result = await run(box, plan_store, env)
+    assert result["items"][3]["status"] == "failed" and result["items"][3]["code"] is None
+    assert [i["status"] for i in result["items"][:3]] == ["done"] * 3
+
+
+async def test_s2_a_rule_whose_post_outcome_is_unknown_is_found_and_recorded(box, plan_store):
+    env = await make_plan(box, plan_store)
+    box.rule_post = (503, {"error": {"code": "ServiceUnavailable", "message": "busy"}})
+    box.rule_post_made = True  # Graph made it, then failed to say so
+    result = await run(box, plan_store, env)
+    assert result["items"][3]["status"] == "done"
+    assert result["items"][3]["code"] == "found_after_unknown_outcome"
+    assert len(rule_posts(box)) == 1, "never sent again"
+    ops = receipts.expand(receipts.validate_receipt(result["receipt"], account=ACCOUNT))
+    assert (ops[-1]["op"], ops[-1]["kind"], ops[-1]["id"]) == (
+        "created",
+        "rule",
+        box.rules[0]["id"],
+    )
+    assert result["receipt"]["cannot_undo"][0]["ref"] == box.rules[0]["id"]
+
+
+async def test_s2_a_rule_not_found_stays_unknown_and_names_itself(box, plan_store):
+    env = await make_plan(box, plan_store)
+    box.rule_post = (503, {"error": {"code": "ServiceUnavailable", "message": "busy"}})
+    result = await run(box, plan_store, env)
+    item = result["items"][3]
+    assert item["status"] == "unknown_outcome"
+    name = stored(plan_store, env)["from_now_on"]["rule"]["name"]
+    assert f"«{name}»" in item["message"] and "not sent again" in item["message"]
+    assert len(rule_posts(box)) == 1
+
+
+async def test_s2_a_rerun_looks_for_a_rule_left_in_flight(box, plan_store):
+    """A run cut short with the rule in flight and a message still to do: the rerun moves
+    the message, finds the rule by its name and contents, and records it, sending no
+    second POST."""
+    env = await make_plan(box, plan_store, n=2)
+    plan = stored(plan_store, env)
+    entry = plan_store._entries[env["plan_id"]]
+    entry.units[2] = store.IN_FLIGHT
+    entry.state = store.PARTLY
+    body = inbox_rules.wire(plan["from_now_on"]["rule"], sequence=1)
+    box.rules = [{"id": "AQAAAMade=", **body}]
+    result = await run(box, plan_store, env)
+    assert [i["status"] for i in result["items"]] == ["done", "done", "done"]
+    assert result["items"][2]["code"] == "found_after_unknown_outcome"
+    assert rule_posts(box) == []
+    ops = receipts.expand(receipts.validate_receipt(result["receipt"], account=ACCOUNT))
+    assert ops[-1]["id"] == "AQAAAMade="
+
+
+@pytest.mark.parametrize(
+    ("changes", "words"),
+    [
+        ({"sequence": 1}, "its place in the order is 1 where 3 was asked for"),
+        (
+            {"conditions": {"fromAddresses": [{"emailAddress": {"address": "x@example.com"}}]}},
+            "its senders",
+        ),
+        ({"actions": {"moveToFolder": "AAMkElsewhere", "stopProcessingRules": True}}, "reply"),
+    ],
+    ids=["sequence", "senders", "unreadable"],
+)
+async def test_s3_a_rule_graph_stored_unlike_the_approved_one_is_said(
+    box, plan_store, changes, words
+):
+    box.rules = [
+        {"id": f"AQAAAOld{n}=", "displayName": "x", "sequence": n, "actions": {}} for n in (1, 2)
+    ]
+    env = await make_plan(box, plan_store)
+    box.rule_stored_changes = changes
+    result = await run(box, plan_store, env)
+    note = result["understood"]["rule_stored_unlike_approved"]
+    assert words in note and "Outlook's inbox rules" in note
+    assert result["items"][3]["status"] == "done"
+    ops = receipts.expand(receipts.validate_receipt(result["receipt"], account=ACCOUNT))
+    assert ops[-1]["kind"] == "rule", "the receipt is kept, so undo can delete it"
+
+
+async def test_s3_no_note_when_graph_stored_the_rule_as_approved(box, plan_store):
+    env = await make_plan(box, plan_store)
+    result = await run(box, plan_store, env)
+    assert "rule_stored_unlike_approved" not in result["understood"]
+
+
+async def test_n6_a_snapshot_the_receipt_refuses_falls_back_to_the_rule_as_sent(box, plan_store):
+    env = await make_plan(box, plan_store, action="categorize", to="Receipts")
+    box.rule_stored_changes = {
+        "actions": {"assignCategories": ["Rec‮ipts"], "stopProcessingRules": False}
+    }
+    result = await run(box, plan_store, env)
+    ops = receipts.expand(receipts.validate_receipt(result["receipt"], account=ACCOUNT))
+    assert ops[-1]["snapshot"]["actions"] == {"assign_categories": ["Receipts"]}
+
+
+async def test_n7_an_override_gone_before_its_patch_is_not_finished(box, plan_store):
+    box.overrides = [
+        {"id": "ov-9", "senderEmailAddress": {"address": SENDER}, "classifyAs": "focused"}
+    ]
+    env = await make_plan(box, plan_store, from_now_on="other")
+    box.override_write = (404, {"error": {"code": "ErrorItemNotFound", "message": "gone"}})
+    result = await run(box, plan_store, env)
+    assert result["items"][-1]["status"] == "failed"
+    assert result["items"][-1]["code"] == "override_gone"
+    assert result["outcome"] == "partly_carried_out"
+
+
+async def test_n4_a_sender_setting_that_cant_be_told_refuses_the_override_plan(box, plan_store):
+    box.messages = [message(0)]
+    box.overrides_endless = True
+    with pytest.raises(ValueError, match="5 pages"):
+        await make_plan(box, plan_store, from_now_on="other")
+
+
+async def test_n8_a_refusal_after_a_partial_run_never_says_nothing_was_done(box, plan_store):
+    env = await make_plan(box, plan_store, n=25)
+    await run(box, plan_store, env, deadline=Deadline(1))
+    assert plan_store.state_of(env["plan_id"]) == "partly"
+    box.graph.seen.clear()
+    refused = await _refused(box, plan_store, env, "plan_needs_setting", config=Config())
+    assert "This call did nothing more" in str(refused)
+    assert "Nothing was done." not in str(refused)
+
+
+def test_n1_the_writer_refuses_what_the_plan_schema_would():
+    rule = {
+        "name": "outlook-mcp tidy 2026-12-03 abcdef",
+        "conditions": {"sender_contains": ["example.org"]},
+        "actions": {"assign_categories": ["News"]},
+    }
+    assert inbox_rules.wire(rule, sequence=1)["conditions"] == {"senderContains": ["@example.org"]}
+    for bad in (
+        {**rule, "name": "Newsletters"},
+        {**rule, "conditions": {"sender_contains": ["@evil"]}},
+        {**rule, "actions": {"assign_categories": []}},
+    ):
+        with pytest.raises(ValueError):
+            inbox_rules.wire(bad, sequence=1)
+
+
+def test_n3_an_action_this_build_cant_name_counts_as_stopping():
+    rows = [
+        {"sequence": 1, "isEnabled": True, "actions": {"moveToFolder": "f"}},
+        {"sequence": 2, "isEnabled": True, "actions": {"someNewAction": True}},
+        {"sequence": 3, "isEnabled": True, "actions": {"permanentDelete": True}},
+        {"sequence": 4, "isEnabled": False, "actions": {"stopProcessingRules": True}},
+    ]
+    assert inbox_rules.stoppers(rows) == [2, 3]
+    assert "asked to go after them" in inbox_rules.may_not_run([2, 3])
+    assert "runs last" not in inbox_rules.may_not_run([2])
+
+
+# ── P-UI1 on Claude Code 2.1.346: a far-reaching summary is at most 8 lines ──
+
+
+async def test_a_rule_plan_at_its_widest_fits_eight_lines_and_line_one_leads(box, plan_store):
+    senders = [f"s{n}@x.io" for n in range(10)]
+    box.messages = [message(i, sender=senders[i % 10]) for i in range(100)]
+    env = await make_plan(
+        box, plan_store, action="move", to="Inbox/Receipts", sender=senders, n=100
+    )
+    lines = env["plan"]["says"]
+    assert len(lines) <= 8
+    assert lines[0] == f"{FROM_NOW_ON}move new mail from 10 senders"
+    assert not [line for line in lines if line.startswith(("From s", "Also from", "And "))]
+
+
+async def test_a_blocked_rule_with_a_read_receipt_line_stays_within_eight(box, plan_store):
+    box.messages = [message(i) for i in range(3)]
+    box.messages[0]["isReadReceiptRequested"] = True
+    env = await make_plan(box, plan_store, action="mark_read", expect="blocked")
+    plan_lines = env["plan"]["says"][1:]  # the review line is not part of the plan
+    # The rule's 3 lines, the action, the read-receipt line, which, received.
+    assert len(plan_lines) == 7
+    assert plan_lines[0] == f"{FROM_NOW_ON}mark mail from 1 sender as read"
+
+
+async def test_an_override_plan_at_its_widest_fits_eight_lines(box, plan_store):
+    """The widest an override gets: a sender pinned to Focused (N2's line), a move into a
+    folder inside Deleted Items (its line), and one left out for a read receipt."""
+    long = "quarterly.newsletters@members-updates.example.com"
+    box.folders["bin-sub"] = {"id": "bin-sub", "displayName": "Old", "parentFolderId": DELETED}
+    box.overrides = [
+        {"id": "ov-1", "senderEmailAddress": {"address": long}, "classifyAs": "focused"}
+    ]
+    box.messages = [message(i, sender=long) for i in range(3)]
+    box.messages[0]["isReadReceiptRequested"] = True
+    env = await make_plan(
+        box, plan_store, action="move", to="Deleted Items/Old", sender=[long], from_now_on="other"
+    )
+    lines = env["plan"]["says"]
+    assert len(lines) == 8, lines
+    assert lines[0] == f"{FROM_NOW_ON}one sender's mail goes to Other"
+    assert "That sender is set to always go to Focused now" in lines
+    assert "That folder is inside Deleted Items" in lines
+
+
+async def test_a_far_reaching_plan_past_its_cap_is_refused_never_cut(box, plan_store, monkeypatch):
+    monkeypatch.setattr(tidy, "FAR_REACHING_MAX_LINES", 4)
+    box.messages = [message(i) for i in range(3)]
+    with pytest.raises(ValueError, match="4 lines"):
+        await make_plan(box, plan_store)
+    assert len(plan_store) == 0

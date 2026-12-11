@@ -142,6 +142,11 @@ class FakeGraph:
         self.bin_plain = bin_plain
         self.bin_parent = bin_parent
         self.contacts: dict[str, dict] = {}
+        # Inbox rules and Focused Inbox overrides (7b step 2), Graph-shaped; a status in
+        # `rules_fail` answers the rules listing instead.
+        self.rules: list[dict] = []
+        self.overrides: list[dict] = []
+        self.rules_fail: int | None = None
         self.requests: list[tuple[str, str, str]] = []  # method, decoded path, Prefer
         self.raw: list[str] = []  # each request's path as sent
         self.pages: list[tuple[str, int, str]] = []  # listing path, $skip, Prefer
@@ -261,6 +266,12 @@ class FakeGraph:
                 if found is None or found["folder"] != BIN:
                     return gone(self.folder_miss)
                 return httpx.Response(200, json=self._view(found, immutable), headers=applied)
+            if path == "/me/mailFolders/inbox/messageRules":
+                if self.rules_fail:
+                    return httpx.Response(self.rules_fail, json={"error": {"code": "Denied"}})
+                return httpx.Response(200, json={"value": [dict(r) for r in self.rules]})
+            if path == "/me/inferenceClassification/overrides":
+                return httpx.Response(200, json={"value": [dict(o) for o in self.overrides]})
             if path in (
                 "/me/messages",
                 "/me/mailFolders",
@@ -294,6 +305,15 @@ class FakeGraph:
             elif self.outside == "moves":
                 self._move(found, BIN)
             return httpx.Response(204)
+
+        if method == "DELETE" and parts[:4] == ["me", "mailFolders", "inbox", "messageRules"]:
+            before = len(self.rules)
+            self.rules = [r for r in self.rules if r["id"] != parts[4]]
+            return httpx.Response(204) if len(self.rules) < before else gone()
+        if method == "DELETE" and parts[:3] == ["me", "inferenceClassification", "overrides"]:
+            before = len(self.overrides)
+            self.overrides = [o for o in self.overrides if o["id"] != parts[3]]
+            return httpx.Response(204) if len(self.overrides) < before else gone()
 
         if method == "DELETE" and parts[:2] == ["me", "contacts"] and len(parts) == 3:
             found = self._find(parts[2])
@@ -1298,3 +1318,124 @@ def test_the_runner_refuses_a_cap_it_cannot_use(tmp_path, args, why):
     assert result.returncode == 2
     assert why in result.stderr
     assert "run " not in calls
+
+
+# ── The live tests' inbox rules and overrides (7b step 2) ─────────────────
+
+_TIDY_NAME = "outlook-mcp tidy 2026-12-11 Ab3_-x"
+
+
+def _rule(rule_id: str, *, name: str = _TIDY_NAME, sender: str | None = None, **extra) -> dict:
+    from tests.live_guard import LIVE_RULE_SENDER
+
+    address = LIVE_RULE_SENDER if sender is None else sender
+    return {
+        "id": rule_id,
+        "displayName": name,
+        "sequence": 3,
+        "isEnabled": True,
+        "conditions": {"fromAddresses": [{"emailAddress": {"address": address}}], **extra},
+        "actions": {"moveToFolder": "folder-1", "stopProcessingRules": False},
+    }
+
+
+def _override(override_id: str, address: str) -> dict:
+    return {
+        "id": override_id,
+        "classifyAs": "other",
+        "senderEmailAddress": {"address": address},
+    }
+
+
+def _ruled_account():
+    from tests.live_guard import LIVE_RULE_SENDER
+
+    fake = FakeGraph()
+    ours = _rule("rule-ours")
+    fake.rules = [
+        ours,
+        # The owner's own tidy rule, for a real sender: never touched.
+        _rule("rule-owner-tidy", sender="news@example.org"),
+        # Named by someone else, for our sender: never touched.
+        _rule("rule-hand-made", name="Newsletters"),
+        # Tidy's name and our sender, but another condition too: not one a test made.
+        _rule("rule-wider", subjectContains=["invoice"]),
+        # Two senders, ours among them: not one a test made.
+        {
+            **_rule("rule-two"),
+            "conditions": {
+                "fromAddresses": [
+                    {"emailAddress": {"address": LIVE_RULE_SENDER}},
+                    {"emailAddress": {"address": "boss@example.org"}},
+                ]
+            },
+        },
+    ]
+    fake.overrides = [
+        _override("ov-ours", LIVE_RULE_SENDER.upper()),
+        _override("ov-owner", "friend@example.org"),
+    ]
+    return fake
+
+
+def test_is_test_rule_takes_only_tidys_name_and_the_live_sender():
+    fake = _ruled_account()
+    found = [r["id"] for r in fake.rules if live_mailbox.is_test_rule(r)]
+    assert found == ["rule-ours"]
+    assert not live_mailbox.is_test_rule({"displayName": _TIDY_NAME})
+    assert not live_mailbox.is_test_rule("not a rule")
+
+
+def test_leftovers_lists_the_live_tests_rule_and_override_and_nothing_else():
+    fake = _ruled_account()
+
+    answer = live_mailbox.cmd_leftovers(_mailbox(fake), None)
+
+    assert answer["leftovers"]["inbox_rules"] == [_TIDY_NAME]
+    assert len(answer["leftovers"]["overrides"]) == 1
+    assert "@" not in json.dumps(answer["leftovers"]["overrides"]), "no address is shown"
+    assert answer["total"] == 2 and answer["notes"] == []
+    assert fake.writes() == []
+
+
+def test_clean_removes_only_the_live_tests_rule_and_override():
+    fake = _ruled_account()
+
+    answer = live_mailbox.cmd_clean(_mailbox(fake), None)
+
+    assert answer["deleted"]["inbox_rules"] == 1
+    assert answer["deleted"]["overrides"] == 1
+    assert [r["id"] for r in fake.rules] == [
+        "rule-owner-tidy",
+        "rule-hand-made",
+        "rule-wider",
+        "rule-two",
+    ]
+    assert [o["id"] for o in fake.overrides] == ["ov-owner"]
+    assert fake.writes() == [
+        ("DELETE", "/me/mailFolders/inbox/messageRules/rule-ours"),
+        ("DELETE", "/me/inferenceClassification/overrides/ov-ours"),
+    ]
+
+
+def test_clean_stops_at_its_write_cap_on_rules_too():
+    fake = _ruled_account()
+    fake.rules.append(_rule("rule-ours-2"))
+
+    answer = live_mailbox.cmd_clean(_mailbox(fake), SimpleNamespace(max_writes=1))
+
+    assert answer["capped"] is True and answer["writes"] == 1
+    assert [r["id"] for r in fake.rules if live_mailbox.is_test_rule(r)] == ["rule-ours-2"]
+
+
+def test_a_mailbox_that_refuses_its_rules_listing_is_noted_not_failed():
+    fake = _ruled_account()
+    fake.rules_fail = 403
+
+    left = live_mailbox.cmd_leftovers(_mailbox(fake), None)
+    assert left["leftovers"]["inbox_rules"] == []
+    assert left["notes"] == ["inbox rules not listed (403)"]
+    cleaned = live_mailbox.cmd_clean(_mailbox(fake), None)
+    assert cleaned["deleted"]["inbox_rules"] == 0
+    assert cleaned["notes"] == ["inbox rules not listed (403)"]
+    assert cleaned["deleted"]["overrides"] == 1

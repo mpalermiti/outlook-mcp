@@ -59,13 +59,13 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from outlook_mcp.errors import AuthRequiredError, GraphAPIError
+from outlook_mcp.errors import RULE_LIST_DENIED, AuthRequiredError, GraphAPIError
 from outlook_mcp.folder_resolver import (
     _looks_like_graph_id,
     folder_path_part,
     resolve_folder_id,
 )
-from outlook_mcp.intents import budget, plans, shapes
+from outlook_mcp.intents import budget, inbox_rules, plans, shapes
 from outlook_mcp.intents.budget import BudgetExhausted, RequestBudget
 from outlook_mcp.intents.envelope import (
     build_envelope,
@@ -152,7 +152,6 @@ _RULE_VERBS = {
     "mark_read": "mark as read",
     "categorize": "categorize",
 }
-_OVERRIDES = "/me/inferenceClassification/overrides"
 
 
 # ── The plan type's fields and strict check (§5.4) ────────────────────────
@@ -647,6 +646,23 @@ _RULE_FIRST = {
 }
 # §12.12: the override's first line, reworded to fit 62 (60 columns).
 OVERRIDE_FIRST = f"{FROM_NOW_ON}one sender's mail goes to Other"
+OVERRIDE_WAS_FOCUSED = "That sender is set to always go to Focused now"
+# A plan that keeps acting shows at most 8 lines (P-UI1 on Claude Code 2.1.346, 80×24,
+# 2026-12-11: the approval prompt gained two rows, and a 9th or 10th line pushed line 1,
+# "From now on, without asking: …", off the screen). Such a plan has no "From …" count
+# lines: its rule or override lines already name every sender. The summary checks the
+# cap itself, so it holds whatever `says.SAYS_MAX_LINES` is.
+FAR_REACHING_MAX_LINES = 8
+# A domain rule's sender lines say what Outlook matches: `senderContains` is a
+# substring, so "@t.co" also matches "@t.com" and "@t.co.evil.net" (review of 9c575ca,
+# S1). Said on the lines the person approves, at no extra line.
+_ADDRESS_OPENINGS = ("Rule senders: ", "More rule senders: ")
+_DOMAIN_OPENINGS = ("Senders containing: ", "Also containing: ")
+DOMAIN_RULE_NOTE = (
+    "A domain rule matches any sender whose address contains @ and the domain, such as "
+    "{example}: Outlook has no 'ends with' condition, so the rule is wider than the mail "
+    "this plan moves now. The summary says so ('Senders containing')."
+)
 
 
 def _from_now_on_lines(plan: Mapping[str, Any]) -> list[str]:
@@ -654,12 +670,19 @@ def _from_now_on_lines(plan: Mapping[str, Any]) -> list[str]:
     if later is None:
         return []
     if "override" in later:
-        return [OVERRIDE_FIRST, f"That sender: {later['override']['address']}"]
+        lines = [OVERRIDE_FIRST, f"That sender: {later['override']['address']}"]
+        if later["override"]["was"] == "focused":
+            # The person once pinned this sender to Focused; this undoes that (review
+            # of 9c575ca, N2). An override's worst case is 8 lines with this one.
+            lines.append(OVERRIDE_WAS_FOCUSED)
+        return lines
     rule, action, target = later["rule"], plan["action"], plan["target"]
-    senders = [*rule["conditions"].get("from_addresses", [])]
-    # A domain is shown as the rule writes it, `@` + the domain (§12.12).
-    senders += ["@" + d for d in rule["conditions"].get("sender_contains", [])]
-    who = "1 sender" if len(senders) == 1 else f"{len(senders)} senders"
+    domains = ["@" + d for d in rule["conditions"].get("sender_contains", [])]
+    # A rule names addresses or domains, never both (`rule_for`). A domain is shown as
+    # the rule writes it, `@` + the domain, on lines that say it is contained (S1).
+    senders = domains or [*rule["conditions"].get("from_addresses", [])]
+    noun = "domain" if domains else "sender"
+    who = f"1 {noun}" if len(senders) == 1 else f"{len(senders)} {noun}s"
     if action == "delete":
         lines = [f"From now on, without asking, DELETE new mail from {who}"]
         lines.append("The rule moves it to Deleted Items")
@@ -675,7 +698,7 @@ def _from_now_on_lines(plan: Mapping[str, Any]) -> list[str]:
             lines.append(slot_line("The rule's category: ", target["category"], width=PROMPT_WIDTH))
         else:
             lines.append("The rule marks it read")
-    packed, rest = _packed(("Rule senders: ", "More rule senders: "), senders)
+    packed, rest = _packed(_DOMAIN_OPENINGS if domains else _ADDRESS_OPENINGS, senders)
     if rest:
         raise ValueError(
             "These senders don't fit in one rule's summary. Make one plan per few senders."
@@ -685,17 +708,32 @@ def _from_now_on_lines(plan: Mapping[str, Any]) -> list[str]:
 
 def summarize(plan: Mapping[str, Any]) -> list[str]:
     """``says`` for a tidy plan: what keeps acting first, then what this run does, where
-    a moved message lands when that is a bin, what was left out, and from whom."""
+    a moved message lands when that is a bin, what was left out, and from whom.
+
+    A plan that keeps acting holds to ``FAR_REACHING_MAX_LINES`` (8) and has no "From …"
+    count lines: its rule's or override's lines name the senders. Its worst case is 7
+    (the rule's 4, the action, which, received), 8 for a blocked rule with a read-receipt
+    line; an override's is 8 (its 2, a sender pinned to Focused, the action, a bin's line,
+    read receipts, which, received). A plan that would pass 8 is refused, never cut, so
+    line 1 is never the one an approval prompt hides."""
     head = [*_from_now_on_lines(plan), _action_line(plan), *_where_lines(plan)]
     if plan["read_receipts"]:
         head.append(_READ_RECEIPTS.format(n=plan["read_receipts"]))
     head += [_which_line(plan), _received_line(plan)]
-    # At most 8 lines come before the senders (a rule's 4, the action, read receipts,
-    # which and received; a rule never moves into a bin), so 2 or 3 remain for them.
-    room = min(3, SAYS_LINES - len(head))
-    if room < 2:
-        raise ValueError("this plan's summary would pass 10 lines")
-    lines = [*head, *_sender_lines(plan, room)]
+    if plan["from_now_on"] is not None:
+        if len(head) > FAR_REACHING_MAX_LINES:
+            raise ValueError(
+                f"This plan's summary would pass the {FAR_REACHING_MAX_LINES} lines an "
+                "approval of a standing rule shows whole, so nothing was planned."
+            )
+        lines = head
+    else:
+        # At most 6 lines come before the senders here (the action, a bin's line, read
+        # receipts, which and received), so 2 or 3 remain for them.
+        room = min(3, SAYS_LINES - len(head))
+        if room < 2:
+            raise ValueError("this plan's summary would pass 10 lines")
+        lines = [*head, *_sender_lines(plan, room)]
     # The last check (review of #312, N4; a rule's and an override's lines too from 7b
     # step 2): a plan never shows a line its approval prompt would wrap. A line that
     # grows past 62 (an override's sender too long for its line, say) refuses the plan
@@ -1063,19 +1101,28 @@ async def _listing(
 
 
 async def _override_was(graph: IntentGraph, address: str) -> str | None:
-    """The sender's Focused Inbox override as it is now, or ``None``: at most 5 pages."""
-    body = await graph.get(_OVERRIDES, ids=False)
-    for page_number in range(5):
-        for row in body.get("value") or []:
-            sender = row.get("senderEmailAddress") if isinstance(row, dict) else None
-            if isinstance(sender, dict) and str(sender.get("address") or "").lower() == address:
-                value = row.get("classifyAs")
-                return value if value in ("focused", "other") else None
-        link = body.get("@odata.nextLink")
-        if not link or page_number == 4:
-            return None
-        body = await graph.follow(link, ids=False)
-    return None
+    """The sender's Focused Inbox override as it is now, or ``None``: at most 5 pages,
+    read as the carry-out reads it (``inbox_rules.read_override``; review N4). Not found
+    in a listing that didn't end refuses: what it is now can't be told."""
+    row, whole = await inbox_rules.read_override(graph, address)
+    if row is None and not whole:
+        raise ValueError(
+            "Focused Inbox holds more sender settings than this server reads (5 pages), so "
+            "this sender's can't be told. Change it in Outlook's settings."
+        )
+    return inbox_rules.classify_as(row)
+
+
+async def _rules_listable(graph: IntentGraph) -> None:
+    """A rule plan reads the inbox rules' first page before it is stored: some personal
+    mailboxes refuse every rules listing, and the plan could never be carried out there
+    (review of 9c575ca, B1). A 403 says why in ``RULE_LIST_DENIED``'s words."""
+    try:
+        await graph.get(inbox_rules.RULES, ids=False)
+    except GraphAPIError as error:
+        if error.status_code == 403:
+            error.action = RULE_LIST_DENIED
+        raise
 
 
 _OUTBOX = (
@@ -1270,6 +1317,8 @@ async def plan_tidy(
             was = None
             if from_now_on == "other" and rows:
                 was = await _override_was(graph, selection["from"][0])
+            if from_now_on == "rule" and rows:
+                await _rules_listable(graph)
         except BudgetExhausted:
             raise ValueError(
                 f"Planning used up this call's {spent.limit} requests, most likely finding "
@@ -1288,6 +1337,9 @@ async def plan_tidy(
     }
     if withheld:
         understood["read_receipts_left_out"] = withheld
+    if from_now_on == "rule" and selection["from_domain"]:
+        example = f"@{selection['from_domain'][0]}.example.net"
+        understood["rule_matches"] = DOMAIN_RULE_NOTE.format(example=example)
     items = _message_items(rows)
     if not rows:
         env = build_envelope(

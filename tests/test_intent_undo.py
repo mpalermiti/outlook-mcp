@@ -1363,3 +1363,58 @@ async def test_an_override_is_still_put_back_by_hand(box, plan_store):
     assert left["reason"] == "keeps_acting"
     assert "Focused Inbox" in undo_env["understood"]["by_hand"]["keeps_acting"]
     assert undo_env["plan"]["route"] == "mailbox"
+
+
+# ── Fix round 1: a plan that can be carried out can be undone; 8 lines ───
+
+
+async def test_a_100_message_tidy_with_a_rule_can_be_undone(box, plan_store):
+    """P-UI1's side finding: 100 moves and the rule are 101 changes. Undo takes 100
+    changes and the one rule or override beside them (decided in 7b step 2)."""
+    receipt, rule = await ruled(box, plan_store, n=100)
+    env = await plan(box, plan_store, receipt, config=RULES_ON)
+    assert env["outcome"] == "planned"
+    items = stored_plan(plan_store, env)["items"]
+    assert len(items) == 101 and items[-1]["op"] == "delete_rule"
+    assert len(env["plan"]["says"]) <= 8
+    result = await carry_far(box, plan_store, env)
+    assert result["outcome"] == "carried_out"
+    assert box.rules == []
+
+
+async def test_a_100_message_tidy_with_an_override_can_be_planned(box, plan_store):
+    box.messages = [message(i) for i in range(100)]
+    env = await tidy.plan_tidy(
+        box.graph.graph_client(),
+        action="archive",
+        sender=["news@example.com"],
+        from_now_on="other",
+        config=CONFIG,
+        zone=ZONE,
+        signed_in=ACCOUNT,
+        loaded_tools=LOADED,
+        now=NOW,
+        plan_store=plan_store,
+    )
+    result = await carry_far(box, plan_store, env, config=CONFIG)
+    box.graph.seen.clear()
+    undo_env = await plan(box, plan_store, result["receipt"])
+    assert undo_env["outcome"] == "planned"
+    assert len(stored_plan(plan_store, undo_env)["items"]) == 100
+    assert undo_env["understood"]["left_out"] == {"keeps_acting": 1}
+
+
+def test_undo_takes_at_most_one_rule_or_override_beside_its_100():
+    two = [
+        {"op": "delete_rule", "kind": "rule"},
+        {"op": "restore_override", "kind": "override"},
+    ]
+    assert undo._counted(two) == (0, 2)
+    assert undo._counted([{"op": "move_back", "kind": "message"}] * 3) == (3, 0)
+
+
+async def test_an_undo_that_deletes_a_rule_is_held_to_eight_lines(box, plan_store, monkeypatch):
+    receipt, _ = await ruled(box, plan_store)
+    monkeypatch.setattr(tidy, "FAR_REACHING_MAX_LINES", 2)
+    with pytest.raises(ValueError, match="more kinds of change"):
+        await plan(box, plan_store, receipt, config=RULES_ON)

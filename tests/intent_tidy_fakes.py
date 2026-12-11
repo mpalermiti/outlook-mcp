@@ -107,9 +107,15 @@ class TidyMailbox:
     rules: list[dict] = field(default_factory=list)
     rules_page: int = 50
     rules_endless: bool = False
-    # The next rule POST, or override write, answers this (status, body) instead.
+    # The next rule POST, or override write, answers this (status, body) instead; with
+    # `rule_post_made` the rule is made first, as a 5xx that did happen would.
     rule_post: tuple[int, dict] | None = None
+    rule_post_made: bool = False
+    # Fields Graph changes on the rule it stores (and replies with), as a mailbox that
+    # ignores a requested `sequence` would.
+    rule_stored_changes: dict = field(default_factory=dict)
     override_write: tuple[int, dict] | None = None
+    overrides_endless: bool = False
 
     WELL_KNOWN = {
         "msgfolderroot": ROOT,
@@ -135,7 +141,7 @@ class TidyMailbox:
         graph.on(r"/me/mailFolders/([^/]+)/childFolders", self._children)
         graph.on(r"/me/mailFolders/([^/]+)", self._folder)
         graph.on(r"/me/mailFolders/([^/]+)/messages", self._list)
-        graph.on(r"/me/inferenceClassification/overrides", lambda s, m: page(self.overrides))
+        graph.on(r"/me/inferenceClassification/overrides", self._list_overrides)
         graph.on(r"/me/messages/([^/]+)/move", self._move, method="POST")
         graph.on(r"/me/messages/([^/]+)", self._patch, method="PATCH")
         graph.on(r"/me/mailFolders/inbox/messageRules", self._list_rules)
@@ -159,19 +165,26 @@ class TidyMailbox:
             )
         return body
 
+    def _list_overrides(self, seen: Seen, match) -> dict:
+        link = f"{GRAPH}/me/inferenceClassification/overrides?$skiptoken=1"
+        return page(self.overrides, link if self.overrides_endless else None)
+
     def _post_rule(self, seen: Seen, match):
         self.writes.append(seen)
+        forced = None
         if self.rule_post is not None:
             forced, self.rule_post = self.rule_post, None
-            return forced
+            if not self.rule_post_made:
+                return forced
         rule = {
             "id": f"AQAAARule{len(self.rules) + 1}=",
             "hasError": False,
             "isReadOnly": False,
             **seen.body,
+            **self.rule_stored_changes,
         }
         self.rules.append(rule)
-        return 201, dict(rule)
+        return forced or (201, dict(rule))
 
     def rule(self, rule_id: str) -> dict | None:
         return next((r for r in self.rules if r.get("id") == rule_id), None)

@@ -7,9 +7,12 @@ the one place that turns that into Graph's ``messageRule`` and back:
 
 - ``wire``: the rule as one POST writes it. Addresses go in ``fromAddresses``; a domain
   goes in ``senderContains`` as ``@`` + the domain, so ``example.com`` never matches
-  ``notexample.com`` (§12.12; ``@example.com.au`` still does, §18). It is enabled, after
-  every existing rule (``next_sequence``), and never stops processing, forwards,
-  redirects or deletes for good, so it can never be, or mask, a forwarding rule.
+  ``notexample.com``; but ``senderContains`` is a substring match, so ``@t.co`` also
+  matches ``@t.com`` and ``@t.co.evil.net`` (§18; Graph has no "ends with"), and the
+  summary says "Senders containing …" (review of 9c575ca, S1). It is enabled, asked to
+  go after every existing rule (``next_sequence``; Graph's reply says where it went,
+  ``differences``), and never stops processing, forwards, redirects or deletes for good,
+  so it can never be, or mask, a forwarding rule.
 - ``view``: a rule Graph holds, in the plan's terms, or ``None`` when it holds anything
   a tidy rule never does (an exception, another condition or action, a value that
   can't be read). Lists compare as sets (order is not meaning), addresses and domains
@@ -58,6 +61,21 @@ _SERVER_KEYS = frozenset({"id", "sequence", "hasError", "isReadOnly"})
 _COMPARED_KEYS = frozenset({"displayName", "isEnabled", "conditions", "actions", "exceptions"})
 # Actions that keep a later rule from seeing a message (`mail_rules._stops_processing`).
 _STOPS = ("stopProcessingRules", "permanentDelete")
+# Actions known not to stop the rules after them. Any other action with a value counts
+# as stopping, as the classic gate counts an action it can't name (review N3).
+_NOT_STOPPING = frozenset(
+    {
+        "moveToFolder",
+        "copyToFolder",
+        "assignCategories",
+        "markAsRead",
+        "markImportance",
+        "delete",
+        "forwardTo",
+        "forwardAsAttachmentTo",
+        "redirectTo",
+    }
+)
 
 
 def _empty(value: object) -> bool:
@@ -74,11 +92,14 @@ def _unannotated(block: Mapping[str, Any]) -> dict:
 
 def wire(rule: Mapping[str, Any], *, sequence: int) -> dict:
     """The POST body that writes ``rule`` (a plan's ``from_now_on.rule``) as the rule
-    at ``sequence``. Refuses (``ValueError``) a condition or action tidy never writes,
+    at ``sequence``. Refuses (``ValueError``) a name the server didn't make, a domain
+    that isn't one, an empty category list, a condition or action tidy never writes,
     and the actions this version leaves unbuilt (``plans.RULE_ACTIONS_NOT_BUILT``):
-    the writer checks too, not only the act tool."""
+    the writer checks too, not only the act tool (review of 9c575ca, N1)."""
     from outlook_mcp.intents import plans
 
+    if not isinstance(rule.get("name"), str) or not shapes.RULE_NAME_RE.fullmatch(rule["name"]):
+        raise ValueError("a tidy rule carries the server's own name")
     found = rule.get("conditions") or {}
     actions_in = rule.get("actions") or {}
     if set(found) - set(_CONDITIONS.values()):
@@ -94,6 +115,8 @@ def wire(rule: Mapping[str, Any], *, sequence: int) -> dict:
             {"emailAddress": {"address": validate_email(a)}} for a in found["from_addresses"]
         ]
     if found.get("sender_contains"):
+        if not all(isinstance(d, str) and is_domain(d) for d in found["sender_contains"]):
+            raise ValueError("a tidy rule's sender_contains holds domains only")
         conditions["senderContains"] = ["@" + d for d in found["sender_contains"]]
     if len(conditions) != 1:
         # Outlook runs a rule only on mail that meets every condition (§12.12).
@@ -102,7 +125,10 @@ def wire(rule: Mapping[str, Any], *, sequence: int) -> dict:
     if "move_to_folder" in actions_in:
         actions["moveToFolder"] = shapes.check_id(actions_in["move_to_folder"])
     if "assign_categories" in actions_in:
-        actions["assignCategories"] = list(actions_in["assign_categories"])
+        names = list(actions_in["assign_categories"] or [])
+        if not names or not all(isinstance(c, str) and c.strip() for c in names):
+            raise ValueError("a categorize rule names its category")
+        actions["assignCategories"] = names
     if len(actions) != 1:
         raise ValueError("a tidy rule does one thing")
     actions["stopProcessingRules"] = False
@@ -255,6 +281,12 @@ def planned(rule: Mapping[str, Any]) -> dict:
     }
 
 
+def as_sent(rule: Mapping[str, Any]) -> dict:
+    """A plan's rule as a receipt's ``snapshot`` records it: name, conditions, actions."""
+    want = planned(rule)
+    return {"name": rule["name"], "conditions": want["conditions"], "actions": want["actions"]}
+
+
 def same_rule(row: object, rule: Mapping[str, Any]) -> bool:
     """An enabled rule that does what ``rule`` would, whatever its name (§12.12)."""
     seen = view(row)
@@ -302,24 +334,73 @@ def _in_order(rows: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     return sorted(rows, key=place)
 
 
+def _stops(actions: Mapping[str, Any]) -> bool:
+    """Whether a rule's actions may keep the rules after it from seeing a message: the
+    two that do, or any action this build can't name (review of 9c575ca, N3)."""
+    for key, value in _unannotated(actions).items():
+        if _empty(value):
+            continue
+        if key in _STOPS or key not in _NOT_STOPPING:
+            return True
+    return False
+
+
 def stoppers(rows: list[Mapping[str, Any]]) -> list[int]:
-    """The numbers, in run order from 1, of enabled rules that keep the rules after them
-    from seeing a message (``stopProcessingRules`` or ``permanentDelete``)."""
+    """The numbers, in run order from 1, of enabled rules that may keep the rules after
+    them from seeing a message (``stopProcessingRules``, ``permanentDelete``, or an action
+    this build can't name)."""
     found = []
     for number, row in enumerate(_in_order(rows), 1):
         actions = row.get("actions") if isinstance(row.get("actions"), Mapping) else {}
-        if row.get("isEnabled") is not False and any(actions.get(k) for k in _STOPS):
+        if row.get("isEnabled") is not False and _stops(actions):
             found.append(number)
     return found
 
 
 def may_not_run(numbers: list[int]) -> str:
-    """``understood.rule_may_not_run`` (§12.12): which earlier rules stop the rest."""
+    """``understood.rule_may_not_run`` (§12.12): which earlier rules stop the rest. The
+    new rule was asked to go after every rule; where Graph put it is in its reply
+    (``placement``), so this says "asked to go after them", never that it runs last."""
     named = ", ".join(f"Rule {n}" for n in numbers)
     verb, them = ("stops", "it") if len(numbers) == 1 else ("stop", "them")
     return (
         f"{named} in the inbox rules list (in the order they run) {verb} the rules after "
-        f"{them}, so the new rule, which runs last, may not see all the mail it matches."
+        f"{them}, so the new rule, asked to go after them, may not see all the mail it matches."
+    )
+
+
+def differences(reply: object, rule: Mapping[str, Any], *, sequence: int) -> list[str]:
+    """What Graph's reply to the POST says it stored that the approved rule didn't: in
+    server words, never a value (review of 9c575ca, S3). Empty when it is the rule as
+    sent. ``sequence`` is the place it was asked for: after every listed rule."""
+    seen = view(reply)
+    if seen is None:
+        return ["its reply can't be read as the rule approved"]
+    want = planned(rule)
+    found = []
+    if seen["name"] != want["name"]:
+        found.append("its name")
+    if not seen["enabled"]:
+        found.append("it is switched off")
+    if seen["conditions"] != want["conditions"]:
+        found.append("its senders")
+    if seen["actions"] != want["actions"]:
+        found.append("what it does")
+    placed = reply.get("sequence") if isinstance(reply, Mapping) else None
+    if isinstance(placed, int) and not isinstance(placed, bool) and placed < sequence:
+        found.append(
+            f"its place in the order is {placed} where {sequence} was asked for, so it may "
+            "run before rules that were there"
+        )
+    return found
+
+
+def stored_unlike(parts: list[str]) -> str:
+    """``understood.rule_stored_unlike_approved``: what differs, and what to do."""
+    return (
+        "Graph's answer shows the rule stored differently from the one approved ("
+        + "; ".join(parts)
+        + "). Check it in Outlook's inbox rules; outlook_undo deletes it as Graph holds it."
     )
 
 

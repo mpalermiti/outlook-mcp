@@ -141,7 +141,10 @@ outlook-mcp is designed with security in mind:
   recomputed from the draft at the send and compared line for line; it needs `mail_send`, as
   the classic sends do. Claude Code 2.1.340 offers "Yes, and don't ask again" at
   `outlook_send`'s approval prompt; choosing it removes the per-send approval this design
-  relies on. A plan that keeps acting (an inbox rule or a Focused Inbox setting from
+  relies on. Claude Code 2.1.346 offers it at `outlook_carry_out_far_reaching`'s prompt
+  too: choosing it lets every later plan that sets an inbox rule or a Focused Inbox
+  setting, standing changes that act on new mail without asking, run in that project
+  with no prompt showing its "From now on" line. A plan that keeps acting (an inbox rule or a Focused Inbox setting from
   `outlook_tidy`, or undoing such a rule; not yet in a release) is carried out only by
   `outlook_carry_out_far_reaching`, under a summary whose first line reads "From now on,
   without asking: …"; a rule needs `mail_rules` and `mailbox_settings_write`, never
