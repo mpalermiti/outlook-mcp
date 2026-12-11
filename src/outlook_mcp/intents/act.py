@@ -536,7 +536,9 @@ async def _write_override(
         # finished (review N7). The unit is pending again; a rerun reads it afresh.
         return item_result_for(claim, index, "failed", "override_gone")
     if done["status"] == "unknown_outcome":
-        return item_result_for(claim, index, "unknown_outcome", done["code"], _OVERRIDE_UNKNOWN)
+        # Read again at once, as a rule is looked for: once every message is done the
+        # plan finishes, and a later call only replays (review of 1020309, S-new-1).
+        return await _look_for_override(graph, claim, override, done["code"])
     return done
 
 
@@ -612,9 +614,14 @@ async def _look_for_rule(
     return item_result_for(claim, index, "unknown_outcome", code or "no_answer", message)
 
 
-async def _look_for_override(graph: IntentGraph, claim: Claim, override: Mapping[str, Any]) -> dict:
-    """An override whose write's outcome is unknown, read again: as planned now, it is
-    recorded as set; anything else stays ``unknown_outcome`` and is never sent again."""
+async def _look_for_override(
+    graph: IntentGraph, claim: Claim, override: Mapping[str, Any], code: str | None = None
+) -> dict:
+    """An override whose write's outcome is unknown, read again, at once and on a rerun:
+    as planned now, it is recorded as set (``found_after_unknown_outcome``); anything
+    else, a listing that didn't end included, stays ``unknown_outcome`` and is never
+    sent again. A sender the person set to Other by hand in those seconds would be
+    recorded too (review N-c): harmless while an override is undone by hand."""
     index = len(claim.plan["ids"])
     try:
         row, _ = await inbox_rules.read_override(graph, override["address"])
@@ -625,7 +632,7 @@ async def _look_for_override(graph: IntentGraph, claim: Claim, override: Mapping
         op = receipts.created("override", made, snapshot=_override_snapshot(override))
         claim.done(index, [op])
         return item_result_for(claim, index, "done", "found_after_unknown_outcome")
-    return item_result_for(claim, index, "unknown_outcome", "no_answer", _OVERRIDE_UNKNOWN)
+    return item_result_for(claim, index, "unknown_outcome", code or "no_answer", _OVERRIDE_UNKNOWN)
 
 
 async def _look_for_lasting(graph: IntentGraph, claim: Claim, lasting: Mapping[str, Any]) -> dict:

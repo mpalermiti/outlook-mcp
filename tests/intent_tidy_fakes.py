@@ -115,6 +115,8 @@ class TidyMailbox:
     # ignores a requested `sequence` would.
     rule_stored_changes: dict = field(default_factory=dict)
     override_write: tuple[int, dict] | None = None
+    # With `override_write_made`, the forced reply comes after the write happened.
+    override_write_made: bool = False
     overrides_endless: bool = False
 
     WELL_KNOWN = {
@@ -203,12 +205,14 @@ class TidyMailbox:
 
     def _post_override(self, seen: Seen, match):
         self.writes.append(seen)
+        forced = None
         if self.override_write is not None:
             forced, self.override_write = self.override_write, None
-            return forced
+            if not self.override_write_made:
+                return forced
         row = {"id": f"ov-{len(self.overrides) + 1}", **seen.body}
         self.overrides.append(row)
-        return 201, dict(row)
+        return forced or (201, dict(row))
 
     def _patch_override(self, seen: Seen, match):
         self.writes.append(seen)

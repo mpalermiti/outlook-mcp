@@ -1416,5 +1416,6 @@ def test_undo_takes_at_most_one_rule_or_override_beside_its_100():
 async def test_an_undo_that_deletes_a_rule_is_held_to_eight_lines(box, plan_store, monkeypatch):
     receipt, _ = await ruled(box, plan_store)
     monkeypatch.setattr(tidy, "FAR_REACHING_MAX_LINES", 2)
-    with pytest.raises(ValueError, match="more kinds of change"):
+    # Its own words: the cause is the 8-line cap, not the kinds of change (review N-d).
+    with pytest.raises(ValueError, match="lines an approval of removing a rule shows whole"):
         await plan(box, plan_store, receipt, config=RULES_ON)

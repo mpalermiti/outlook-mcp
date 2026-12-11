@@ -695,6 +695,13 @@ TOO_MANY_KINDS = (
     "This receipt holds more kinds of change than one approval can show, so undo can't plan "
     "it: a summary never hides what it does. Reverse its changes by hand."
 )
+# An undo that deletes a rule is held to 8 lines (P-UI1 on Claude Code 2.1.346): its own
+# words when that is the cause (review of 1020309, N-d). A tidy receipt needs 5 at most.
+TOO_MANY_LINES_WITH_A_RULE = (
+    "Undoing this receipt deletes a rule, and its summary would pass the {most} lines an "
+    "approval of removing a rule shows whole, so undo can't plan it: a summary never hides "
+    "what it does. Reverse its changes by hand."
+)
 # A 100-message tidy with Outlook's ids is about 52 KB (round 2, N1); only a receipt
 # whose mail goes back to many folders with long names can pass 64 KiB.
 TOO_LARGE = (
@@ -719,8 +726,9 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
     # Deleting a rule changes what keeps acting: its approval shows at most 8 lines, as a
     # tidy that sets one does (P-UI1 on Claude Code 2.1.346; tidy.FAR_REACHING_MAX_LINES).
     deletes_a_rule = any(item.get("op") == "delete_rule" for item in plan["items"])
-    most = tidy.FAR_REACHING_MAX_LINES if deletes_a_rule else plans.SAYS_MAX_LINES
-    if len(lines) > most:
+    if deletes_a_rule and len(lines) > tidy.FAR_REACHING_MAX_LINES:
+        raise ValueError(TOO_MANY_LINES_WITH_A_RULE.format(most=tidy.FAR_REACHING_MAX_LINES))
+    if len(lines) > plans.SAYS_MAX_LINES:
         raise ValueError(TOO_MANY_KINDS)
     return lines
 

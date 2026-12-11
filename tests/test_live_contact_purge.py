@@ -1439,3 +1439,24 @@ def test_a_mailbox_that_refuses_its_rules_listing_is_noted_not_failed():
     assert cleaned["deleted"]["inbox_rules"] == 0
     assert cleaned["notes"] == ["inbox rules not listed (403)"]
     assert cleaned["deleted"]["overrides"] == 1
+
+
+def test_a_rules_listing_past_its_page_cap_is_noted_never_read_as_empty(monkeypatch):
+    """`get_all` raises past its cap rather than stop quietly; `leftovers` says the rules
+    weren't listed, and `clean` removes none of them (review of 1020309, N-f)."""
+    fake = _ruled_account()
+    box = _mailbox(fake)
+    real = box.get_all
+
+    def capped(path, params=None, pages=20):
+        if path == live_mailbox.RULES:
+            raise live_mailbox.ListingTooLongError(f"{path} runs past {pages} pages")
+        return real(path, params, pages=pages)
+
+    monkeypatch.setattr(box, "get_all", capped)
+    left = live_mailbox.cmd_leftovers(box, None)
+    assert left["leftovers"]["inbox_rules"] == []
+    assert left["notes"] == ["inbox rules not listed (ListingTooLongError)"]
+    cleaned = live_mailbox.cmd_clean(box, None)
+    assert cleaned["deleted"]["inbox_rules"] == 0
+    assert [r["id"] for r in fake.rules if live_mailbox.is_test_rule(r)] == ["rule-ours"]

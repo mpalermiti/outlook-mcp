@@ -1045,3 +1045,31 @@ async def test_a_far_reaching_plan_past_its_cap_is_refused_never_cut(box, plan_s
     with pytest.raises(ValueError, match="4 lines"):
         await make_plan(box, plan_store)
     assert len(plan_store) == 0
+
+
+# ── Fix round 2: the review of 1020309 ────────────────────────────────────
+
+
+async def test_s_new_1_an_override_whose_write_outcome_is_unknown_is_found(box, plan_store):
+    """An override's unknown outcome is read again in the run that hit it, as a rule's
+    is: a run whose messages all finished replays, so a later call never would."""
+    env = await make_plan(box, plan_store, from_now_on="other")
+    box.override_write = (503, {"error": {"code": "ServiceUnavailable", "message": "busy"}})
+    box.override_write_made = True  # Graph set it, then failed to say so
+    result = await run(box, plan_store, env)
+    assert result["items"][-1]["status"] == "done"
+    assert result["items"][-1]["code"] == "found_after_unknown_outcome"
+    posts = [s for s in writes(box) if s.path == OVERRIDES_PATH]
+    assert len(posts) == 1, "never sent again"
+    ops = receipts.expand(receipts.validate_receipt(result["receipt"], account=ACCOUNT))
+    assert (ops[-1]["op"], ops[-1]["kind"], ops[-1]["id"]) == ("created", "override", "ov-1")
+    assert plan_store.state_of(env["plan_id"]) == "finished"
+
+
+async def test_s_new_1_an_override_not_found_stays_unknown(box, plan_store):
+    env = await make_plan(box, plan_store, from_now_on="other")
+    box.override_write = (503, {"error": {"code": "ServiceUnavailable", "message": "busy"}})
+    result = await run(box, plan_store, env)
+    item = result["items"][-1]
+    assert item["status"] == "unknown_outcome" and "not sent again" in item["message"]
+    assert len([s for s in writes(box) if s.path == OVERRIDES_PATH]) == 1
