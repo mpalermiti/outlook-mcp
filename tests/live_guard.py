@@ -26,7 +26,8 @@ can pin them offline; ``tests/conftest.py`` wires them in:
    checked on the request itself before it leaves, and each send is counted
    against the run's budget. A draft's send names no one, so its recipients (and
    Reply-To) are read first, from the draft (``draft_send_target``), and held to
-   the same rule.
+   the same rule. Both writing tiers refuse an event write inside a ``$batch``
+   (``batched_event_write``): no look reaches inside one.
 """
 
 from __future__ import annotations
@@ -454,7 +455,11 @@ _DRAFT_PEOPLE = ("toRecipients", "ccRecipients", "bccRecipients", "replyTo")
 # the look, which refuses the request. A client without the SDK's middleware that sends
 # the placeholder itself has its draft look read from /me and is counted, then fails at
 # Graph: one unit of the budget for a send that cannot happen (review of 2f665e4, N1, N2).
-_SDK_ME = re.compile(r"^(/(?:v1\.0|beta))/users/me-token-to-replace/")
+# However many slashes come before it: the client the live tiers build (`GraphClient`,
+# either way the immutable-id switch is set) has a base URL ending in a slash, and the
+# SDK's template adds one, so the guard sees `/v1.0//users/me-token-to-replace/…`
+# (live P-S2 run 2, 12-11: every look kept the placeholder and both sends were refused).
+_SDK_ME = re.compile(r"^(/(?:v1\.0|beta))/+users/me-token-to-replace/")
 
 
 def _as_graph_gets_it(url: str) -> str:
@@ -472,14 +477,25 @@ def draft_recipients_url(url: str) -> str:
 
 def _draft_people_found(draft_id: str, status: int, content) -> dict[str, tuple[str, ...]]:
     """What a read of the draft says, as ``drafts`` for classify: every address it would
-    mail. A failed read refuses: nobody can vouch for who would get it."""
+    mail. A failed read refuses: nobody can vouch for who would get it.
+
+    So does a 2xx without all four lists. ``$select`` of the four answers with each, an
+    empty one as ``[]`` (live P-S2 run 2, 12-11, read all four keys), so a missing or null
+    one is a read that went wrong, not "no one there" (review of e4a754f, r6, obs. 2)."""
     if not 200 <= status < 300:
         raise SendRefused(
             f"Refused before it left: could not read the recipients of the draft it would "
             f"send (HTTP {status}), so they cannot be checked."
         )
-    found = _folded(_json(content)) or {}
-    people = sum((_addresses(found.get(key.casefold())) for key in _DRAFT_PEOPLE), ())
+    found = _folded(_json(content))
+    found = found if isinstance(found, Mapping) else {}
+    missing = [key for key in _DRAFT_PEOPLE if not isinstance(found.get(key.casefold()), list)]
+    if missing:
+        raise SendRefused(
+            f"Refused before it left: could not read the recipients of the draft it would "
+            f"send (HTTP {status} without {', '.join(missing)}), so they cannot be checked."
+        )
+    people = sum((_addresses(found[key.casefold()]) for key in _DRAFT_PEOPLE), ())
     return {draft_id: people}
 
 
@@ -496,6 +512,36 @@ def event_write_target(method: str, url: str) -> str | None:
     if method == "POST" and parts[-1].lower() == "cancel":
         return event_id
     return None
+
+
+# Path segments a write to an event goes through.
+_EVENT_SEGMENTS = frozenset({"events", "calendarview"})
+
+_BATCHED_EVENT_WRITE = (
+    "Refused before it left: this request changes an event inside a $batch, where the guard "
+    "cannot read the event's attendees first, and a change to a meeting would mail them. "
+    "Send event changes one at a time."
+)
+
+
+def batched_event_write(method: str, url: str, body: Mapping | None) -> bool:
+    """Whether this is a ``$batch`` with a sub-request that writes to an event: anything
+    but a read under ``events``, creating one included.
+
+    No look reaches inside a batch, so the attendees of an event changed there are never
+    read (review of e4a754f, r6, observation 1). Nothing batches an event write, so the
+    writing tiers refuse one outright, even on an event the run created."""
+    parts = _segments(url)
+    if method.upper() != "POST" or not parts or parts[-1].lower() != "$batch":
+        return False
+    requests = (_folded(body) or {}).get("requests") if isinstance(body, Mapping) else None
+    for sub in requests if isinstance(requests, list) else []:
+        if not isinstance(sub, Mapping) or str(sub.get("method", "")).upper() in _READS:
+            continue
+        names = {p.lower() for p in _segments("/" + str(sub.get("url", "")).lstrip("/"))}
+        if names & _EVENT_SEGMENTS:
+            return True
+    return False
 
 
 def attendees_url(url: str, event_id: str) -> str:
@@ -558,7 +604,8 @@ class NeverSends:
 
     An event it did not create this run may be someone's meeting, where a change
     or delete would mail the attendees: before one goes, :func:`guarding` reads
-    the event's attendees, and the change is refused if it has any.
+    the event's attendees, and the change is refused if it has any. Inside a
+    ``$batch`` they cannot be read, so an event write there is refused outright.
     """
 
     meetings: Mapping[str, tuple[str, ...]] = {}
@@ -579,6 +626,8 @@ class NeverSends:
     ) -> None:
         if _host(url) in SIGN_IN_HOSTS:
             return
+        if batched_event_write(method, url, body):
+            raise SendRefused(_BATCHED_EVENT_WRITE)
         sent = classify(method, url, body, existing)
         if sent:
             raise SendRefused(
@@ -597,6 +646,7 @@ class SendGuard:
     A test reserves the sends it will make before making any (:meth:`reserve`), so
     a test that cannot finish — an invitation it could not then cancel — never
     starts. Every send draws on the reservation, after each recipient is checked.
+    An event write inside a ``$batch`` is refused outright, as in ``live_write``.
     """
 
     pair: str
@@ -669,6 +719,8 @@ class SendGuard:
     ) -> None:
         if _host(url) in SIGN_IN_HOSTS:
             return
+        if batched_event_write(method, url, body):
+            raise SendRefused(_BATCHED_EVENT_WRITE)
         sent = classify(method, url, body, self.meetings, drafts)
         if sent is None:
             target = event_write_target(method, url)
