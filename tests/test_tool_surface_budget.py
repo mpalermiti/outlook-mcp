@@ -570,6 +570,10 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # it took two (132 characters), so 8 summary lines leave a row to spare at 80x24.
 # carry_out 103 (-17); the thirteen 2,273; default + intents 84 / 13,479; `intents`
 # alone 22 / 3,477; all groups 91 / 14,633. No ceiling moves.
+# Its review, round 2 (R2-S1): the schema says `additionalProperties: false`, since the tool
+# now refuses an argument it doesn't take (`intents/exact.py`), +8. carry_out 111; the
+# thirteen 2,281; default + intents 84 / 13,486; `intents` alone 22 / 3,485; all groups
+# 91 / 14,641. No ceiling moves.
 INTENT_TOOLS_CEILING = 2_290
 INTENTS_SELECTION_CEILING = 13_600
 

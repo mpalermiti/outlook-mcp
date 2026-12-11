@@ -550,6 +550,27 @@ class ReceiptError(OutlookMCPError):
         super().__init__(code, message.format(problem=shown), action)
 
 
+class ArgumentsNotExactError(OutlookMCPError):
+    """An act tool refused a call whose arguments weren't in the exact form its schema
+    types them (review of #317, R2-S1; ``intents/exact.py``), before any request.
+
+    The approval prompt draws the arguments as sent, and the MCP SDK would otherwise
+    rewrite them before the tool runs (drop an unknown one, parse JSON held in a string,
+    make "3" a 3): the person would approve one drawing and the server act on another.
+    ``problem`` is the server's own words for which argument and what it must be.
+    """
+
+    def __init__(self, tool: str, problem: str):
+        super().__init__(
+            "arguments_not_exact",
+            f"{tool} takes its arguments exactly as its schema types them, and {problem}. "
+            "The approval prompt draws what was sent, so nothing else is acted on. "
+            "Nothing was done.",
+            "Call again with each argument as a JSON value of its own type (a list as a "
+            "list, not as text), and no other arguments.",
+        )
+
+
 class ToolInputError(OutlookMCPError, ValueError):
     """A tool argument the caller can fix, raised as an anticipated failure.
 

@@ -46,6 +46,7 @@ from outlook_mcp.intents import capture_task as intent_capture_task
 from outlook_mcp.intents import catch_up as intent_catch_up
 from outlook_mcp.intents import compose as intent_compose
 from outlook_mcp.intents import envelope as intent_envelope
+from outlook_mcp.intents import exact as intent_exact
 from outlook_mcp.intents import find as intent_find
 from outlook_mcp.intents import follow_up as intent_follow_up
 from outlook_mcp.intents import ids as intent_ids
@@ -2696,6 +2697,9 @@ async def outlook_carry_out(
 # destructive annotations on all tools, then keeps the groups chosen near the
 # top of this module (`LOADED_GROUPS`, under "Which tools load").
 toolsets.configure(mcp, LOADED_GROUPS)
+# The act tools take their arguments exactly as their schema types them (review of #317,
+# R2-S1): the prompt draws what was sent, so nothing the SDK would rewrite is acted on.
+intent_exact.install(mcp)
 _report_the_selection(SELECTION, SELECTION_SOURCE, LOADED_TOOLS)
 
 

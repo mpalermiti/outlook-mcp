@@ -1,0 +1,159 @@
+"""An act tool takes its arguments exactly as its schema types them (review of #317, R2-S1).
+
+The approval prompt draws the arguments the agent sent. Left alone, the MCP SDK rewrites
+them before the tool runs: it drops an argument the tool doesn't take, parses JSON held in
+a string ("[3, 17]" becomes a list), and coerces "3" to 3. So a call could draw rows the
+server never measured, push a summary's line 1 off the screen, and still be carried out.
+An agent steered by mail it read could do that on purpose. The act tools refuse such a call
+before any request (``intents/exact.py``), and their advertised schema says no other
+arguments are taken (``additionalProperties: false``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+from mcp.client import Client
+from mcp.server.mcpserver import MCPServer
+
+from outlook_mcp import toolsets
+from outlook_mcp.errors import ArgumentsNotExactError
+from outlook_mcp.intents import exact
+
+# outlook_carry_out's advertised schema, as `toolsets.lean_input_schema` leaves it.
+SCHEMA = {
+    "properties": {
+        "summary": {"items": {"type": "string"}, "type": "array"},
+        "plan_id": {"type": "string"},
+        "skip": {"items": {"type": "integer"}, "type": "array"},
+    },
+    "required": ["summary", "plan_id"],
+    "type": "object",
+}
+LINES = ["Move 3 messages to «Archive»", "From a@example.com (3)"]
+PLAN = "c2Fw3l1PxGqW0Yb1x2PZ7Q"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"summary": LINES, "plan_id": PLAN},
+        {"summary": LINES, "plan_id": PLAN, "skip": None},
+        {"summary": LINES, "plan_id": PLAN, "skip": []},
+        {"summary": LINES, "plan_id": PLAN, "skip": [3, 17]},
+    ],
+    ids=["no-skip", "skip-null", "skip-empty", "skip-numbers"],
+)
+def test_arguments_in_their_exact_form_pass(arguments):
+    assert exact.problem(arguments, SCHEMA) is None
+
+
+@pytest.mark.parametrize(
+    ("arguments", "named"),
+    [
+        ({"summary": LINES, "plan_id": PLAN, "zz_note": ["x" * 70] * 20}, "zz_note"),
+        ({"summary": json.dumps(LINES) + " " * 800, "plan_id": PLAN}, "summary"),
+        ({"summary": [*LINES[:1], 3], "plan_id": PLAN}, "summary"),
+        ({"summary": {"0": LINES[0]}, "plan_id": PLAN}, "summary"),
+        ({"summary": LINES, "plan_id": PLAN, "skip": "[3," + " " * 800 + "17]"}, "skip"),
+        ({"summary": LINES, "plan_id": PLAN, "skip": ["0" * 400 + "3"]}, "skip"),
+        ({"summary": LINES, "plan_id": PLAN, "skip": [3.0]}, "skip"),
+        ({"summary": LINES, "plan_id": PLAN, "skip": [True]}, "skip"),
+        ({"summary": LINES, "plan_id": 42}, "plan_id"),
+        ({"summary": LINES}, "plan_id"),
+    ],
+    ids=[
+        "unknown-argument",
+        "summary-as-json-string",
+        "summary-with-a-number",
+        "summary-as-object",
+        "skip-as-padded-json-string",
+        "skip-of-strings",
+        "skip-of-floats",
+        "skip-of-booleans",
+        "plan-id-as-number",
+        "plan-id-missing",
+    ],
+)
+def test_arguments_not_in_their_exact_form_are_named(arguments, named):
+    found = exact.problem(arguments, SCHEMA)
+    assert found is not None and named in found, found
+
+
+def test_the_act_tools_that_take_exact_arguments():
+    """7b adds outlook_send and outlook_carry_out_far_reaching here when they land."""
+    assert {"outlook_carry_out"} <= exact.EXACT_TOOLS
+
+
+def _server(calls: list) -> MCPServer:
+    """A server with a tool of outlook_carry_out's signature, set up as the real one is."""
+    server = MCPServer("exact-test")
+
+    @server.tool(name="outlook_carry_out")
+    async def carry_out(summary: list[str], plan_id: str, skip: list[int] | None = None) -> dict:
+        calls.append({"summary": summary, "plan_id": plan_id, "skip": skip})
+        return {"ok": True}
+
+    for tool in server._tool_manager.list_tools():
+        tool.parameters = toolsets.lean_input_schema(tool.parameters)
+    exact.install(server)
+    return server
+
+
+async def _call(server: MCPServer, arguments: dict):
+    async with Client(server) as client:
+        listed = (await client.list_tools()).tools
+        result = await client.call_tool("outlook_carry_out", arguments)
+    return listed, result
+
+
+def test_an_inexact_call_is_refused_before_the_tool_runs_and_an_exact_one_runs():
+    calls: list = []
+    server = _server(calls)
+    for arguments in (
+        {"summary": LINES, "plan_id": PLAN, "zz_note": ["x" * 70] * 20},
+        {"summary": json.dumps(LINES), "plan_id": PLAN},
+        {"summary": LINES, "plan_id": PLAN, "skip": "[3, 17]"},
+        {"summary": LINES, "plan_id": PLAN, "skip": ["0" * 400 + "3"]},
+    ):
+        _, result = asyncio.run(_call(server, arguments))
+        assert result.is_error, arguments
+        text = result.content[0].text
+        assert "Nothing was done" in text and "exactly" in text, text
+    assert calls == []
+    listed, result = asyncio.run(_call(server, {"summary": LINES, "plan_id": PLAN, "skip": [3]}))
+    assert not result.is_error
+    assert calls == [{"summary": LINES, "plan_id": PLAN, "skip": [3]}]
+    (tool,) = listed
+    assert tool.input_schema["additionalProperties"] is False
+
+
+def test_the_refusal_is_an_anticipated_failure_that_names_the_argument():
+    error = ArgumentsNotExactError("outlook_carry_out", "skip is not a list of whole numbers")
+    assert error.code == "arguments_not_exact"
+    assert "outlook_carry_out" in str(error) and "skip is not" in str(error)
+    assert "Nothing was done" in str(error)
+
+
+def test_the_real_outlook_carry_out_refuses_an_inexact_call(monkeypatch):
+    import outlook_mcp.server as server
+
+    if server.mcp._tool_manager.get_tool("outlook_carry_out") is None:
+        pytest.skip("intents not loaded in this selection")
+    ran: list = []
+
+    async def fake_carry_out(*args, **kwargs):
+        ran.append(kwargs)
+        return {"outcome": "carried_out"}
+
+    monkeypatch.setattr(server.intent_act, "carry_out", fake_carry_out)
+    monkeypatch.setattr(server, "_get_graph_client", lambda ctx: None)
+    listed, result = asyncio.run(
+        _call(server.mcp, {"summary": LINES, "plan_id": PLAN, "zz_note": "x" * 900})
+    )
+    assert result.is_error and "zz_note" in result.content[0].text
+    assert ran == []
+    (tool,) = [t for t in listed if t.name == "outlook_carry_out"]
+    assert tool.input_schema["additionalProperties"] is False
