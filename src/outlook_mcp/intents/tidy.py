@@ -455,7 +455,7 @@ _READ_RECEIPTS = "Left out: {n} asking for a read receipt the sender could get"
 # rule's senders would hide what it keeps doing, so the plan is refused.
 NO_ROOM_FOR_SENDERS = (
     "This plan's summary needs more lines than one approval shows, and a summary never "
-    "hides what a plan does. Name fewer senders, so the rule's fit on one line."
+    "hides what a plan does. Name fewer senders, so the rule's senders fit on one line."
 )
 
 

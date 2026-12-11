@@ -25,6 +25,7 @@ Line 1, what keeps acting or can't be undone, is never the line that goes.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -36,6 +37,7 @@ from outlook_mcp.intents.says import (
     SAYS_MAX_LINES,
     check_says,
     display_width,
+    slot_line,
 )
 
 NOW = datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc)
@@ -339,6 +341,19 @@ _DRAFT = _rev(
     expect={"is_draft": True, **_ETAG},
     others_wrote={"subject": "Re: the long thread about next quarter's plans"},
 )
+_EVENT = _rev(
+    "delete_event",
+    "event",
+    6,
+    expect={**_ETAG, "attendees": []},
+    live={
+        "etag": _ETAG["etag"],
+        "is_organizer": True,
+        "calendar_owner_is_user": True,
+        "attendees": [],
+    },
+    others_wrote={"subject": "Dinner"},
+)
 _CONTACT = _rev("delete_contact", "contact", 7, expect=_ETAG, others_wrote={"name": "Sam Lee"})
 _TASK = _rev(
     "delete_task",
@@ -379,3 +394,109 @@ def test_an_undo_plan_past_eight_lines_is_refused_never_cut():
     with pytest.raises(ValueError, match="never hides") as refused:
         _undo([_UNREAD, _READ, _CATEGORIES, _FLAG, _DRAFT, _CONTACT, _TASK])
     assert str(refused.value) == undo.TOO_MANY_KINDS
+
+
+# ── Drawn as JSON: `"` and `\` take two columns (review of #317, S2) ───────
+#
+# Claude Code draws each summary line as a JSON string, so a `"` is drawn `\"` and a `\`
+# is drawn `\\`. A line measured at 62 but full of them was drawn up to 88 columns, two
+# rows, and two such lines hid line 1 at 8 lines. The measure counts each as 2, so every
+# line holds to 62 columns as drawn, whoever wrote the text in its slot.
+
+
+def _drawn(line: str) -> int:
+    """Columns ``line`` takes as the prompt draws it: the body of its JSON string, where
+    each character of an escape (``\\"``, ``\\\\``) is drawn as one column."""
+    body = json.dumps(line, ensure_ascii=False)[1:-1]
+    return display_width(body.translate({ord('"'): "x", ord("\\"): "x"}))
+
+
+def test_a_quote_or_a_backslash_counts_as_drawn():
+    assert display_width('"') == 2
+    assert display_width("\\") == 2
+    assert display_width('say "hi" \\ now') == _drawn('say "hi" \\ now')
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '"Q"' * 25,
+        "\\" * 80,
+        'Dinner at "Luigi\'s" \\ ' * 3,
+        '\\"' * 40,
+        'a"' * 50,
+        "«x»" + '"' * 70,
+    ],
+    ids=["quoted-q", "backslashes", "restaurant", "escaped-quotes", "a-quote", "guillemets"],
+)
+def test_a_slot_line_holds_to_62_columns_as_drawn(text):
+    for before, after in (("Rename it ", ""), ("Change the event ", ""), ("Move ", " back")):
+        line = slot_line(before, text, after, width=PROMPT_WIDTH)
+        assert _drawn(line) <= PROMPT_WIDTH, (line, _drawn(line))
+
+
+def test_schedules_longest_plan_with_quotes_is_drawn_within_62_columns():
+    """K8 with a title of quotes and a calendar name of backslashes: the agent's words and
+    the person's own, both in slots. Each line is one row as drawn."""
+    plan = _schedule(place=False, note=False)
+    item = plan["items"][0]
+    plan_id = plans.new_plan_id()
+    item["fields"]["agent_wrote"]["subject"] = '"Q"' * 25
+    item["calendar_name"] = "Kids\\School\\Pickups\\" * 4
+    item["marker"] = plans.plan_marker(plan_id, 0)
+    says_lines = plans.make_plan(
+        "schedule", plan_id=plan_id, account=ACCOUNT, zone=LONG_ZONE, made=NOW, items=[item]
+    )["says"]
+    assert len(says_lines) == SAYS_MAX_LINES
+    assert all(_drawn(line) <= PROMPT_WIDTH for line in says_lines), says_lines
+
+
+def test_undo_lines_with_other_peoples_quotes_are_drawn_within_62_columns():
+    event = {**_EVENT, "others_wrote": {"subject": 'Dinner at "Luigi\'s" \\ ' * 3}}
+    contact = {**_CONTACT, "others_wrote": {"name": '"Sam" \\ "Lee"' * 4}}
+    task = {**_TASK, "others_wrote": {"title": '\\"' * 25}}
+    says_lines = _undo([_DRAFT, _UNREAD, _FLAG, event, contact, task])["says"]
+    assert len(says_lines) == SAYS_MAX_LINES
+    assert all(_drawn(line) <= PROMPT_WIDTH for line in says_lines), says_lines
+
+
+def test_tidys_slots_and_senders_hold_to_62_columns_as_drawn():
+    target = {**_ARCHIVE_TARGET, "folder_path": 'Archive\\"2026"\\' * 8}
+    says_lines = _tidy(
+        [("newsletter@example.com", 60), ("billing@example.org", 40)], target=target
+    )["says"]
+    assert all(_drawn(line) <= PROMPT_WIDTH for line in says_lines), says_lines
+    with pytest.raises(ValueError, match="at most 35"):
+        tidy.check_category('"' * 20)
+
+
+# ── `skip` stays on one row (review of #317, S1) ──────────────────────────
+#
+# `skip` is the agent's argument and is drawn on the prompt. P-UI1 on Claude Code 2.1.346:
+# "skip: [10, …, 25]" (16 numbers, 64 columns) was one row; at 72 columns the list moved
+# under "skip:" onto three rows, and 30 numbers took a row each. Either hid line 1 of an
+# 8-line summary. The act tools refuse a skip drawn wider than 64 columns, before any
+# request: whatever the prompt showed, a call that could hide line 1 does nothing.
+
+
+def _skip_drawn(numbers: list[int]) -> int:
+    return len("[" + ", ".join(str(n) for n in numbers) + "]")
+
+
+def test_a_skip_drawn_on_one_row_is_taken():
+    sixteen = list(range(10, 26))
+    assert _skip_drawn(sixteen) == plans.SKIP_DRAWN_MAX == 64
+    assert plans.parse_skip(sixteen, 100) == frozenset(n - 1 for n in sixteen)
+    assert plans.parse_skip([100, 1, 50], 100) == frozenset({99, 0, 49})
+
+
+@pytest.mark.parametrize(
+    "numbers",
+    [list(range(10, 27)), list(range(10, 28)), list(range(1, 22)), list(range(10, 40))],
+    ids=["17-two-digit", "18-two-digit-measured", "21-from-1", "30-measured"],
+)
+def test_a_skip_too_long_for_one_row_is_refused(numbers):
+    assert _skip_drawn(numbers) > plans.SKIP_DRAWN_MAX
+    with pytest.raises(ValueError, match="one row") as refused:
+        plans.parse_skip(numbers, 100)
+    assert "fewer" in str(refused.value)

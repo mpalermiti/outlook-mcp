@@ -451,6 +451,19 @@ async def test_a_skip_outside_the_plan_is_refused_before_any_request(box, plan_s
     assert plan_store.state_of(env["plan_id"]) == "issued"
 
 
+async def test_a_skip_too_long_for_one_row_is_refused_before_any_request(box, plan_store):
+    """Review of #317, S1: P-UI1 on Claude Code 2.1.346 drew a skip of 18 numbers (72
+    columns) on three rows, which hid line 1 of an 8-line summary. Whatever the prompt
+    showed, that call does nothing; the plan stays, and a skip that fits one row runs."""
+    env = await make_plan(box, plan_store, n=45)
+    with pytest.raises(ValueError, match="one row"):
+        await run(box, plan_store, env, skip=list(range(10, 28)))
+    assert requests(box) == 0
+    assert plan_store.state_of(env["plan_id"]) == "issued"
+    result = await run(box, plan_store, env, skip=list(range(10, 26)))
+    assert sum(i["status"] == "skipped_by_request" for i in result["items"]) == 16
+
+
 async def test_skip_3_of_3_is_the_last_item(box, plan_store):
     env = await make_plan(box, plan_store)
     result = await run(box, plan_store, env, skip=[3])

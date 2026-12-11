@@ -9,8 +9,9 @@ read on the approval prompt is exactly what will be done.
 P-UI1 measured that prompt: at 80x24 a client shows the arguments whole and pushes
 the top off-screen, so
 
-- every line fits in **70 columns** (``SAYS_MAX_WIDTH``), measured as a terminal
-  draws it: wide East Asian characters take two, combining marks none;
+- every line fits in **70 columns** (``SAYS_MAX_WIDTH``), measured as the prompt
+  draws it: wide East Asian characters take two, combining marks none, and ``"`` and
+  ``\\`` two, since the prompt draws each line as a JSON string (``\\"``, ``\\\\``);
 - there are at most **8 lines** (``SAYS_MAX_LINES``); bulk plans aggregate, and a plan
   that can't show what it does in 8 is refused, never cut. It was 10 until Claude Code
   2.1.346, which draws two more rows on an act tool's approval prompt ("This tool: …"
@@ -142,6 +143,11 @@ _EMOJI_RANGES = (
     (0x1F900, 0x1F9FF), (0x1FA70, 0x1FAFF),  # supplemental pictographs, and extended-A
 )  # fmt: skip
 _EMOJI_STARTS = tuple(first for first, _ in _EMOJI_RANGES)
+# An approval prompt draws each summary line as a JSON string, so these two are drawn
+# escaped, two columns each (review of #317, S2). A line measured at 62 but full of them
+# was drawn up to 88, on two rows. Nothing else a line may hold is escaped: control,
+# separator and surrogate characters never reach one (``_check_line``).
+_DRAWN_ESCAPED = frozenset('"\\')
 
 
 def _is_mark(char: str) -> bool:
@@ -213,12 +219,16 @@ def joins_emoji(before: str, char: str, after: str) -> bool:
 
 
 def display_width(text: str) -> int:
-    """Columns ``text`` takes in a terminal, measured so it is never less than drawn: 2
-    for wide and fullwidth, 0 for combining. An emoji sequence counts each part as if
+    """Columns ``text`` takes on an approval prompt, measured so it is never less than
+    drawn: 2 for wide and fullwidth, 0 for combining, and 2 for ``"`` and ``\\``, which the
+    prompt draws escaped (``_DRAWN_ESCAPED``). An emoji sequence counts each part as if
     drawn alone (N2): a variation selector 1 (it can widen a one-column symbol to two),
     a zero-width joiner 1, and a regional indicator 2 (half a flag, or a letter alone)."""
     width = 0
     for char in text:
+        if char in _DRAWN_ESCAPED:
+            width += 2
+            continue
         if char in _SELECTORS:
             width += 1
             continue
