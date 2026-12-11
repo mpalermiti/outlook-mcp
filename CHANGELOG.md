@@ -42,6 +42,12 @@ type makes: the whole summary shows, with a row to spare.
 - `outlook_carry_out` refuses a `skip` too long to draw on one row of the prompt (more than 64
   columns, as `[3, 17]` is drawn; about 16 two-digit numbers) before any request, and says to
   leave out fewer items or plan fewer. Claude Code drew a longer one on three or more rows.
+- `outlook_carry_out` refuses, before any request, a call whose arguments aren't exactly as its
+  schema types them: an argument it doesn't take, or `summary` or `skip` sent as text, or item
+  numbers sent as strings. Claude Code's prompt draws the arguments as sent, and the MCP SDK
+  would otherwise have dropped, parsed or converted them, so a padded call could push the
+  summary's first line out of view and still be carried out. Its schema now says
+  `additionalProperties: false`.
 - `outlook_carry_out`'s description is one line: "summary: the `says` the person approved, as
   is. skip: item numbers". It no longer says "Changes only your own mailbox"; which plans it
   carries out is unchanged. The intent tools cost 17 fewer proxy tokens per turn.
