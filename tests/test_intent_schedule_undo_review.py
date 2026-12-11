@@ -656,25 +656,26 @@ def _crowd(box, n: int = schedule.CONFLICTS_MAX) -> None:
 @pytest.mark.parametrize(
     ("was", "now"), list(product((*schedule.SHOW_AS, "unknown"), schedule.SHOW_AS))
 )
-async def test_r9_every_line_fits_and_a_plan_that_can_be_done_fits_ten(box, plan_store, was, now):
+async def test_r9_every_line_fits_and_a_plan_that_can_be_done_fits_eight(box, plan_store, was, now):
     """The longest plan that can be carried out: another calendar, a long zone, a rename,
-    a new time, a place, a long note, a free/busy change and 10 overlaps."""
+    a new time, a free/busy change and 10 overlaps. With a place and a note too it needed
+    10 lines, which Claude Code 2.1.346's prompt can't show at 80x24: refused, never cut
+    (``test_intent_eight_lines.py``), and the refusal says to leave them out."""
     _crowd(box)
     box.event(1, subject="ת" * 80, start=24 * 60, key="bk:1", cal=KIDS, show_as=was)
     zone = "America/Argentina/ComodRivadavia"
-    env = await plan_schedule(
-        box,
-        plan_store,
-        config=Config(timezone=zone),
-        title="פגישה עם דנה 2" * 6,
-        start="2026-12-04T15:00",
-        end="2026-12-05T10:00",
-        place="ת" * 90,
-        body="x" * 900,
-        show_as=now,
-        key="bk:1",
-        calendar="Kids",
-    )
+    common = {
+        "config": Config(timezone=zone),
+        "title": "פגישה עם דנה 2" * 6,
+        "start": "2026-12-04T15:00",
+        "end": "2026-12-05T10:00",
+        "show_as": now,
+        "key": "bk:1",
+        "calendar": "Kids",
+    }
+    with pytest.raises(ValueError, match="leave out the place, the note or show_as"):
+        await plan_schedule(box, plan_store, place="ת" * 90, body="x" * 900, **common)
+    env = await plan_schedule(box, plan_store, **common)
     assert env["outcome"] == "planned"
     lines = env["plan"]["says"]
     assert len(lines) <= SAYS_MAX_LINES
@@ -685,7 +686,8 @@ async def test_r9_every_line_fits_and_a_plan_that_can_be_done_fits_ten(box, plan
 
 
 async def test_r9_a_review_only_plan_too_long_to_show_is_refused_not_cut(box, plan_store):
-    """With people, the same plan needs an eleventh line: refused, never cut."""
+    """With people, the same plan needs a line more than one approval shows: refused,
+    never cut."""
     _crowd(box)
     box.event(1, subject="Old", start=24 * 60, key="bk:1", cal=KIDS, show_as="oof")
     with pytest.raises(ValueError, match="hides"):

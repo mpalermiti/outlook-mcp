@@ -2673,8 +2673,13 @@ async def outlook_carry_out(
     plan_id: str,
     skip: list[int] | None = None,
 ) -> dict:
-    """Do a plan the person approved: pass its `says` unchanged as summary.
-    Changes only your own mailbox. skip: item numbers to leave out."""
+    """summary: the `says` the person approved, as is. skip: item numbers"""
+    # One row of Claude Code's approval prompt, not two (P-UI1 on 2.1.346, contracts
+    # §9.2): with 8 summary lines the prompt then has a row to spare at 80x24. What it
+    # does is its name; the person approves (review of #297, N9), and `summary` is what
+    # they approved, unchanged. "Changes only your own mailbox" is left out: the agent
+    # takes the act tool `next` offers, and the wrong one refuses naming the right one
+    # (plan_wrong_tool).
     return await intent_act.carry_out(
         _get_graph_client(ctx),
         tool="outlook_carry_out",

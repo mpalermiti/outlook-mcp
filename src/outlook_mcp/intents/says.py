@@ -11,7 +11,11 @@ the top off-screen, so
 
 - every line fits in **70 columns** (``SAYS_MAX_WIDTH``), measured as a terminal
   draws it: wide East Asian characters take two, combining marks none;
-- there are at most **10 lines** (``SAYS_MAX_LINES``); bulk plans aggregate.
+- there are at most **8 lines** (``SAYS_MAX_LINES``); bulk plans aggregate, and a plan
+  that can't show what it does in 8 is refused, never cut. It was 10 until Claude Code
+  2.1.346, which draws two more rows on an act tool's approval prompt ("This tool: …"
+  and "Yes, and don't ask again for this tool in this project"): at 80x24 a 10-line
+  summary then lost lines 1 and 2 off the top of the screen.
 
 **Other people's words.** The one place they appear is the «…» slot that names an
 event or message (``slot``). It holds the subject after ``sanitize_output``, with
@@ -58,7 +62,12 @@ from itertools import zip_longest
 from outlook_mcp.errors import PlanRefusedError
 from outlook_mcp.validation import sanitize_output
 
-SAYS_MAX_LINES = 10
+# P-UI1 on Claude Code 2.1.346 at 80x24 (2026-12-11; evals far-reaching-1211): the
+# approval prompt gives 23 rows from a summary's line 1 to its footer, and with a two-row
+# tool description 15 of them are Claude Code's own (13 on 2.1.340), so 8 lines is the
+# most it shows. outlook_carry_out's description takes one row, which leaves its 8 lines
+# one row to spare for the next client change.
+SAYS_MAX_LINES = 8
 SAYS_MAX_WIDTH = 70
 # P-UI1 at 80 columns: Claude Code draws a summary line 8 columns in, quoted and followed
 # by a comma, and wraps one of 70 onto a second row, so 10 lines of 70 don't fit 80x24.

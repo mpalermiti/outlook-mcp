@@ -564,6 +564,12 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # rule, mail to 5), -14, which buys back the window examples "(today, +7d, A/B)". find
 # 245, a 368-character description; the thirteen 2,290; default + intents 84 / 13,495;
 # `intents` alone 22 / 3,494; all groups 91 / 14,650: main's numbers. No raise.
+#
+# 1.36.2, P-UI1 on Claude Code 2.1.346 (two more rows on every act tool's approval
+# prompt): `outlook_carry_out`'s description takes one row, a 66-character line, where
+# it took two (132 characters), so 8 summary lines leave a row to spare at 80x24.
+# carry_out 103 (-17); the thirteen 2,273; default + intents 84 / 13,479; `intents`
+# alone 22 / 3,477; all groups 91 / 14,633. No ceiling moves.
 INTENT_TOOLS_CEILING = 2_290
 INTENTS_SELECTION_CEILING = 13_600
 

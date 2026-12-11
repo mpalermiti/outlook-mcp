@@ -1,0 +1,381 @@
+"""Eight lines: P-UI1 on Claude Code 2.1.346 (contracts §5.1, §9.2).
+
+Claude Code 2.1.346 draws two more rows on every act tool's approval prompt than 2.1.340
+did: "This tool: outlook — …" under the description, and "2. Yes, and don't ask again for
+this tool in this project". So at 80x24 the rows beside the summary went from 13 to 15,
+and a summary of more than 8 lines lost its first lines off the top of the screen
+(evals ``probes/p-ui1/far-reaching-1211.results.md``: the shipped ``outlook_carry_out``
+hid lines 1 and 2 of a 10-line summary). Every act summary is now at most 8 lines
+(``says.SAYS_MAX_LINES``), and ``outlook_carry_out``'s description takes one row, not two,
+which leaves one row spare for the next client change.
+
+What each summarizer does with a plan that needed 9 or 10 lines:
+
+- **tidy** aggregates (§5.1, "bulk plans aggregate"): a plan with ``from_now_on`` has one
+  line left for this run's senders, "From a (31) and 69 from other senders". The rule's
+  own sender lines are what it keeps doing, so they are never folded: when even one
+  sender line has no room, the plan is refused and told to name fewer senders.
+- **schedule** is one event, nothing to aggregate: refused, never cut, and told what to
+  leave out (``schedule.TOO_LONG``).
+- **undo** shows every effect and every reason something was left out (7a step 4): refused,
+  never cut (``undo.TOO_MANY_KINDS``).
+
+Line 1, what keeps acting or can't be undone, is never the line that goes.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from outlook_mcp.intents import plans, schedule, shapes, tidy, undo
+from outlook_mcp.intents.says import (
+    FROM_NOW_ON,
+    PROMPT_WIDTH,
+    SAYS_MAX_LINES,
+    check_says,
+    display_width,
+)
+
+NOW = datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc)
+ACCOUNT = "owner@example.com"
+ZONE = "America/Los_Angeles"
+LONG_ZONE = "America/Argentina/ComodRivadavia"
+
+
+def _fits(lines: list[str]) -> None:
+    assert 1 <= len(lines) <= SAYS_MAX_LINES, lines
+    assert all(display_width(line) <= PROMPT_WIDTH for line in lines), lines
+
+
+# ── The cap ───────────────────────────────────────────────────────────────
+
+
+def test_eight_lines_is_the_most_an_act_summary_has():
+    assert SAYS_MAX_LINES == 8
+    eight = [f"Line {n:02d} " + "x" * 54 for n in range(8)]
+    assert check_says(eight) == eight
+    with pytest.raises(ValueError, match="1 to 8 lines"):
+        check_says([*eight, "Line 09"])
+
+
+def test_a_review_only_preview_keeps_one_line_more_than_a_summary():
+    """A blocked plan's preview adds "Review only: …" ahead of the type's lines. It is
+    never carried out, so it never reaches an approval prompt."""
+    plan = {"says": [f"Line {n}" for n in range(SAYS_MAX_LINES)]}
+    blocked = {"later_version": True, "read_only": False, "missing": [], "needs_setting": []}
+    shown = plans.review_only(plan, blocked)["says"]
+    assert len(shown) == SAYS_MAX_LINES + 1
+    assert shown[0].startswith(plans.REVIEW_ONLY)
+
+
+# ── tidy: a plan with `from_now_on` folds this run's senders into one line ─
+
+_SOURCE = {
+    "folder_id": "AAMkInboxSub",
+    "folder_path": "Inbox/Newsletters and announcements/2026/Vendors and partners",
+}
+_ARCHIVE_TARGET = {
+    "folder_id": "AAMkVendorUpdates",
+    "folder_path": "Archive by year/2026/Vendors and partners/Client updates",
+    "well_known": None,
+    "within": None,
+}
+_DELETED = {
+    "folder_id": "AAMkDeleted",
+    "folder_path": "Deleted Items",
+    "well_known": "deleteditems",
+    "within": None,
+}
+# Five senders whose addresses fill both of the rule's sender lines to 62 columns.
+_FIVE = [
+    ("news@example.com", 19),
+    ("hr@example.org", 15),
+    ("it@example.net", 11),
+    ("newsletter@example.com", 31),
+    ("billing@example.org", 24),
+]
+
+
+def _rows(counts: list[tuple[str, int]]) -> list[dict]:
+    rows, i = [], 0
+    for address, n in counts:
+        for _ in range(n):
+            rows.append(
+                {
+                    "id": f"AAMkInvented{i:03d}",
+                    "from": {"emailAddress": {"address": address}},
+                    "receivedDateTime": f"2026-{1 + i // 31 % 4:02d}-{1 + i % 28:02d}T17:00:00Z",
+                    "subject": f"Invented {i}",
+                }
+            )
+            i += 1
+    return rows
+
+
+def _tidy(counts, *, action="move", target=_ARCHIVE_TARGET, read_receipts=0, **kwargs) -> dict:
+    return tidy.build_plan(
+        plan_id=plans.new_plan_id(),
+        account=ACCOUNT,
+        zone=ZONE,
+        made=NOW,
+        action=action,
+        selection={
+            "from": [address for address, _ in counts],
+            "from_domain": [],
+            "older_than": None,
+            "newer_than": None,
+            "unread": None,
+        },
+        source=_SOURCE,
+        target=target,
+        rows=_rows(counts),
+        total=1284,
+        exact=True,
+        read_receipts=read_receipts,
+        **kwargs,
+    )
+
+
+def test_tidys_longest_rule_plan_folds_its_senders_into_one_line():
+    """10 lines in 1.36.1: the rule's 4, the action, which, received and 3 sender lines.
+    Now 8: the rule's lines stay whole, line 1 first, and this run's senders take one."""
+    says_lines = _tidy(_FIVE, from_now_on="rule")["says"]
+    assert says_lines == [
+        "From now on, without asking: move new mail from 5 senders",
+        "The rule moves it to «Archive by year/…/Client updates»",
+        "Rule senders: news@example.com, hr@example.org, it@example.net",
+        "More rule senders: newsletter@example.com, billing@example.org",
+        "Move 100 messages to «Archive by year/…/Client updates»",
+        "Which: the oldest 100 of 1,284 in «…/Vendors and partners»",
+        "Received 1 Jan 2026 to 16 Apr 2026",
+        "From newsletter@example.com (31) and 69 from other senders",
+    ]
+    _fits(says_lines)
+
+
+def test_one_sender_line_names_every_sender_when_they_fit():
+    counts = [("newsletter@example.com", 60), ("billing@example.org", 40)]
+    says_lines = _tidy(counts, from_now_on="rule")["says"]
+    assert says_lines[0].startswith(FROM_NOW_ON)
+    assert says_lines[-1] == "From newsletter@example.com (60), billing@example.org (40)"
+    _fits(says_lines)
+
+
+def test_one_sender_line_passes_over_an_address_too_long_for_it():
+    """As the two-line packing does (review S2): a sender that doesn't fit is counted
+    with the others, and the next one that fits is named."""
+    long = "weekly.digest@announcements.example.com"  # fits a rule line, not this one
+    counts = [(long, 50), ("hr@example.org", 30), ("it@example.net", 20)]
+    plan = _tidy(counts, from_now_on="rule")
+    assert plan["says"][2:4] == [
+        f"Rule senders: {long}",
+        "More rule senders: hr@example.org, it@example.net",
+    ]
+    assert plan["says"][-1] == "From hr@example.org (30) and 70 from other senders"
+    _fits(plan["says"])
+
+
+def test_an_override_plan_keeps_its_one_sender_on_one_line():
+    """The override's longest: its 2 lines, a move into a folder inside Deleted Items and
+    its fixed line, one left out for a read receipt, which, received: 7, and the sender."""
+    sender = "quarterly.newsletters@members-updates.example.com"
+    plan = _tidy(
+        [(sender, 99)],
+        target={
+            "folder_id": "AAMkOldNews",
+            "folder_path": "Deleted Items/Old newsletters/2025/Vendors and partners",
+            "well_known": None,
+            "within": "deleteditems",
+        },
+        read_receipts=1,
+        from_now_on="other",
+    )
+    assert len(plan["says"]) == SAYS_MAX_LINES
+    assert plan["says"][0].startswith(FROM_NOW_ON)
+    assert plan["says"][-1] == f"From {sender} (99)"
+
+
+def test_a_rule_plan_with_no_line_left_for_its_senders_is_refused():
+    """A rule that deletes, its senders on two lines, and one left out for a read receipt:
+    8 lines before any sender line. The rule's senders are what it keeps doing, so they
+    are never folded: the plan is refused, and fewer senders fit."""
+    counts = [(address, n - 1 if address == "it@example.net" else n) for address, n in _FIVE]
+    with pytest.raises(ValueError, match="fewer senders") as refused:
+        _tidy(counts, action="delete", target=_DELETED, read_receipts=1, from_now_on="rule")
+    assert str(refused.value) == tidy.NO_ROOM_FOR_SENDERS
+    few = [("newsletter@example.com", 60), ("billing@example.org", 39)]
+    plan = _tidy(few, action="delete", target=_DELETED, read_receipts=1, from_now_on="rule")
+    assert plan["says"][0] == "From now on, without asking, DELETE new mail from 2 senders"
+    _fits(plan["says"])
+
+
+# ── schedule: one event, nothing to aggregate: refused, never cut ───────
+
+
+def _when(minutes: int) -> dict:
+    return shapes.when_at(NOW + timedelta(minutes=minutes), LONG_ZONE)
+
+
+def _schedule(*, place: bool = True, note: bool = True, show_as: str = "workingElsewhere"):
+    """Schedule's longest plan that 1.36.1 carried out (P-UI1's K1): an update by key on
+    a named calendar, renamed and moved, in a long zone, with a place, a note, a changed
+    free/busy and 10 overlaps; right-to-left old and new titles."""
+    plan_id = plans.new_plan_id()
+    item = {
+        "op": "update_by_key",
+        "calendar_id": "AAMkCalKids",
+        "calendar_name": "Kids and school pickups, every term",
+        "own_calendar": True,
+        "fields": {
+            "agent_wrote": {
+                "subject": "اجتماع مع سارة 3",
+                "location": "Dental surgery, 4th floor, 1200 Main Street" if place else None,
+                "body": "Bring the insurance card and the referral letter" if note else None,
+            },
+            "start": _when(60 * 26),
+            "end": _when(60 * 50),
+            "online": False,
+            "recurrence": None,
+            "show_as": show_as,
+            "key": "booking:ABC123",
+        },
+        "attendees": [],
+        "marker": plans.plan_marker(plan_id, 0),
+        "from_message_id": None,
+        "availability": "no_attendees",
+        "conflicts": [
+            {"id": f"AAMkConflict{n}", "start": _when(60 * 26), "end": _when(60 * 27)}
+            for n in range(schedule.CONFLICTS_MAX)
+        ],
+        "notify": [],
+        "existing": shapes.event_ref(
+            id="AAMkEventOld",
+            etag='W/"CQAAABYAAA0001"',
+            series_master_id=None,
+            type="singleInstance",
+            is_organizer=True,
+            own_calendar=True,
+            start=_when(60 * 2),
+            end=_when(60 * 3),
+            organizer=shapes.who(ACCOUNT, known=True),
+            attendees=[],
+            subject="פגישה עם דנה 2",
+        ),
+        "existing_show_as": "free",
+    }
+    return plans.make_plan(
+        "schedule", plan_id=plan_id, account=ACCOUNT, zone=LONG_ZONE, made=NOW, items=[item]
+    )
+
+
+@pytest.mark.parametrize(
+    ("place", "note"),
+    [(True, True), (True, False), (False, True)],
+    ids=["10-lines", "9-without-the-note", "9-without-the-place"],
+)
+def test_a_schedule_plan_past_eight_lines_is_refused_never_cut(place, note):
+    with pytest.raises(ValueError, match="never hides") as refused:
+        _schedule(place=place, note=note)
+    assert str(refused.value) == schedule.TOO_LONG
+    assert "leave out the place, the note or show_as" in schedule.TOO_LONG
+
+
+def test_schedules_longest_plan_that_fits_is_eight_lines():
+    """Without the place and the note, the same change fits: line 1 is the event."""
+    says_lines = _schedule(place=False, note=False)["says"]
+    assert len(says_lines) == SAYS_MAX_LINES
+    assert says_lines[0] == "Change the event «פגישה עם דנה 2»"
+    assert says_lines[-2:] == [
+        "Show as working elsewhere (was free)",
+        "Overlaps 10 or more other events",
+    ]
+    _fits(says_lines)
+
+
+def test_what_schedule_says_to_leave_out_always_brings_a_plan_within_eight():
+    """The lines nothing can leave out: the change, the rename, the calendar, the time on
+    two lines, what it was and the overlaps: 7, with the free/busy left as it is."""
+    says_lines = _schedule(place=False, note=False, show_as="free")["says"]
+    assert len(says_lines) == 7
+    _fits(says_lines)
+
+
+# ── undo: every effect has its line: refused, never cut ──────────────────
+
+_ETAG = {"etag": 'W/"CQAAABYAAA0009"'}
+
+
+def _rev(op: str, kind: str, n: int, **extra) -> dict:
+    base = {
+        "op": op,
+        "kind": kind,
+        "id": f"AAMk{kind}{n:03d}",
+        "parent": "AAMkList" if kind == "task" else None,
+        "set": {},
+        "expect": {},
+        "live": {},
+    }
+    return {**base, **extra}
+
+
+_UNREAD = _rev("restore_read_state", "message", 1, set={"isRead": False}, expect={"isRead": True})
+_READ = _rev("restore_read_state", "message", 2, set={"isRead": True}, expect={"isRead": False})
+_CATEGORIES = _rev(
+    "restore_categories", "message", 3, set={"categories": []}, expect={"categories": ["A"]}
+)
+_FLAG = _rev(
+    "restore_flag",
+    "message",
+    4,
+    set={"flag": None},
+    expect={"flag": {"status": "flagged", "start": None, "due": None}},
+)
+_DRAFT = _rev(
+    "draft_to_deleted_items",
+    "draft",
+    5,
+    expect={"is_draft": True, **_ETAG},
+    others_wrote={"subject": "Re: the long thread about next quarter's plans"},
+)
+_CONTACT = _rev("delete_contact", "contact", 7, expect=_ETAG, others_wrote={"name": "Sam Lee"})
+_TASK = _rev(
+    "delete_task",
+    "task",
+    8,
+    expect=_ETAG,
+    others_wrote={"title": "Send the invoice to accounts before Friday"},
+)
+# Two lines of what was left out.
+_LEFT = {"changed_since": 12, "no_version": 1, "would_notify": 2, "gone": 3, "already_so": 4}
+
+
+def _undo(items: list[dict]) -> dict:
+    return plans.make_plan(
+        "undo",
+        plan_id=plans.new_plan_id(),
+        account=ACCOUNT,
+        zone="UTC",
+        made=NOW,
+        items=items,
+        receipt={"run": None, "from_tool": "outlook_compose", "made": "2026-12-03T16:00:00Z"},
+        not_undone=_LEFT,
+    )
+
+
+def test_undos_longest_plan_is_eight_lines_with_what_cant_be_undone_first():
+    says_lines = _undo([_UNREAD, _CATEGORIES, _FLAG, _DRAFT, _CONTACT, _TASK])["says"]
+    assert len(says_lines) == SAYS_MAX_LINES
+    assert says_lines[0] == "Can't be undone: delete the contact «Sam Lee»"
+    assert says_lines[-2].startswith("Left out: ")
+    assert says_lines[-1].startswith("Also left out: ")
+    _fits(says_lines)
+
+
+def test_an_undo_plan_past_eight_lines_is_refused_never_cut():
+    """One effect more, "Mark 1 message read again": 9 lines, and every one is something
+    it does or something it leaves out."""
+    with pytest.raises(ValueError, match="never hides") as refused:
+        _undo([_UNREAD, _READ, _CATEGORIES, _FLAG, _DRAFT, _CONTACT, _TASK])
+    assert str(refused.value) == undo.TOO_MANY_KINDS

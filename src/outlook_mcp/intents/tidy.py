@@ -28,12 +28,17 @@ acting after the call, so such a plan routes ``far_reaching`` (§5.2), whose act
 later version adds: the plan comes back for review only (``blocked``, "needs a later
 version") and is not stored.
 
-**What the person reads** (``summarize``): at most 10 lines, from fixed templates.
-Every line of a plan that can be carried out holds to 62 columns (``says.PROMPT_WIDTH``,
-as schedule and undo), and a last check refuses one that doesn't. P-UI1 on Claude Code
-2.1.340 (2026-12-09): a line of 66 to 70 columns wraps onto a second row of an
-80-column approval prompt, and tidy's longest summary at 70 hid its first line on
-80×24. A rule's lines (far-reaching, blocked until 7b step 2) are that step's.
+**What the person reads** (``summarize``): at most 8 lines (``says.SAYS_MAX_LINES``),
+from fixed templates. Every line of a plan that can be carried out holds to 62 columns
+(``says.PROMPT_WIDTH``, as schedule and undo), and a last check refuses one that doesn't.
+P-UI1 on Claude Code 2.1.340 (2026-12-09): a line of 66 to 70 columns wraps onto a
+second row of an 80-column approval prompt, and tidy's longest summary at 70 hid its
+first line on 80×24. On 2.1.346 (2026-12-11) the prompt has two rows more, so 8 lines,
+not 10: a plan that can be carried out has at most 8 already, and one with
+``from_now_on`` folds this run's senders into one line, "From a (31) and 69 from other
+senders" (bulk plans aggregate, §5.1). The rule's own sender lines are what it keeps
+doing, so they never fold: a plan with no line left for this run's senders is refused.
+A rule's widths (far-reaching, blocked until 7b step 2) are that step's.
 Folder paths and category names are the user's own words and may be
 right-to-left, so each sits in its line's «…» slot (``says.py``, review R2-2).
 Senders are addresses, which are ASCII. Nothing here is other people's text but the
@@ -72,6 +77,7 @@ from outlook_mcp.intents.people import parse_time, sender_of
 from outlook_mcp.intents.says import (
     FROM_NOW_ON,
     PROMPT_WIDTH,
+    SAYS_MAX_LINES,
     SLOT_MAX_WIDTH,
     display_width,
     slot,
@@ -444,7 +450,13 @@ _WHERE = {
     ("well_known", "junkemail"): "That folder is Junk Email",
 }
 _READ_RECEIPTS = "Left out: {n} asking for a read receipt the sender could get"
-SAYS_LINES = 10
+# P-UI1 on Claude Code 2.1.346: a plan with a rule whose senders take two lines, that also
+# leaves mail out for read receipts, has 8 lines before this run's senders. Folding the
+# rule's senders would hide what it keeps doing, so the plan is refused.
+NO_ROOM_FOR_SENDERS = (
+    "This plan's summary needs more lines than one approval shows, and a summary never "
+    "hides what a plan does. Name fewer senders, so the rule's fit on one line."
+)
 
 
 def _room(before: str, after: str = "", width: int = PROMPT_WIDTH) -> int:
@@ -597,13 +609,38 @@ def _packed(openings: tuple[str, ...], parts: list[str]) -> tuple[list[str], lis
     return lines, rest
 
 
+def _one_sender_line(senders: list[Mapping[str, Any]], covered: int) -> str:
+    """This run's senders in one line, for a plan with ``from_now_on`` (P-UI1 on Claude
+    Code 2.1.346): "From a (60), b (40)" when every message's sender fits, else the top
+    ones that do and a count, "From a (31) and 69 from other senders". A sender that
+    doesn't fit is passed over and counted with the others, as ``_packed`` does."""
+
+    def line(parts: list[str], others: int) -> str:
+        count = f" and {others:,} from other senders" if others else ""
+        return "From " + ", ".join(parts) + count
+
+    shown: list[str] = []
+    counted = 0
+    for sender in senders:
+        trial = [*shown, f"{sender['address']} ({sender['count']:,})"]
+        if display_width(line(trial, covered - counted - sender["count"])) <= PROMPT_WIDTH:
+            shown, counted = trial, counted + sender["count"]
+    if not shown:
+        n = len(senders)
+        return f"From {n} sender{'' if n == 1 else 's'} with an address too long to show here"
+    return line(shown, covered - counted)
+
+
 def _sender_lines(plan: Mapping[str, Any], room: int) -> list[str]:
-    """The top senders in at most ``room`` lines (2 or 3): one "From" line, one "Also
-    from" line when there is room, then the messages from senders not shown."""
+    """The top senders in at most ``room`` lines (1 to 3): one "From" line, one "Also
+    from" line when there is room, then the messages from senders not shown. With one
+    line (a plan with ``from_now_on``), ``_one_sender_line``."""
     senders = plan["by_sender"]
     covered = plan["count"]["covered"]
     if not senders:
         return ["From senders with no address Outlook can show"]
+    if room == 1:
+        return [_one_sender_line(senders, covered)]
     parts = [f"{s['address']} ({s['count']:,})" for s in senders]
     openings = ("From ", "Also from ")[: room - 1]
     lines, rest = _packed(openings, parts)
@@ -660,11 +697,13 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
     if plan["read_receipts"]:
         head.append(_READ_RECEIPTS.format(n=plan["read_receipts"]))
     head += [_which_line(plan), _received_line(plan)]
-    # At most 8 lines come before the senders (a rule's 4, the action, read receipts,
-    # which and received; a rule never moves into a bin), so 2 or 3 remain for them.
-    room = min(3, SAYS_LINES - len(head))
-    if room < 2:
-        raise ValueError("this plan's summary would pass 10 lines")
+    # Without from_now_on at most 5 lines come before the senders (the action, where,
+    # read receipts, which, received), so 3 remain for them. With it, up to 8 (a rule's
+    # 4, the action, read receipts, which and received; a rule never moves into a bin):
+    # 1 or 2 remain, or none, and then the plan is refused (P-UI1, Claude Code 2.1.346).
+    room = min(3, SAYS_MAX_LINES - len(head))
+    if room < 1:
+        raise ValueError(NO_ROOM_FOR_SENDERS)
     lines = [*head, *_sender_lines(plan, room)]
     # The last check (review of #312, N4): a plan that can be carried out never shows a
     # line its approval prompt would wrap. A template that grows past 62 refuses the plan

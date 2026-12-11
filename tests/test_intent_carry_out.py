@@ -575,15 +575,19 @@ async def test_a_run_cancelled_mid_batch_leaves_those_items_unknown_and_never_re
     assert len(writes(box)) == sent
 
 
-def test_the_description_fits_the_two_lines_an_approval_prompt_folds_to():
-    """P-UI1 amendment rule 4: an act tool's description stays within the two lines
-    Claude Code shows folded. Measured at 80x24 (Claude Code 2.1.335): the box wraps a
-    line past 70 columns, and a third line is cut, so two lines of at most 68."""
+def test_the_description_takes_one_row_of_the_approval_prompt():
+    """P-UI1 amendment rule 4: an act tool's description stays within what Claude Code
+    shows folded. Measured at 80x24 (Claude Code 2.1.335): the box wraps a line past 70
+    columns, and a third line is cut, so lines of at most 68. On Claude Code 2.1.346 the
+    prompt has two rows more (evals far-reaching-1211), so the description takes one row,
+    not two: a row to spare at 8 summary lines. It still says what the agent passes:
+    the `says` the person approved as `summary`, as is, and item numbers as `skip`."""
     import outlook_mcp.server as server
 
     tool = server.mcp._tool_manager.get_tool(CARRY_OUT)
     if tool is None:
         pytest.skip("intents not loaded in this selection")
-    lines = tool.description.splitlines()
-    assert len(lines) <= 2
-    assert all(len(line) <= 68 for line in lines), lines
+    (line,) = tool.description.splitlines()
+    assert len(line) <= 68, line
+    for needed in ("summary", "`says`", "the person approved", "as is", "skip", "item numbers"):
+        assert needed in line, needed

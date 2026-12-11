@@ -1,7 +1,8 @@
 """A plan's `says` lines: the summary a person approves (contracts §5.1, amendment P-UI1).
 
 P-UI1 measured what an approval prompt shows at 80x24: every line must fit in 70
-columns, and there are at most 10 of them. The lines are fixed server templates;
+columns, and there are at most 8 of them (10 until Claude Code 2.1.346 drew two more
+rows on the prompt: ``test_intent_eight_lines.py``). The lines are fixed server templates;
 the one place another person's words appear is the «…» slot that names an event
 or message, and nothing there may break out of it, reorder the text around it,
 or add a line. The act tools compare the `summary` they are given with the lines
@@ -25,7 +26,7 @@ from outlook_mcp.intents.says import (
 
 
 def test_the_limits_are_the_amendments():
-    assert SAYS_MAX_LINES == 10
+    assert SAYS_MAX_LINES == 8
     assert SAYS_MAX_WIDTH == 70
     assert says.SLOT_MAX_WIDTH == 60
 
@@ -145,8 +146,8 @@ def test_bad_lines_are_refused(lines):
         check_says(lines)
 
 
-def test_ten_lines_of_70_pass():
-    lines = [f"Line {n:02d}" + "x" * 63 for n in range(10)]
+def test_eight_lines_of_70_pass():
+    lines = [f"Line {n:02d}" + "x" * 63 for n in range(8)]
     assert check_says(lines) == lines
 
 
