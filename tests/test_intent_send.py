@@ -18,7 +18,7 @@ What these hold, row by row of §9.3 and §12.7's test list:
   and takes the mark off; a mark that isn't this call's is never taken off.
 - **The send** goes once: a 429 is sent again, a 5xx or no answer never is, and says
   the message may have gone, leaving the mark; a 4xx takes the mark off.
-- **The summary**: 62 columns, 9 lines (after P-UI1), every recipient by address with its mark,
+- **The summary**: 62 columns, 8 lines (after P-UI1), every recipient by address with its mark,
   a lookalike's two lines, a send time and its zone, the files, and the text's check.
 - **compose and send agree**: ``ready_to_send`` round-trips.
 """
@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import pickle
 import secrets
+import unicodedata
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -50,7 +51,7 @@ from outlook_mcp.intents.compose import compose
 from outlook_mcp.intents.ids import IdFamily
 from outlook_mcp.intents.people import build_sent_table
 from outlook_mcp.intents.resolver import open_lookup
-from outlook_mcp.intents.says import display_width
+from outlook_mcp.intents.says import SAYS_MAX_LINES, display_width, slot_line
 from outlook_mcp.intents.send import send
 from outlook_mcp.intents.store import MAX_ENTRIES
 from outlook_mcp.intents.undo import plan_undo
@@ -187,7 +188,7 @@ async def test_a_withheld_mail_send_refuses_before_any_request(fake):
     [
         ("Can't be undone: send this email now", None),
         ([], None),
-        (["x"] * 10, None),  # 9 lines at most (after P-UI1)
+        (["x"] * 9, None),  # 8 lines at most (after P-UI1 on Claude Code 2.1.346)
         ([7], None),
         (PLAIN, "not a handle"),
         (PLAIN, 7),
@@ -647,7 +648,7 @@ async def test_more_recipients_than_the_summary_can_name_are_refused(fake):
     fake.drafts.add(draft_row(to=many))
     refusal = await refused(fake, "send_unshowable")
     text = str(refusal)
-    assert "approval shows 9" in text and "fewer recipients (outlook_compose)" in text
+    assert "approval shows 8" in text and "fewer recipients (outlook_compose)" in text
     assert "and 2" not in text and "more" not in text.split("Make")[0]
     assert writes(fake) == []
 
@@ -785,13 +786,30 @@ async def test_a_summary_with_hidden_or_changed_characters_is_refused(fake, line
 
 
 @pytest.mark.asyncio
-async def test_canonically_equal_text_is_the_same_line(fake):
-    """Lines compare after NFC, as the plan tools' do: what is drawn the same is the same."""
-    fake.drafts.add(draft_row(subject="Café"))
+@pytest.mark.parametrize(
+    ("subject", "form"),
+    [("Café", "NFD"), ("한국어 회의 " * 8, "NFD"), ("Ångström", "NFKD")],
+    ids=["latin-accent", "hangul", "angstrom"],
+)
+async def test_a_summary_sent_in_another_normal_form_is_refused(fake, subject, form):
+    """Lines compare exactly as sent, as the plan tools' do since 1.36.2 (review of #317,
+    R3-S1): the prompt draws the line the agent sent, and decomposed Hangul is drawn wider
+    than the stored line it stands for, past one row. Every recomputed line is NFC, so
+    ``ready_to_send.summary`` passed unchanged is sent."""
+    fake.drafts.add(draft_row(subject=subject))
     lines = await ready_lines(fake)
-    decomposed = [line.replace("é", "é") for line in lines]
-    assert decomposed != lines
-    assert (await call(fake, decomposed))["outcome"] == "sent"
+    sent = [unicodedata.normalize(form, line) for line in lines]
+    assert sent != lines and all(unicodedata.is_normalized("NFC", line) for line in lines)
+    refusal = await refused(fake, "send_mismatch", sent)
+    assert "subject" in str(refusal)
+    assert writes(fake) == []
+    assert (await call(fake, lines))["outcome"] == "sent"
+
+
+def test_decomposed_hangul_in_a_subject_is_wider_than_its_line():
+    line = slot_line("Subject: ", "한국어 회의 " * 8, width=drafts.WIDTH)
+    assert display_width(line) <= drafts.WIDTH
+    assert display_width(unicodedata.normalize("NFD", line)) > drafts.WIDTH
 
 
 # ── Between the read and the send (review of #309, B1) ────────────────────
@@ -1189,17 +1207,17 @@ def summary_of(draft: drafts.Draft, letters: set[str] = frozenset()) -> list[str
 
 
 def test_every_line_fits_62_columns_and_starts_with_a_latin_letter():
-    """A draft that uses most kinds of line, at the 9 lines a send's approval shows."""
+    """A draft that uses most kinds of line, at the 8 lines a send's approval shows."""
     draft = _draft(
         to=("pat@example.org",),
         cc=("kim@contoso.com",),
         sender="alias@example.com",
         subject="A subject that goes on and on and on, well past what one line holds",
         send_time="2026-12-09T17:00:00Z",
-        files=[file("a" * 80 + ".pdf"), file("b.xlsx"), file("pic.png", inline=True)],
+        files=[file("a" * 80 + ".pdf"), file("b.xlsx")],
     )
     lines = summary_of(draft)
-    assert len(lines) == 9
+    assert len(lines) == 8
     for line in lines:
         assert display_width(line) <= 62, line
         assert line[0].isascii() and line[0].isalpha(), line
@@ -1326,37 +1344,40 @@ def test_the_files_lines():
 
 
 def test_the_second_files_name_waits_for_room():
-    """It is added only when it can be the ninth line or earlier: the files then
+    """It is added only when it can be the eighth line or earlier: the files then
     aggregate to a count, a total and the first name, and the check binds the rest.
     Never a line cut to make room (after P-UI1)."""
     files = [file("a.pdf"), file("b.pdf")]
+    six = tuple(f"someone{n}@example.org" for n in range(6))
+    roomy = summary_of(_draft(to=six, files=files), letters=set(six))
+    assert len(roomy) == 8 and roomy[-2] == "And «b.pdf»"
     eight = tuple(f"someone{n}@example.org" for n in range(8))
-    roomy = summary_of(_draft(to=eight, files=files), letters=set(eight))
-    assert len(roomy) == 9 and roomy[-2] == "And «b.pdf»"
-    ten = tuple(f"someone{n}@example.org" for n in range(10))
-    full = summary_of(_draft(to=ten, files=files), letters=set(ten))
-    assert len(full) == 9 and not any(line.startswith("And «") for line in full)
+    full = summary_of(_draft(to=eight, files=files), letters=set(eight))
+    assert len(full) == 8 and not any(line.startswith("And «") for line in full)
     assert "Files: 2 (2 KB); first «a.pdf»" in full
 
 
-def test_nine_lines_and_no_more():
-    """A tenth line is never added and recipients never aggregate: a draft whose names
-    need a tenth line is refused whole (§9.3; after P-UI1)."""
-    assert drafts.SUMMARY_MAX_LINES == 9
-    twelve = tuple(f"someone{n}@example.org" for n in range(12))
-    with pytest.raises(drafts.Unshowable, match="needs 10 lines, and an approval shows 9"):
-        summary_of(_draft(to=twelve), letters=set(twelve))
-    a_lookalike_too = ("sam.jonse@example.com", *twelve[:8])
-    with pytest.raises(drafts.Unshowable, match="shows 9"):
-        summary_of(_draft(to=a_lookalike_too), letters=set(twelve))
+def test_eight_lines_and_no_more():
+    """A ninth line is never added and recipients never aggregate: a draft whose names
+    need a ninth line is refused whole (§9.3; after P-UI1 on Claude Code 2.1.346, whose
+    prompt hid line 1 of a 9-line send at 80x24). The cap is a plan's."""
+    assert drafts.SUMMARY_MAX_LINES == 8 == SAYS_MAX_LINES
+    ten = tuple(f"someone{n}@example.org" for n in range(10))
+    with pytest.raises(drafts.Unshowable, match="needs 9 lines, and an approval shows 8"):
+        summary_of(_draft(to=ten), letters=set(ten))
+    a_lookalike_too = ("sam.jonse@example.com", *ten[:6])
+    with pytest.raises(drafts.Unshowable, match="shows 8"):
+        summary_of(_draft(to=a_lookalike_too), letters=set(ten))
+    eight = summary_of(_draft(to=ten[:8]), letters=set(ten))
+    assert len(eight) == 8 and eight[0] == drafts.CANT_UNDO_NOW
 
 
 @pytest.mark.asyncio
-async def test_a_draft_that_needs_a_tenth_line_is_unshowable(fake):
-    twelve = tuple(f"someone{n}@example.org" for n in range(12))
-    fake.drafts.add(draft_row(to=twelve))
+async def test_a_draft_that_needs_a_ninth_line_is_unshowable(fake):
+    ten = tuple(f"someone{n}@example.org" for n in range(10))
+    fake.drafts.add(draft_row(to=ten))
     refusal = await refused(fake, "send_unshowable")
-    assert "approval shows 9" in str(refusal) and "more" not in str(refusal)
+    assert "approval shows 8" in str(refusal) and "more" not in str(refusal)
     assert writes(fake) == []
 
 
@@ -1621,3 +1642,41 @@ async def test_r3_two_concurrent_calls_on_a_remembered_draft_send_once(fake):
     assert refusal.code == "send_in_progress"
     assert fake.drafts.posts == [DRAFT, DRAFT] and fake.drafts.sent == [DRAFT]
     assert sum(1 for s in fake.seen if s.path == "/$batch" and not s.in_batch) == 2
+
+
+# ── On screen: Claude Code 2.1.346's approval prompt (1.36.2's rules) ──────
+
+
+def test_the_description_takes_one_row_of_the_approval_prompt():
+    """P-UI1 on Claude Code 2.1.346 (§9.3): the prompt draws two rows more than 2.1.340's,
+    and send's two-row description, cut and with a "ctrl+o to expand" row, left 15 rows
+    beside the summary, so 9 lines hid line 1 at 80x24. Like outlook_carry_out's since
+    1.36.2, the description is one line within the 68 columns the box draws on one row;
+    with no fold hint either, 8 lines leave rows to spare. It still says what the agent
+    passes: compose's ready_to_send, its summary and handle, as the person approved it."""
+    import inspect
+
+    import outlook_mcp.server as server
+
+    (line,) = inspect.getdoc(server.outlook_send).splitlines()
+    assert len(line) <= 68, line
+    for needed in ("summary", "handle", "ready_to_send", "the person approved", "as is"):
+        assert needed in line, needed
+    tool = server.mcp._tool_manager.get_tool("outlook_send")
+    if tool is not None:
+        assert tool.description == line
+
+
+def test_every_summary_send_makes_fits_the_cap_with_line_one_first():
+    """Whatever the draft, a summary handed out is at most 8 lines, and its first line is
+    what can't be undone: a fold or a refusal never costs line 1."""
+    ten = tuple(f"someone{n}@example.org" for n in range(10))
+    for count in range(1, 11):
+        draft = _draft(to=ten[:count], send_time="2026-12-09T17:00:00Z")
+        try:
+            lines = summary_of(draft, letters=set(ten))
+        except drafts.Unshowable as refusal:
+            assert "approval shows 8" in refusal.why
+            continue
+        assert len(lines) <= drafts.SUMMARY_MAX_LINES
+        assert lines[0].startswith("Can't be undone: send this email on ")

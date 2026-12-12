@@ -21,7 +21,7 @@ recomputes and accepts:
   person wrote, one a classic tool wrote, a copy (another id) and one made before a
   restart (another key) carry none that verifies. It says where the draft came from;
   it is not a secret (§5.5).
-- **The summary** (``send_summary``): at most 9 lines of 62 columns (after P-UI1),
+- **The summary** (``send_summary``): at most 8 lines of 62 columns (after P-UI1),
   each starting with a Latin letter, other people's words only in a line's one «…»
   slot. What it can't undo comes first; every recipient is named in full, by address,
   never "and N more"; a lookalike gets two lines naming what it looks like. Only the
@@ -50,7 +50,6 @@ import os
 import re
 import secrets
 import threading
-import unicodedata
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -422,10 +421,12 @@ def send_time_of(value: str | None) -> datetime | None:
 # ── The summary (§9.3) ────────────────────────────────────────────────────
 
 WIDTH = PROMPT_WIDTH
-# A send's summary is one line shorter than a plan's (§9.3; decided after P-UI1): its
-# approval in Claude Code 2.1.340 also shows a "don't ask again" option and folds the
-# tool's description behind a hint, so 9 lines are what fit 80×24 beside the handle.
-SUMMARY_MAX_LINES = SAYS_MAX_LINES - 1
+# A send's summary has a plan's 8 lines (§9.3; decided after P-UI1 on Claude Code
+# 2.1.346). 2.1.346 draws two more rows on every act tool's approval prompt, and send's
+# 9 lines (one under a plan's 10, for 2.1.340's fold hint) hid line 1 at 80×24. Its
+# description now takes one row, as outlook_carry_out's does, with no fold hint: 13 rows
+# beside the summary, so 8 lines need 21 of the 23 and leave two to spare.
+SUMMARY_MAX_LINES = SAYS_MAX_LINES
 # The parts of a summary, in the order a refusal names them (§9.3's check table).
 PARTS = ("recipients", "subject", "files", "send time", "sender", "replies", "marks", "text")
 FIRST_TIME = " (first time)"
@@ -440,7 +441,7 @@ CANT_UNDO_NOW = "Can't be undone: send this email now"
 WHICH_YOU_WRITE_TO = ", which you write to"
 
 # Why a draft can't be shown whole (`send_unshowable`): server words, no address.
-TOO_MANY_LINES = "its summary needs {n} lines, and an approval shows 9"
+TOO_MANY_LINES = f"its summary needs {{n}} lines, and an approval shows {SUMMARY_MAX_LINES}"
 ADDRESS_TOO_WIDE = "an address is wider than a summary line"
 LOOKALIKE_TOO_WIDE = "a lookalike's lines are wider than a summary line"
 LOOKALIKE_UNNAMED = "what a lookalike address looks like can't be shown"
@@ -620,7 +621,7 @@ def send_summary(
 
     ``zone`` is the configured zone a send time is shown in; ``account`` the signed-in
     address, whose own ``from`` needs no line. Raises ``Unshowable`` when the draft
-    can't be shown whole in 9 lines of 62 columns.
+    can't be shown whole in 8 lines of 62 columns.
     """
     tagged: list[tuple[str, str]] = []
     if draft.send_time is None:
@@ -789,16 +790,23 @@ _OTHER = "lines that aren't part of this draft's summary"
 
 
 def summary_argument(summary: object) -> list[str]:
-    """The agent's ``summary``: 1 to 9 lines of text, compared after NFC."""
+    """The agent's ``summary``: 1 to 8 lines of text, compared exactly as sent.
+
+    No normal form is forgiven (review of #317, R3-S1, which main's ``check_summary``
+    follows too): the prompt draws the lines the agent sent, and decomposed Hangul, say,
+    is the same text drawn wider than the line the server measured. Every recomputed
+    line is NFC (``check_says``), so passing ``ready_to_send.summary`` unchanged matches.
+    """
     if (
         not isinstance(summary, list)
         or not 1 <= len(summary) <= SUMMARY_MAX_LINES
         or not all(isinstance(line, str) for line in summary)
     ):
         raise ValueError(
-            "summary must be 1 to 9 lines: ready_to_send.summary from outlook_compose, unchanged."
+            f"summary must be 1 to {SUMMARY_MAX_LINES} lines: ready_to_send.summary from "
+            "outlook_compose, unchanged."
         )
-    return [unicodedata.normalize("NFC", line) for line in summary]
+    return list(summary)
 
 
 def _part_of(line: str) -> str:

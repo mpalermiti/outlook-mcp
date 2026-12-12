@@ -727,22 +727,23 @@ async def test_a_draft_that_cannot_be_shown_whole_is_not_ready(fake):
     env = await run(fake, body="x", to=many, subject="Lunch")
     assert env["ready_to_send"] is None
     assert env["understood"]["not_ready"] == "unshowable"
-    assert "approval shows 9" in env["understood"]["not_ready_why"]
+    assert "approval shows 8" in env["understood"]["not_ready_why"]
     assert len(draft_summary.HANDLES) == 0
 
 
 @pytest.mark.asyncio
-async def test_a_draft_that_needs_a_tenth_line_is_not_ready(fake):
-    """9 lines at most (after P-UI1). Each first-time address takes a line of its own:
-    five, with "can't be undone", the subject, the files and the text, make nine; a
-    sixth would be the tenth, and no recipient is ever left out to make room."""
-    five = [f"person{n}@unknown.example" for n in range(5)]
-    env = await run(fake, body="x", to=five, subject="Lunch")
-    assert len(env["ready_to_send"]["summary"]) == 9
-    env = await run(fake, body="x", to=[*five, "person5@unknown.example"], subject="Lunch")
+async def test_a_draft_that_needs_a_ninth_line_is_not_ready(fake):
+    """8 lines at most (after P-UI1 on Claude Code 2.1.346). Each first-time address
+    takes a line of its own: four, with "can't be undone", the subject, the files and the
+    text, make eight; a fifth would be the ninth, and no recipient is ever left out to
+    make room."""
+    four = [f"person{n}@unknown.example" for n in range(4)]
+    env = await run(fake, body="x", to=four, subject="Lunch")
+    assert len(env["ready_to_send"]["summary"]) == 8
+    env = await run(fake, body="x", to=[*four, "person4@unknown.example"], subject="Lunch")
     assert env["ready_to_send"] is None
     assert env["understood"]["not_ready"] == "unshowable"
-    assert "needs 10 lines, and an approval shows 9" in env["understood"]["not_ready_why"]
+    assert "needs 9 lines, and an approval shows 8" in env["understood"]["not_ready_why"]
 
 
 @pytest.mark.asyncio

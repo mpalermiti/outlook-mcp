@@ -565,6 +565,15 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # 245, a 368-character description; the thirteen 2,290; default + intents 84 / 13,495;
 # `intents` alone 22 / 3,494; all groups 91 / 14,650: main's numbers. No raise.
 #
+# 1.36.2, P-UI1 on Claude Code 2.1.346 (two more rows on every act tool's approval
+# prompt): `outlook_carry_out`'s description takes one row, a 66-character line, where
+# it took two (132 characters), so 8 summary lines leave a row to spare at 80x24.
+# carry_out 103 (-17); the thirteen 2,273; default + intents 84 / 13,479; `intents`
+# alone 22 / 3,477; all groups 91 / 14,633. No ceiling moves.
+# Its review, round 2 (R2-S1): the schema says `additionalProperties: false`, since the tool
+# now refuses an argument it doesn't take (`intents/exact.py`), +8. carry_out 111; the
+# thirteen 2,281; default + intents 84 / 13,486; `intents` alone 22 / 3,485; all groups
+# 91 / 14,641. No ceiling moves.
 # 7b step 1, `outlook_send` (§9.3, §12.7), at the owner's ~200 per tool: 104, a
 # 126-character description within the two lines an approval prompt folds to (P-UI1
 # amendment, item 4) and two arguments, `summary` and `draft_id`. compose gains
@@ -581,6 +590,12 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # second argument: send 103, the fourteen 2,393; default + intents 85 / 13,598;
 # `intents` alone 23 / 3,597; all groups 92 / 14,753. No raise; the instructions are
 # unchanged at 3,988.
+# On merging 1.36.2 (P-UI1 on Claude Code 2.1.346): send's description takes one row,
+# "summary, handle: the ready_to_send the person approved, as is" (61 characters; was
+# 126 on two rows, cut, with a fold hint), and its schema says `additionalProperties:
+# false`, as it joins `exact.EXACT_TOOLS` (+8). send 94; with 1.36.2's carry_out (111)
+# the fourteen are 2,375; default + intents 85 / 13,581; `intents` alone 23 / 3,579;
+# all groups 92 / 14,735. No ceiling moves.
 INTENT_TOOLS_CEILING = 2_394
 INTENTS_SELECTION_CEILING = 13_600
 
