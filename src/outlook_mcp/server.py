@@ -2704,8 +2704,12 @@ async def outlook_carry_out_far_reaching(
     plan_id: str,
     skip: list[int] | None = None,
 ) -> dict:
-    """Do an approved plan that emails people or keeps acting: pass its
-    `says` unchanged as summary. skip: item numbers to leave out."""
+    """summary: the `says` the person approved, as is. skip: item numbers"""
+    # One row of Claude Code's approval prompt, as outlook_carry_out's (P-UI1 on 2.1.346,
+    # contracts §12.8): with two rows an 8-line summary filled the prompt at 80x24 with
+    # no row to spare; one row leaves one. What it does is its name, and line 1 of every
+    # plan it takes says it ("From now on, without asking: …", "Can't be undone: …").
+    # The wrong act tool refuses, naming the right one (plan_wrong_tool).
     return await intent_act.carry_out(
         _get_graph_client(ctx),
         tool="outlook_carry_out_far_reaching",

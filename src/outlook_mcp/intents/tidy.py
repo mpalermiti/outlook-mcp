@@ -469,6 +469,8 @@ _WHERE = {
     ("well_known", "junkemail"): "That folder is Junk Email",
 }
 _READ_RECEIPTS = "Left out: {n} asking for a read receipt the sender could get"
+
+
 def _room(before: str, after: str = "", width: int = PROMPT_WIDTH) -> int:
     """Columns the «…» slot has in a line, as ``says.slot_line`` reckons them."""
     return min(SLOT_MAX_WIDTH, width - display_width(before + after) - 2)
@@ -667,6 +669,67 @@ DOMAIN_RULE_NOTE = (
     "{example}: Outlook has no 'ends with' condition, so the rule is wider than the mail "
     "this plan moves now. The summary says so ('Senders containing')."
 )
+# The senders a plan that keeps acting names on its own lines are what it keeps acting
+# on, so each is shown whole within 62 columns, or the plan is refused before any
+# request, saying what to leave out; nothing is cut (review of #317, N3: these plans
+# are carried out from 7b step 2, and an 8-line summary has one row to spare).
+_OVERRIDE_SENDER = "That sender: "
+OVERRIDE_SENDER_TOO_LONG = (
+    "That sender's address is longer than the {most} characters its line of the approval "
+    "shows whole, so nothing was planned. Leave from_now_on out: the messages can still be "
+    "tidied, and the sender's Focused Inbox setting changed in Outlook."
+)
+RULE_SENDER_TOO_LONG = (
+    "{n} of the rule's senders {be} longer than one line of the approval shows whole (an "
+    "address of at most {addresses} characters, a domain of at most {domains}), so nothing "
+    "was planned. Leave {them} out of sender, or leave from_now_on out."
+)
+RULE_SENDERS_TOO_MANY = (
+    "The rule's senders don't fit its two lines of the approval, so nothing was planned. "
+    "Name fewer senders, or shorter ones, and make another plan for the rest."
+)
+
+
+def _room_after(opening: str) -> int:
+    return PROMPT_WIDTH - display_width(opening)
+
+
+def _override_line(address: str) -> str:
+    line = _OVERRIDE_SENDER + address
+    if display_width(line) > PROMPT_WIDTH:
+        raise ValueError(OVERRIDE_SENDER_TOO_LONG.format(most=_room_after(_OVERRIDE_SENDER)))
+    return line
+
+
+def _rule_sender_lines(senders: list[str], domains: bool) -> list[str]:
+    """A rule's senders in its two lines, each whole, or a refusal naming what to leave
+    out: senders too long for any line, or too many for two."""
+    openings = _DOMAIN_OPENINGS if domains else _ADDRESS_OPENINGS
+    packed, rest = _packed(openings, senders)
+    if not rest:
+        return packed
+    too_long = [s for s in rest if display_width(openings[0] + s) > PROMPT_WIDTH]
+    if too_long:
+        raise ValueError(
+            RULE_SENDER_TOO_LONG.format(
+                n=len(too_long),
+                be="is" if len(too_long) == 1 else "are",
+                them="it" if len(too_long) == 1 else "them",
+                addresses=_room_after(_ADDRESS_OPENINGS[0]),
+                domains=_room_after(_DOMAIN_OPENINGS[0] + "@"),
+            )
+        )
+    raise ValueError(RULE_SENDERS_TOO_MANY)
+
+
+def check_lasting_senders(selection: Mapping[str, Any], from_now_on: str | None) -> None:
+    """Before any request: refuses a plan that keeps acting whose own lines couldn't show
+    every sender it names whole (the same lines ``summarize`` writes)."""
+    if from_now_on == "other":
+        _override_line(selection["from"][0])
+    elif from_now_on == "rule":
+        domains = ["@" + d for d in selection["from_domain"]]
+        _rule_sender_lines(domains or list(selection["from"]), bool(domains))
 
 
 def _from_now_on_lines(plan: Mapping[str, Any]) -> list[str]:
@@ -674,7 +737,7 @@ def _from_now_on_lines(plan: Mapping[str, Any]) -> list[str]:
     if later is None:
         return []
     if "override" in later:
-        lines = [OVERRIDE_FIRST, f"That sender: {later['override']['address']}"]
+        lines = [OVERRIDE_FIRST, _override_line(later["override"]["address"])]
         if later["override"]["was"] == "focused":
             # The person once pinned this sender to Focused; this undoes that (review
             # of 9c575ca, N2). An override's worst case is 8 lines with this one.
@@ -702,12 +765,7 @@ def _from_now_on_lines(plan: Mapping[str, Any]) -> list[str]:
             lines.append(slot_line("The rule's category: ", target["category"], width=PROMPT_WIDTH))
         else:
             lines.append("The rule marks it read")
-    packed, rest = _packed(_DOMAIN_OPENINGS if domains else _ADDRESS_OPENINGS, senders)
-    if rest:
-        raise ValueError(
-            "These senders don't fit in one rule's summary. Make one plan per few senders."
-        )
-    return lines + packed
+    return lines + _rule_sender_lines(senders, bool(domains))
 
 
 def summarize(plan: Mapping[str, Any]) -> list[str]:
@@ -1295,6 +1353,7 @@ async def plan_tidy(
         raise ValueError(f"A rule can't keep doing {action}. Leave from_now_on out.")
     if from_now_on == "other":
         override_for(selection, None)
+    check_lasting_senders(selection, from_now_on)
     if not signed_in:
         raise AuthRequiredError()
     as_of = utc(moment)

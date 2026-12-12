@@ -1419,6 +1419,33 @@ def test_undo_takes_at_most_one_rule_or_override_beside_its_100():
     assert undo._counted([{"op": "move_back", "kind": "message"}] * 3) == (3, 0)
 
 
+async def test_n3_an_undo_that_deletes_a_rule_holds_to_62_columns_as_drawn(box, plan_store):
+    """Review of #317, N3: an undo of a rule is carried out by the far-reaching tool, so
+    every line holds to 62 columns as the prompt draws it (a quote or backslash counts 2)
+    and to 8 lines: the rule's two lines first, and mail going back to a folder whose name
+    is quotes and backslashes."""
+    import json
+
+    def drawn(line: str) -> int:
+        body = json.dumps(line, ensure_ascii=False)[1:-1]
+        return display_width(body.translate({ord('"'): "x", ord("\\"): "x"}))
+
+    box.folders[INBOX]["displayName"] = '"News" \\ ' * 8
+    receipt, rule = await ruled(box, plan_store)
+    env = await plan(box, plan_store, receipt, config=RULES_ON)
+    says = env["plan"]["says"]
+    assert says[:2] == [
+        "Can't be undone: delete your rule from tidy",
+        f"Rule: {rule['displayName']}",
+    ]
+    assert says[2].startswith("Move 3 messages back to «") and '"News" \\ ' in says[2]
+    assert len(says) <= tidy.FAR_REACHING_MAX_LINES
+    assert all(display_width(line) <= PROMPT_WIDTH for line in says), says
+    assert all(drawn(line) <= PROMPT_WIDTH for line in says), says
+    assert (await carry_far(box, plan_store, env))["outcome"] == "carried_out"
+    assert box.rules == []
+
+
 async def test_an_undo_that_deletes_a_rule_is_held_to_eight_lines(box, plan_store, monkeypatch):
     receipt, _ = await ruled(box, plan_store)
     monkeypatch.setattr(tidy, "FAR_REACHING_MAX_LINES", 2)

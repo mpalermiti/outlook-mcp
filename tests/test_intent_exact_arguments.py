@@ -83,8 +83,13 @@ def test_arguments_not_in_their_exact_form_are_named(arguments, named):
 
 
 def test_the_act_tools_that_take_exact_arguments():
-    """7b step 1 adds outlook_send; outlook_carry_out_far_reaching joins when it lands."""
-    assert {"outlook_carry_out", "outlook_send"} <= exact.EXACT_TOOLS
+    """7b step 1 adds outlook_send; step 2 adds outlook_carry_out_far_reaching, whose
+    arguments are carry_out's (summary, plan_id, skip)."""
+    assert exact.EXACT_TOOLS == {
+        "outlook_carry_out",
+        "outlook_carry_out_far_reaching",
+        "outlook_send",
+    }
 
 
 # outlook_send's advertised schema (7b step 1), as `toolsets.lean_input_schema` leaves it.
@@ -277,6 +282,48 @@ def test_the_real_outlook_send_refuses_an_inexact_call_before_any_request(monkey
     assert not result.is_error and len(ran) == 1
 
 
+def test_the_real_outlook_carry_out_far_reaching_refuses_an_inexact_call_before_any_request(
+    monkeypatch,
+):
+    """7b step 2: the far-reaching act tool's prompt draws its arguments as sent, as
+    carry_out's does, and what it carries out keeps acting (a rule, a Focused Inbox
+    setting). An extra argument, a summary or skip sent as text, item numbers as strings
+    or a plan id that isn't a string is refused before the tool runs: no Graph client is
+    made, so no request, and the plan's code never sees the call."""
+    import outlook_mcp.server as server
+
+    far = "outlook_carry_out_far_reaching"
+    if server.mcp._tool_manager.get_tool(far) is None:
+        pytest.skip("intents not loaded in this selection")
+    ran: list = []
+    clients: list = []
+
+    async def fake_carry_out(*args, **kwargs):
+        ran.append(kwargs)
+        return {"outcome": "carried_out"}
+
+    monkeypatch.setattr(server.intent_act, "carry_out", fake_carry_out)
+    monkeypatch.setattr(server, "_get_graph_client", lambda ctx: clients.append(ctx))
+    for arguments, named in (
+        ({"summary": LINES, "plan_id": PLAN, "zz_note": ["x" * 70] * 20}, "zz_note"),
+        ({"summary": json.dumps(LINES) + " " * 800, "plan_id": PLAN}, "summary"),
+        ({"summary": LINES, "plan_id": PLAN, "skip": "[3," + " " * 800 + "17]"}, "skip"),
+        ({"summary": LINES, "plan_id": PLAN, "skip": ["0" * 400 + "3"]}, "skip"),
+        ({"summary": LINES, "plan_id": 42}, "plan_id"),
+    ):
+        listed, result = asyncio.run(_call(server.mcp, arguments, far))
+        assert result.is_error and named in result.content[0].text, arguments
+        assert far in result.content[0].text
+    assert ran == [] and clients == []
+    (tool,) = [t for t in listed if t.name == far]
+    assert tool.input_schema["additionalProperties"] is False
+    _, result = asyncio.run(
+        _call(server.mcp, {"summary": LINES, "plan_id": PLAN, "skip": [3, 17]}, far)
+    )
+    assert not result.is_error and len(ran) == 1
+    assert ran[0]["tool"] == far and ran[0]["skip"] == [3, 17]
+
+
 def _act_tools_in_a_fresh_server(selection: str, *, unguarded: bool = False):
     """Load the server in a new process under ``selection`` and check each act tool it
     loads is an ``ExactTool``. ``unguarded`` empties ``EXACT_TOOLS`` first: the control
@@ -315,10 +362,17 @@ def test_every_act_tool_loaded_is_an_exact_tool(selection):
     fresh server process under each selection that loads it."""
     done = _act_tools_in_a_fresh_server(selection)
     assert done.returncode == 0, done.stderr[-2000:]
-    assert {"outlook_carry_out", "outlook_send"} <= set(done.stdout.strip().split(","))
+    assert set(done.stdout.strip().split(",")) == {
+        "outlook_carry_out",
+        "outlook_carry_out_far_reaching",
+        "outlook_send",
+    }
 
 
 def test_the_check_fails_for_an_act_tool_left_out_of_exact_tools():
     done = _act_tools_in_a_fresh_server("intents", unguarded=True)
     assert done.returncode != 0
-    assert "act tools not in EXACT_TOOLS: ['outlook_carry_out', 'outlook_send']" in done.stderr
+    assert (
+        "act tools not in EXACT_TOOLS: "
+        "['outlook_carry_out', 'outlook_carry_out_far_reaching', 'outlook_send']"
+    ) in done.stderr

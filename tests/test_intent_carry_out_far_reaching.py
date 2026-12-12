@@ -264,10 +264,13 @@ async def test_an_override_plan_is_stored_and_says_its_first_line(box, plan_stor
 
 
 async def test_an_override_whose_sender_cant_fit_its_line_is_refused(box, plan_store):
+    """Refused, never cut, and before any request: the address is the agent's own
+    `sender` (review of #317, N3), and the refusal says what to leave out."""
     long = "a" * 40 + "@" + "b" * 20 + ".example.com"
     box.messages = [message(0, sender=long)]
-    with pytest.raises(ValueError, match="62 columns"):
+    with pytest.raises(ValueError, match="Leave from_now_on out"):
         await make_plan(box, plan_store, from_now_on="other", sender=[long])
+    assert requests(box) == 0
 
 
 # ── A run: the messages, then the rule ────────────────────────────────────
@@ -757,16 +760,21 @@ async def test_a_concurrent_call_is_refused_while_one_runs(box, plan_store):
     assert len(rule_posts(box)) == 1
 
 
-def test_the_description_fits_the_two_lines_an_approval_prompt_folds_to():
+def test_the_description_takes_one_row_of_the_approval_prompt():
+    """As outlook_carry_out's (1.36.2, P-UI1 on Claude Code 2.1.346): the box wraps a
+    line past 70 columns, so one line of at most 68, and one row, not two, so an 8-line
+    summary has a row to spare at 80x24 (with two rows this tool had none). It says what
+    the agent passes: the `says` the person approved as `summary`, as is, and item
+    numbers as `skip`. What it does is its name."""
     import outlook_mcp.server as server
 
     tool = server.mcp._tool_manager.get_tool(FAR)
     if tool is None:
         pytest.skip("intents not loaded in this selection")
-    lines = tool.description.splitlines()
-    assert len(lines) <= 2
-    assert all(len(line) <= 68 for line in lines), lines
-    assert "summary" in tool.description and "skip" in tool.description
+    (line,) = tool.description.splitlines()
+    assert len(line) <= 68, line
+    for needed in ("summary", "`says`", "the person approved", "as is", "skip", "item numbers"):
+        assert needed in line, needed
 
 
 # ── Fix round 1: the review of 9c575ca (B1, S1-S3, nits) and P-UI1 on 2.1.346 ──
@@ -1073,3 +1081,295 @@ async def test_s_new_1_an_override_not_found_stays_unknown(box, plan_store):
     item = result["items"][-1]
     assert item["status"] == "unknown_outcome" and "not sent again" in item["message"]
     assert len([s for s in writes(box) if s.path == OVERRIDES_PATH]) == 1
+
+
+# ── Merging 1.36.2: #317's rules on the far-reaching path (its review's N3) ──
+#
+# A rule or override plan is carried out from 7b step 2, so it holds to everything 1.36.2
+# holds a plan that can be carried out to: every line at most 62 columns as the prompt
+# draws it (a quote or a backslash counts 2), at most 8 lines, the summary compared
+# exactly as stored, a `skip` on one row, and the arguments exactly as typed
+# (`test_intent_exact_arguments.py`). The worst cases: the most senders a rule names, the
+# longest address and domain its lines show whole, the longest folder paths and category,
+# quotes and backslashes. A sender too long or too many is refused before any request,
+# saying what to leave out; nothing is cut.
+
+from datetime import datetime, timezone  # noqa: E402
+from unicodedata import normalize  # noqa: E402
+
+N3_NOW = datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc)
+# Ten addresses of 7 characters: the most a rule names, filling both sender lines.
+TEN = [f"a{n}@x.io" for n in range(10)]
+LONGEST_ADDRESS = "q" * 36 + "@example.com"  # 48: "Rule senders: " + it is 62
+SECOND_LONGEST = "r" * 31 + "@example.com"  # 43: "More rule senders: " + it is 62
+FIVE_DOMAINS = ["d1.example.com", "d2.example.com", "d3.example.com", "d4.example.com", "e.io"]
+LONGEST_DOMAIN = "d" * 29 + ".example.com"  # 41: "Senders containing: @" + it is 62
+LONGEST_OVERRIDE = "o" * 37 + "@example.com"  # 49: "That sender: " + it is 62
+QUOTED_PATH = 'Projects/"Q4" \\ Vendors/' + '"' * 30 + '/Client \\ updates "final"'
+QUOTED_SOURCE = {"folder_id": "AAMkN3Source", "folder_path": 'Inbox/"News" \\ ' * 6}
+QUOTED_CATEGORY = '"' * 17 + "C"  # 35 columns as drawn, the most a category has
+SENDER_SETS = {
+    "ten-addresses": TEN,
+    "longest-address": [LONGEST_ADDRESS],
+    "two-longest-addresses": [LONGEST_ADDRESS, SECOND_LONGEST],
+    "five-domains": FIVE_DOMAINS,
+    "longest-domain": [LONGEST_DOMAIN],
+}
+
+
+def _drawn(line: str) -> int:
+    """Columns ``line`` takes as the prompt draws it: its JSON string's body, each
+    character of an escape drawn as one column."""
+    body = json.dumps(line, ensure_ascii=False)[1:-1]
+    return display_width(body.translate({ord('"'): "x", ord("\\"): "x"}))
+
+
+def _target(action: str) -> dict | None:
+    if action == "move":
+        return {
+            "folder_id": "AAMkN3Target",
+            "folder_path": QUOTED_PATH,
+            "well_known": None,
+            "within": None,
+        }
+    if action == "archive":
+        path = 'Archive/"2026" \\ ' * 6
+        return {
+            "folder_id": "AAMkArchive",
+            "folder_path": path,
+            "well_known": "archive",
+            "within": None,
+        }
+    if action == "delete":
+        return {
+            "folder_id": "AAMkDeleted",
+            "folder_path": "Deleted Items",
+            "well_known": "deleteditems",
+            "within": None,
+        }
+    if action == "categorize":
+        return {"category": QUOTED_CATEGORY}
+    return None
+
+
+def _n3_plan(action: str, senders: list[str], *, covered=100, read_receipts=0, **kwargs) -> dict:
+    """A plan as tidy builds it from what it read: the oldest ``covered`` of a folder of
+    more than a million, every one from the senders named."""
+    addresses = [s for s in senders if "@" in s]
+    domains = [s for s in senders if "@" not in s]
+    froms = addresses or [f"x{n}@{d}" for n, d in enumerate(domains)]
+    rows = [
+        {
+            "id": f"AAMkN3Message{i:03d}",
+            "from": {"emailAddress": {"address": froms[i % len(froms)]}},
+            "receivedDateTime": (N3_NOW - timedelta(days=200 - i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "subject": f"Invented {i}",
+        }
+        for i in range(covered)
+    ]
+    return tidy.build_plan(
+        plan_id=plans.new_plan_id(),
+        account=ACCOUNT,
+        zone=ZONE,
+        made=N3_NOW,
+        action=action,
+        selection={
+            "from": addresses,
+            "from_domain": domains,
+            "older_than": None,
+            "newer_than": None,
+            "unread": None,
+        },
+        source=QUOTED_SOURCE,
+        target=_target(action),
+        rows=rows,
+        total=1_284_000,
+        exact=False,
+        read_receipts=read_receipts,
+        **kwargs,
+    )
+
+
+def _held_to_the_prompt(lines: list[str]) -> None:
+    assert 1 <= len(lines) <= plans.SAYS_MAX_LINES == tidy.FAR_REACHING_MAX_LINES, lines
+    assert lines[0].startswith(
+        ("From now on, without asking: ", "From now on, without asking, ")
+    ), lines
+    for line in lines:
+        assert display_width(line) <= PROMPT_WIDTH, (line, display_width(line))
+        assert _drawn(line) <= PROMPT_WIDTH, (line, _drawn(line))
+
+
+@pytest.mark.parametrize("senders", list(SENDER_SETS.values()), ids=list(SENDER_SETS))
+@pytest.mark.parametrize("action", ["archive", "move", "categorize", "mark_read", "delete"])
+def test_n3_every_line_of_a_rule_plan_at_its_widest_holds_to_62_as_drawn(action, senders):
+    """Line 1 at the most senders ("mark mail from 10 senders as read" is 62), the
+    rule's own target line with a path or category of quotes and backslashes, both
+    sender lines full, and the run's lines beside them. Mark-read and delete rules are
+    planned in full though blocked, with the most read-receipt lines they can have."""
+    blocked = action in ("mark_read", "delete")
+    plan = _n3_plan(
+        action,
+        senders,
+        covered=1 if blocked else 100,
+        read_receipts=99 if blocked else 0,
+        from_now_on="rule",
+    )
+    _held_to_the_prompt(plan["says"])
+    who = "domain" if "@" not in senders[0] else "sender"
+    n = len(senders)
+    assert f"from {n} {who}" + ("s" if n > 1 else "") in plan["says"][0]
+
+
+def test_n3_line_one_is_62_at_its_widest_and_never_cut():
+    plan = _n3_plan("mark_read", TEN, covered=1, read_receipts=99, from_now_on="rule")
+    assert plan["says"][0] == f"{FROM_NOW_ON}mark mail from 10 senders as read"
+    assert display_width(plan["says"][0]) == PROMPT_WIDTH
+    plan = _n3_plan("move", [LONGEST_ADDRESS, SECOND_LONGEST], from_now_on="rule")
+    assert plan["says"][2:4] == [
+        f"Rule senders: {LONGEST_ADDRESS}",
+        f"More rule senders: {SECOND_LONGEST}",
+    ]
+    assert [display_width(line) for line in plan["says"][2:4]] == [62, 62]
+    plan = _n3_plan("categorize", [LONGEST_DOMAIN], from_now_on="rule")
+    assert plan["says"][1] == f"The rule's category: «{QUOTED_CATEGORY}»"
+    assert plan["says"][2] == f"Senders containing: @{LONGEST_DOMAIN}"
+
+
+def test_n3_an_override_plan_at_its_widest_holds_to_62_as_drawn():
+    """The longest address its line shows whole, a sender pinned to Focused, a move into
+    a folder of quotes inside Deleted Items, and the most read-receipt lines: 8 lines."""
+    target = {
+        "folder_id": "AAMkN3Bin",
+        "folder_path": 'Deleted Items/"Old" \\ news/' + '"' * 40,
+        "well_known": None,
+        "within": "deleteditems",
+    }
+    plan = tidy.build_plan(
+        plan_id=plans.new_plan_id(),
+        account=ACCOUNT,
+        zone=ZONE,
+        made=N3_NOW,
+        action="move",
+        selection={
+            "from": [LONGEST_OVERRIDE],
+            "from_domain": [],
+            "older_than": None,
+            "newer_than": None,
+            "unread": None,
+        },
+        source=QUOTED_SOURCE,
+        target=target,
+        rows=[
+            {
+                "id": "AAMkN3Message000",
+                "from": {"emailAddress": {"address": LONGEST_OVERRIDE}},
+                "receivedDateTime": "2026-06-01T17:00:00Z",
+                "subject": "Invented",
+            }
+        ],
+        total=1_284_000,
+        exact=False,
+        read_receipts=99,
+        from_now_on="other",
+        override_was="focused",
+    )
+    lines = plan["says"]
+    assert len(lines) == 8
+    assert lines[1] == f"That sender: {LONGEST_OVERRIDE}" and display_width(lines[1]) == 62
+    _held_to_the_prompt(lines)
+
+
+@pytest.mark.parametrize(
+    ("senders", "words"),
+    [
+        (["q" * 37 + "@example.com"], "1 of the rule's senders is longer"),
+        (["q" * 37 + "@example.com", "s" * 40 + "@example.com"], "2 of the rule's senders are"),
+        (["d" * 30 + ".example.com"], "a domain of at most 41"),
+        ([f"a{n}@xy.io" for n in range(10)], "Name fewer senders, or shorter ones"),
+        ([LONGEST_ADDRESS, "s" * 32 + "@example.com"], "Name fewer senders, or shorter ones"),
+    ],
+    ids=["address-49", "two-too-long", "domain-42", "ten-of-8", "second-too-long-for-line-2"],
+)
+def test_n3_a_rule_whose_senders_cant_show_whole_is_refused_saying_what_to_leave_out(
+    senders, words
+):
+    with pytest.raises(ValueError) as refused:
+        _n3_plan("move", senders, from_now_on="rule")
+    assert words in str(refused.value)
+    assert "nothing was planned" in str(refused.value)
+    assert "at most 48 characters" in tidy.RULE_SENDER_TOO_LONG.format(
+        n=1, be="is", them="it", addresses=48, domains=41
+    )
+
+
+def test_n3_an_override_whose_sender_cant_show_whole_is_refused_saying_what_to_leave_out():
+    with pytest.raises(ValueError) as refused:
+        tidy.check_lasting_senders({"from": ["o" + LONGEST_OVERRIDE], "from_domain": []}, "other")
+    assert str(refused.value) == tidy.OVERRIDE_SENDER_TOO_LONG.format(most=49)
+    assert "Leave from_now_on out" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("from_now_on", "sender"),
+    [
+        ("rule", ["q" * 37 + "@example.com"]),
+        ("rule", ["d" * 30 + ".example.com"]),
+        ("rule", [f"a{n}@xy.io" for n in range(10)]),
+        ("other", ["o" + LONGEST_OVERRIDE]),
+    ],
+    ids=["rule-address", "rule-domain", "rule-too-many", "override-address"],
+)
+async def test_n3_senders_that_cant_show_whole_are_refused_before_any_request(
+    box, plan_store, from_now_on, sender
+):
+    """What a far-reaching plan's own lines name depends only on the agent's `sender`,
+    so it is checked with the other arguments: no request, nothing stored."""
+    box.messages = [message(0, sender=sender[0] if "@" in sender[0] else f"x@{sender[0]}")]
+    with pytest.raises(ValueError, match="nothing was planned"):
+        await make_plan(box, plan_store, from_now_on=from_now_on, sender=sender)
+    assert requests(box) == 0
+    assert len(plan_store) == 0
+
+
+async def test_n3_a_widest_rule_plan_is_carried_out_and_its_summary_compared_exactly(
+    box, plan_store
+):
+    """End to end: a rule with the longest address its line shows, a category with an
+    accent, carried out by the far-reaching tool. A line sent in another normal form is
+    drawn wider than the stored line, so it is refused before any request (1.36.2's
+    exact comparison); the stored lines as they are pass."""
+    box.messages = [message(i, sender=LONGEST_ADDRESS) for i in range(3)]
+    category = "Café receipts " + '"2026"'
+    env = await make_plan(
+        box, plan_store, action="categorize", to=category, sender=[LONGEST_ADDRESS]
+    )
+    lines = env["plan"]["says"]
+    _held_to_the_prompt(lines)
+    assert f"Rule senders: {LONGEST_ADDRESS}" in lines
+    nfd = [normalize("NFD", line) for line in lines]
+    assert nfd != lines
+    await _refused(box, plan_store, env, "plan_summary_mismatch", summary=nfd)
+    assert requests(box) == 0
+    assert plan_store.state_of(env["plan_id"]) == "issued"
+    result = await run(box, plan_store, env)
+    assert result["outcome"] == "carried_out"
+    (post,) = rule_posts(box)
+    assert post.body["conditions"] == {
+        "fromAddresses": [{"emailAddress": {"address": LONGEST_ADDRESS}}]
+    }
+
+
+async def test_n3_a_skip_too_long_for_one_row_is_refused_before_any_request(box, plan_store):
+    """1.36.2's one-row `skip` (review of #317, S1) on the far-reaching tool: the plan
+    stays, nothing is requested, and a skip that fits one row runs."""
+    box.messages = [message(i) for i in range(45)]
+    env = await make_plan(box, plan_store)
+    with pytest.raises(ValueError, match="one row"):
+        await run(box, plan_store, env, skip=list(range(10, 28)))
+    assert requests(box) == 0
+    assert plan_store.state_of(env["plan_id"]) == "issued"
+    result = await run(box, plan_store, env, skip=list(range(10, 26)))
+    assert sum(i["status"] == "skipped_by_request" for i in result["items"]) == 16
+    # Skipped by request is not left unattempted: the rule is still written, last.
+    assert result["items"][-1]["status"] == "done" and len(rule_posts(box)) == 1
