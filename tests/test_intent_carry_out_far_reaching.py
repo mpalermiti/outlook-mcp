@@ -2010,3 +2010,43 @@ async def test_r7_a_scan_leaves_out_a_row_listed_from_another_folder(box, plan_s
     assert env["understood"]["outside_selection_left_out"] == 1
     stored = json.loads(plan_store._entries[env["plan_id"]].blob)
     assert stray["id"] not in stored["ids"] and len(stored["ids"]) == 3
+
+
+# ── Live run on da03f85: a rule write refused for its consent ─────────────
+#
+# A sign-in made before `mailbox_settings_write` was set holds MailboxSettings.Read
+# only, so Graph answers the rule's POST with 403 ErrorAccessDenied after the messages
+# have moved. The item and the answer say what to do, in the classic rule tools' words
+# (`errors.RULE_WRITE_STILL_DENIED`: the setting is on, or this plan couldn't run), and
+# that undo puts the messages back. Nothing is sent again or reordered.
+
+from outlook_mcp.errors import RULE_WRITE_STILL_DENIED  # noqa: E402
+
+_DENIED = (403, {"error": {"code": "ErrorAccessDenied", "message": "Access is denied."}})
+
+
+async def test_r8_a_rule_refused_for_its_consent_says_what_to_do(box, plan_store):
+    env = await make_plan(box, plan_store)
+    box.rule_post = _DENIED
+    result = await run(box, plan_store, env)
+    assert [i["status"] for i in result["items"]] == ["done", "done", "done", "failed"]
+    rule = result["items"][3]
+    assert rule["code"] == "ErrorAccessDenied"
+    assert "outlook-mcp auth" in rule["message"] and "outlook_undo" in rule["message"]
+    assert "mailbox_settings_write" in rule["message"]
+    note = result["understood"]["rule_write_denied"]
+    assert note.startswith(RULE_WRITE_STILL_DENIED)
+    assert "outlook_undo" in note
+    # One POST, after the three moves: never sent again, never reordered.
+    kinds = [("move" if s.path.endswith("/move") else s.path) for s in writes(box)]
+    assert kinds == ["move", "move", "move", RULES_PATH]
+    ops = receipts.expand(receipts.validate_receipt(result["receipt"], account=ACCOUNT))
+    assert [op["op"] for op in ops] == ["moved"] * 3
+
+
+async def test_r8_another_refusal_of_the_rule_keeps_graphs_words(box, plan_store):
+    env = await make_plan(box, plan_store)
+    box.rule_post = (400, {"error": {"code": "ErrorInvalidRule", "message": "no"}})
+    result = await run(box, plan_store, env)
+    assert result["items"][3]["message"] == "no"
+    assert "rule_write_denied" not in result["understood"]

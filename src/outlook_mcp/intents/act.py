@@ -48,6 +48,7 @@ import httpx
 
 from outlook_mcp.errors import (
     RULE_LIST_DENIED,
+    RULE_WRITE_STILL_DENIED,
     AuthRequiredError,
     GraphAPIError,
     PlanRefusedError,
@@ -277,6 +278,19 @@ async def _check_target(graph: IntentGraph, plan: Mapping[str, Any]) -> None:
         raise PlanRefusedError("plan_changed", changes=_TARGET_MOVED)
 
 
+# A rule write refused with 403 (live run on da03f85). The setting is on, or the plan
+# couldn't have run (`plan_needs_setting`), so the classic tools' "already asked" text.
+RULE_WRITE_DENIED_ITEM = (
+    "Graph refused the rule (403), so it was not written. If this sign-in predates "
+    "mailbox_settings_write, run `outlook-mcp auth` again, restart and plan again; "
+    "outlook_undo with this receipt puts back the messages this run moved."
+)
+RULE_WRITE_DENIED_NOTE = (
+    RULE_WRITE_STILL_DENIED
+    + " The messages this run moved stay where they went: outlook_undo with this run's "
+    "receipt puts them back, and a new plan, once the sign-in carries the scope, adds "
+    "the rule."
+)
 # A planned message the membership listing shows outside the plan's selection, or
 # without what the check needs (review of a6a57fc, finding 1). Server words only.
 _OUTSIDE_SELECTION = (
@@ -613,15 +627,24 @@ async def _write_rule(graph: IntentGraph, claim: Claim, rule: Mapping[str, Any])
             claim.notes["rule_stored_unlike_approved"] = inbox_rules.stored_unlike(parts)
         return _rule_ops(rule, reply)
 
-    done, _ = await send_one(
-        claim,
-        index,
-        lambda: graph.write("POST", inbox_rules.RULES, body, ids=False),
-        after=after,
-        cannot=_rule_cannot,
-    )
+    refused: list[int] = []
+
+    async def post() -> Any:
+        try:
+            return await graph.write("POST", inbox_rules.RULES, body, ids=False)
+        except GraphAPIError as error:
+            refused.append(error.status_code)
+            raise
+
+    done, _ = await send_one(claim, index, post, after=after, cannot=_rule_cannot)
     if done["status"] == "unknown_outcome":
         return await _look_for_rule(graph, claim, rule, done["code"])
+    if done["status"] == "failed" and refused == [403]:
+        # Live, a sign-in from before `mailbox_settings_write` (MailboxSettings.Read
+        # only): the messages moved, then the rule was refused. Say what to do, in the
+        # classic rule tools' words; nothing is sent again (live run on da03f85).
+        claim.notes["rule_write_denied"] = RULE_WRITE_DENIED_NOTE
+        return item_result_for(claim, index, "failed", done["code"], RULE_WRITE_DENIED_ITEM)
     return done
 
 
