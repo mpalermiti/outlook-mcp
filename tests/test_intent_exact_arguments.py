@@ -157,3 +157,50 @@ def test_the_real_outlook_carry_out_refuses_an_inexact_call(monkeypatch):
     assert ran == []
     (tool,) = [t for t in listed if t.name == "outlook_carry_out"]
     assert tool.input_schema["additionalProperties"] is False
+
+
+def _act_tools_in_a_fresh_server(selection: str, *, unguarded: bool = False):
+    """Load the server in a new process under ``selection`` and check each act tool it
+    loads is an ``ExactTool``. ``unguarded`` empties ``EXACT_TOOLS`` first: the control
+    that shows the check fails for an act tool that isn't one."""
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "from outlook_mcp.intents import exact, plans\n"
+        + ("exact.EXACT_TOOLS = frozenset()\n" if unguarded else "")
+        + "from outlook_mcp.server import mcp\n"
+        "act = set(plans.ACT_TOOLS.values()) | {'outlook_send'}\n"
+        "tools = {t.name: t for t in mcp._tool_manager.list_tools()}\n"
+        "loaded = sorted(act & set(tools))\n"
+        "assert loaded, 'no act tool loaded'\n"
+        "loose = [n for n in loaded if not isinstance(tools[n], exact.ExactTool)]\n"
+        "assert not loose, f'act tools not in EXACT_TOOLS: {loose}'\n"
+        "assert all(tools[n].parameters.get('additionalProperties') is False for n in loaded)\n"
+        "print(','.join(loaded))\n"
+    )
+    env = {**os.environ, "OUTLOOK_MCP_TOOLSETS": selection}
+    return subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120
+    )
+
+
+@pytest.mark.parametrize(
+    "selection",
+    ["intents", ",".join(sorted(set(toolsets.TOOL_GROUPS.values())))],
+    ids=["intents", "every-group"],
+)
+def test_every_act_tool_loaded_is_an_exact_tool(selection):
+    """Review of #317, R3-N1: an act tool that joins the server (7b's outlook_send and
+    outlook_carry_out_far_reaching) without joining ``exact.EXACT_TOOLS`` fails here, in a
+    fresh server process under each selection that loads it."""
+    done = _act_tools_in_a_fresh_server(selection)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert "outlook_carry_out" in done.stdout.strip().split(",")
+
+
+def test_the_check_fails_for_an_act_tool_left_out_of_exact_tools():
+    done = _act_tools_in_a_fresh_server("intents", unguarded=True)
+    assert done.returncode != 0
+    assert "act tools not in EXACT_TOOLS: ['outlook_carry_out']" in done.stderr

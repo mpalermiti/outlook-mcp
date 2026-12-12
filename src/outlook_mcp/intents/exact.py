@@ -104,11 +104,13 @@ class ExactTool(Tool):
         return await super().run(arguments, context, convert_result=convert_result)
 
 
-def install(mcp: Any, names: frozenset[str] = EXACT_TOOLS) -> None:
-    """Make each loaded tool in ``names`` an ``ExactTool`` with ``additionalProperties:
-    false``. Runs after ``toolsets.configure``, on the schema it leaves."""
+def install(mcp: Any, names: frozenset[str] | None = None) -> None:
+    """Make each loaded tool in ``names`` (``EXACT_TOOLS`` when not given) an ``ExactTool``
+    with ``additionalProperties: false``. Runs after ``toolsets.configure``, on the schema
+    it leaves. ``test_every_act_tool_loaded_is_an_exact_tool`` fails for an act tool left
+    out of ``EXACT_TOOLS``."""
     manager = mcp._tool_manager
-    for name in names:
+    for name in EXACT_TOOLS if names is None else names:
         tool = manager._tools.get(name)
         if tool is None or isinstance(tool, ExactTool):
             continue

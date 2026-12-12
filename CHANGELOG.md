@@ -48,6 +48,9 @@ type makes: the whole summary shows, with a row to spare.
   would otherwise have dropped, parsed or converted them, so a padded call could push the
   summary's first line out of view and still be carried out. Its schema now says
   `additionalProperties: false`.
+- `outlook_carry_out` compares the summary exactly as sent, no longer after Unicode
+  normalization: a line in decomposed form (Hangul, say) is drawn wider than the stored line
+  it stands for. An agent that passes `says` unchanged is unaffected.
 - `outlook_carry_out`'s description is one line: "summary: the `says` the person approved, as
   is. skip: item numbers". It no longer says "Changes only your own mailbox"; which plans it
   carries out is unchanged. The intent tools cost 17 fewer proxy tokens per turn.

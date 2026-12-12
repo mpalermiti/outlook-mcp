@@ -492,12 +492,15 @@ def compose_says(*, first: Iterable[str] = (), rest: Iterable[str] = ()) -> list
 def check_summary(summary: object, lines: list[str]) -> None:
     """Refuse unless ``summary`` is ``lines``, line for line (§5.10 step 2).
 
-    The lines compare after NFC only: canonically equal text is drawn the same, so
-    the person saw the same line. Nothing else is forgiven, not case, not a space.
+    The lines compare exactly as sent: nothing is forgiven, not case, not a space, not
+    a normal form. The prompt draws the line the agent sent, and the server measured
+    the stored one, so canonically equal text is not enough: decomposed Hangul, say, is
+    the same text and is drawn wider (review of #317, R3-S1). Every stored line is NFC
+    (``_check_line``), so passing ``says`` unchanged always matches.
     """
     given = summary if isinstance(summary, list) else [summary]
     for number, (got, want) in enumerate(zip_longest(given, lines), 1):
-        same = isinstance(got, str) and unicodedata.normalize("NFC", got) == want
+        same = isinstance(got, str) and got == want
         if not same or not isinstance(summary, list):
             expected = (
                 f"«{want}»" if want is not None else f"no line {number} (the plan has {len(lines)})"
