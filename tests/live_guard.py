@@ -27,7 +27,8 @@ can pin them offline; ``tests/conftest.py`` wires them in:
    against the run's budget. A draft's send names no one, so its recipients (and
    Reply-To) are read first, from the draft (``draft_send_target``), and held to
    the same rule. Both writing tiers refuse an event write inside a ``$batch``
-   (``batched_event_write``): no look reaches inside one.
+   (``batched_event_write``): no look reaches inside one. Every tier refuses a
+   ``$batch`` it cannot read for certain (``unreadable_batch``).
 """
 
 from __future__ import annotations
@@ -479,10 +480,11 @@ def _draft_people_found(draft_id: str, status: int, content) -> dict[str, tuple[
     """What a read of the draft says, as ``drafts`` for classify: every address it would
     mail. A failed read refuses: nobody can vouch for who would get it.
 
-    So does a 2xx without all four lists. ``$select`` of the four answers with each, an
+    So does a 200 without all four lists. ``$select`` of the four answers with each, an
     empty one as ``[]`` (live P-S2 run 2, 12-11, read all four keys), so a missing or null
-    one is a read that went wrong, not "no one there" (review of e4a754f, r6, obs. 2)."""
-    if not 200 <= status < 300:
+    one is a read that went wrong, not "no one there" (review of e4a754f, r6, obs. 2).
+    Graph answers this GET 200; any other status refuses (review of 5cb439b, N5)."""
+    if status != 200:
         raise SendRefused(
             f"Refused before it left: could not read the recipients of the draft it would "
             f"send (HTTP {status}), so they cannot be checked."
@@ -524,22 +526,73 @@ _BATCHED_EVENT_WRITE = (
 )
 
 
+_UNREADABLE_BATCH = (
+    "Refused before it left: could not read this $batch for certain (its body, a key "
+    "written twice, or a sub-request's method or URL), so what it would do cannot be checked."
+)
+
+# Headers that would make a sub-request do another method than the one it names.
+_METHOD_OVERRIDES = frozenset({"x-http-method", "x-http-method-override", "x-method-override"})
+
+
+def _is_batch(method: str, url: str) -> bool:
+    parts = _segments(url)
+    return method.upper() == "POST" and bool(parts) and parts[-1].lower() == "$batch"
+
+
+def _sub_request_names(url: str) -> set[str] | None:
+    """The segment names of a batched sub-request's path: decoded once, then split on
+    ``/`` and ``\\``. None when anything in it is still encoded after that one decoding,
+    which Graph might decode again (review of 5cb439b, N1: `%2F` hid `events`)."""
+    path = unquote(urlsplit("/" + url.lstrip("/")).path)
+    if "%" in path:
+        return None
+    return {name.lower() for raw in re.split(r"[/\\]", path) if raw for name in _segment(raw)}
+
+
+def unreadable_batch(method: str, url: str, body: Mapping | None) -> bool:
+    """Whether this is a ``$batch`` the guard cannot read for certain, and so refuses:
+    a body that is not one JSON object (``guarding`` reads it strictly, so a key written
+    twice counts), no non-empty ``requests`` list of objects, a sub-request without a
+    string method and URL or with a method override, or a write whose path hides its
+    segments. Every guard that looks inside a batch refuses one (review of 5cb439b, S1).
+    ``tools/batch.py`` and the intent transport send ``json.dumps`` of a dict, ids
+    quoted once, which reads cleanly."""
+    if not _is_batch(method, url):
+        return False
+    requests = (_folded(body) or {}).get("requests") if isinstance(body, Mapping) else None
+    if not isinstance(requests, list) or not requests:
+        return True
+    for sub in requests:
+        if not isinstance(sub, Mapping):
+            return True
+        sub_method, sub_url, headers = sub.get("method"), sub.get("url"), sub.get("headers")
+        if not isinstance(sub_method, str) or not isinstance(sub_url, str):
+            return True
+        if headers is not None and not isinstance(headers, Mapping):
+            return True
+        if _METHOD_OVERRIDES & set(headers or {}):
+            return True
+        if sub_method.upper() not in _READS and _sub_request_names(sub_url) is None:
+            return True
+    return False
+
+
 def batched_event_write(method: str, url: str, body: Mapping | None) -> bool:
     """Whether this is a ``$batch`` with a sub-request that writes to an event: anything
-    but a read under ``events``, creating one included.
+    but a read under ``events`` or ``calendarView``, creating one included.
 
     No look reaches inside a batch, so the attendees of an event changed there are never
     read (review of e4a754f, r6, observation 1). Nothing batches an event write, so the
     writing tiers refuse one outright, even on an event the run created."""
-    parts = _segments(url)
-    if method.upper() != "POST" or not parts or parts[-1].lower() != "$batch":
+    if not _is_batch(method, url):
         return False
     requests = (_folded(body) or {}).get("requests") if isinstance(body, Mapping) else None
     for sub in requests if isinstance(requests, list) else []:
         if not isinstance(sub, Mapping) or str(sub.get("method", "")).upper() in _READS:
             continue
-        names = {p.lower() for p in _segments("/" + str(sub.get("url", "")).lstrip("/"))}
-        if names & _EVENT_SEGMENTS:
+        names = _sub_request_names(str(sub.get("url", "")))
+        if names is None or names & _EVENT_SEGMENTS:
             return True
     return False
 
@@ -583,12 +636,9 @@ class ReadOnly:
         parts = _segments(url)
         if method == "POST" and _reads_only(url, parts):
             return
-        if method == "POST" and parts and parts[-1] == "$batch":
-            requests = (_folded(body) or {}).get("requests") if isinstance(body, Mapping) else None
-            if requests and all(
-                isinstance(r, Mapping) and str(r.get("method", "")).upper() in _READS
-                for r in requests
-            ):
+        if _is_batch(method, url) and not unreadable_batch(method, url, body):
+            requests = _folded(body)["requests"]
+            if all(r["method"].upper() in _READS for r in requests):
                 return
         raise WriteRefused(
             f"Refused before it left: {self.tier} is read-only, and this is a {method}. "
@@ -626,6 +676,8 @@ class NeverSends:
     ) -> None:
         if _host(url) in SIGN_IN_HOSTS:
             return
+        if unreadable_batch(method, url, body):
+            raise SendRefused(_UNREADABLE_BATCH)
         if batched_event_write(method, url, body):
             raise SendRefused(_BATCHED_EVENT_WRITE)
         sent = classify(method, url, body, existing)
@@ -719,6 +771,8 @@ class SendGuard:
     ) -> None:
         if _host(url) in SIGN_IN_HOSTS:
             return
+        if unreadable_batch(method, url, body):
+            raise SendRefused(_UNREADABLE_BATCH)
         if batched_event_write(method, url, body):
             raise SendRefused(_BATCHED_EVENT_WRITE)
         sent = classify(method, url, body, self.meetings, drafts)
@@ -743,14 +797,36 @@ class SendGuard:
 # ── Holding every request to the guard ────────────────────────────────────
 
 
-def _json(content) -> Mapping | None:
+class _RepeatedKeyError(ValueError):
+    """A JSON object that names one key twice, in any case."""
+
+
+def _no_repeated_keys(pairs: list[tuple[str, object]]) -> dict:
+    seen: set[str] = set()
+    for key, _ in pairs:
+        if key.casefold() in seen:
+            raise _RepeatedKeyError(key)
+        seen.add(key.casefold())
+    return dict(pairs)
+
+
+def _json(content, *, strict: bool = False) -> Mapping | None:
+    """``content`` read as a JSON object; a marker when it is not one. ``strict`` also
+    makes a key written twice unreadable: Python keeps the last copy, and another parser
+    may keep the first (review of 5cb439b, S1)."""
     if not content:
         return None
     try:
-        value = json.loads(content)
+        value = json.loads(content, object_pairs_hook=_no_repeated_keys if strict else None)
     except (ValueError, UnicodeDecodeError):
         return {"<unreadable body>": True}
     return value if isinstance(value, Mapping) else {"<not an object>": True}
+
+
+def _request_body(method: str, url: str, content) -> Mapping | None:
+    """What ``before`` judges a request by: its body, when :func:`wants_body`. A
+    ``$batch``'s is read strictly, so a key written twice refuses the batch."""
+    return _json(content, strict=_is_batch(method, url))
 
 
 # Graph's word that the item does not exist. Any other 404 (`ErrorInvalidUser` for a
@@ -771,11 +847,12 @@ def _attendees_found(event_id: str, status: int, content) -> dict[str, tuple[str
     Graph says the event is gone, so there is no one to tell.
 
     Anything else that is not a read of the attendees list refuses: another 404, any
-    other failure, and a 2xx without the list (``$select=attendees`` always answers with
-    it; a 204 or a minimal return is not "no attendees", review of 2f665e4, S2)."""
+    other failure, and a 200 without the list (``$select=attendees`` always answers with
+    it; a 204 or a minimal return is not "no attendees", review of 2f665e4, S2). Graph
+    answers this GET 200, so another 2xx refuses too (review of 5cb439b, N5)."""
     if status == 404 and _error_code(content) == _GONE:
         return None
-    found = _folded(_json(content)) if 200 <= status < 300 else None
+    found = _folded(_json(content)) if status == 200 else None
     attendees = found.get("attendees") if isinstance(found, Mapping) else None
     if not isinstance(attendees, list):
         raise SendRefused(
@@ -860,7 +937,9 @@ def guarding(guard):
 
     async def guarded_async(client, request, *args, **kwargs):
         method, url = request.method, str(request.url)
-        body = _json(await request.aread()) if wants_body(method, url) else None
+        body = (
+            _request_body(method, url, await request.aread()) if wants_body(method, url) else None
+        )
         existing = {}
         target = guard.lookup(method, url)
         if target is not None:
@@ -887,7 +966,7 @@ def guarding(guard):
 
     def guarded_sync(client, request, *args, **kwargs):
         method, url = request.method, str(request.url)
-        body = _json(request.read()) if wants_body(method, url) else None
+        body = _request_body(method, url, request.read()) if wants_body(method, url) else None
         existing = {}
         target = guard.lookup(method, url)
         if target is not None:
@@ -924,7 +1003,7 @@ def guarding(guard):
 
         def guarded_requests(session, request, **kwargs):
             method, url = (request.method or "GET"), request.url
-            body = _json(request.body) if wants_body(method, url) else None
+            body = _request_body(method, url, request.body) if wants_body(method, url) else None
             existing = {}
             target = guard.lookup(method, url)
             if target is not None:

@@ -11,6 +11,7 @@ is the one the live tiers build (``GraphClient``), with only its last transport 
 from __future__ import annotations
 
 import json
+import re
 from urllib.parse import urlsplit
 
 import httpx
@@ -38,6 +39,7 @@ from tests.live_guard import (
     WriteRefused,
     account_refusal,
     attendees_url,
+    batched_event_write,
     classify,
     draft_recipients_url,
     draft_send_target,
@@ -311,28 +313,40 @@ def test_the_send_tier_changes_only_events_it_made():
 # so an event write there could mail a meeting's attendees unseen. Nothing batches one
 # today; both writing tiers refuse it outright, even on an event the run created.
 _BATCHED_EVENT_WRITES = [
-    ("PATCH", "/me/events/e1", {"subject": "moved"}),
-    ("DELETE", "/me/events/e1", None),
-    ("DELETE", "me/events('e1')", None),
-    ("POST", "/me/events/e1/cancel", {"comment": "x"}),
-    ("POST", "/me/events/e1/forward", {"toRecipients": _who(PAIR)}),
-    ("POST", "/me/events/e1/dismissReminder", None),
-    ("POST", "/me/events/e1/attachments", {"name": "a.txt"}),
-    ("PATCH", "/me/calendars/c1/events/e1", {"subject": "moved"}),
-    ("POST", "/me/events", {"subject": "no attendees"}),
+    {"method": "PATCH", "url": "/me/events/e1", "body": {"subject": "moved"}},
+    {"method": "DELETE", "url": "/me/events/e1"},
+    {"method": "DELETE", "url": "me/events('e1')"},
+    {"method": "POST", "url": "/me/events/e1/cancel", "body": {"comment": "x"}},
+    {"method": "POST", "url": "/me/events/e1/forward", "body": {"toRecipients": _who(PAIR)}},
+    {"method": "POST", "url": "/me/events/e1/dismissReminder"},
+    {"method": "POST", "url": "/me/events/e1/attachments", "body": {"name": "a.txt"}},
+    {"method": "PATCH", "url": "/me/calendars/c1/events/e1", "body": {"subject": "moved"}},
+    {"method": "POST", "url": "/me/events", "body": {"subject": "no attendees"}},
+    # Review of 5cb439b (r7), N2: calendarView, the keys in another case, an absolute URL.
+    {"method": "PATCH", "url": "/me/calendarView/e1", "body": {"subject": "moved"}},
+    {"Method": "DELETE", "URL": "/me/events/e1"},
+    {"method": "delete", "url": f"{GRAPH}/me/events/e1"},
+    # N1: an encoded slash or a backslash no longer hides the segment.
+    {"method": "DELETE", "url": "/me%2Fevents%2Fe1"},
+    {"method": "DELETE", "url": "/me\\events\\e1"},
+    {"method": "DELETE", "url": "/me/ev%65nts/e1"},
 ]
 
 
-def _batch_with(method: str, url: str, body) -> dict:
-    write = {"id": "2", "method": method, "url": url}
-    if body is not None:
-        write["body"] = body
-    return {"requests": [{"id": "1", "method": "GET", "url": "/me/messages/m1"}, write]}
+def _batch_with(write: dict) -> dict:
+    return {
+        "requests": [{"id": "1", "method": "GET", "url": "/me/messages/m1"}, {"id": "2", **write}]
+    }
 
 
-@pytest.mark.parametrize(("method", "url", "body"), _BATCHED_EVENT_WRITES)
-def test_a_batch_that_writes_an_event_is_refused_in_both_writing_tiers(method, url, body):
-    batch = _batch_with(method, url, body)
+def _write_id(write: dict) -> str:
+    folded = {key.lower(): value for key, value in write.items()}
+    return f"{folded['method']} {folded['url'].removeprefix(GRAPH)}"
+
+
+@pytest.mark.parametrize("write", _BATCHED_EVENT_WRITES, ids=_write_id)
+def test_a_batch_that_writes_an_event_is_refused_in_both_writing_tiers(write):
+    batch = _batch_with(write)
     with pytest.raises(SendRefused, match="changes an event inside a \\$batch"):
         NeverSends(tier="live_write").before("POST", f"{GRAPH}/$batch", batch)
     guard = SendGuard(pair=PAIR, budget=1)
@@ -341,6 +355,13 @@ def test_a_batch_that_writes_an_event_is_refused_in_both_writing_tiers(method, u
     with pytest.raises(SendRefused, match="changes an event inside a \\$batch"):
         guard.before("POST", f"{GRAPH}/$batch", batch)
     assert guard.used == 0 and guard.reserved == 1
+
+
+def test_the_event_check_alone_reads_a_sub_request_without_a_method_as_a_write():
+    """N2: the guards refuse such a batch as unreadable first; the event check holds on
+    its own too, so neither rests on the other."""
+    for sub in ({"url": "/me/events/e1"}, {"method": None, "url": "/me/events/e1"}):
+        assert batched_event_write("POST", f"{GRAPH}/$batch", {"requests": [sub]})
 
 
 def test_a_batch_that_reads_events_or_writes_mail_is_not_an_event_write():
@@ -360,7 +381,7 @@ def test_a_batch_that_reads_events_or_writes_mail_is_not_an_event_write():
 async def test_a_batched_event_write_never_leaves(tier):
     graph = _Recorder(events={"e1": ()})
     guard = NeverSends(tier=tier) if tier == "live_write" else SendGuard(pair=PAIR, budget=1)
-    batch = _batch_with("DELETE", "/me/events/e1", None)
+    batch = _batch_with({"method": "DELETE", "url": "/me/events/e1"})
     async with httpx.AsyncClient(transport=httpx.MockTransport(graph)) as client:
         with guarding(guard), pytest.raises(SendRefused, match="inside a \\$batch"):
             await client.post(f"{GRAPH}/$batch", json=batch)
@@ -448,10 +469,18 @@ def test_the_read_only_tiers_send_nothing_but_reads():
 
 
 def _as_graph_reads(path: str) -> str:
-    """``path`` as Graph reads it, empty segments dropped. The live tiers' SDK client
-    sends `/v1.0//me/…` (its base URL ends in a slash and its template adds one), and
-    Graph answers that as `/v1.0/me/…`: every classic tool's request goes out so."""
-    return "/" + "/".join(part for part in path.split("/") if part)
+    """``path`` as Graph reads it. The live tiers' SDK client sends `/v1.0//me/…` (its
+    base URL ends in a slash and its template adds one), and Graph answers that as
+    `/v1.0/me/…`: every classic tool's request goes out so. Only the slashes right after
+    the version: nowhere else has Graph been seen to forgive one (review of 5cb439b, N3)."""
+    return re.sub(r"^(/(?:v1\.0|beta))/+", r"\1/", path)
+
+
+def test_the_fakes_forgive_only_the_slashes_graph_was_seen_to_forgive():
+    assert _as_graph_reads("/v1.0//me/messages/d1") == "/v1.0/me/messages/d1"
+    assert _as_graph_reads("/v1.0///me/events/e1") == "/v1.0/me/events/e1"
+    assert _as_graph_reads("/v1.0/me/messages//d1") == "/v1.0/me/messages//d1"
+    assert _as_graph_reads("//v1.0/me/messages/d1") == "//v1.0/me/messages/d1"
 
 
 def _to_me(request) -> bool:
@@ -1061,9 +1090,11 @@ class _Looks:
         return [method for method, _, _ in self.seen]
 
 
-async def _through(client: str, graph: _Looks, guard, method: str, url: str, prefer=None):
-    """``method url`` sent through one kind of client while ``guard`` holds it."""
-    import httpx
+async def _through(
+    client: str, graph: _Looks, guard, method: str, url: str, prefer=None, content=None
+):
+    """``method url`` sent through one kind of client while ``guard`` holds it, with
+    ``content`` (bytes) as its body when given."""
     import requests
 
     headers = {"Prefer": prefer} if prefer else None
@@ -1080,7 +1111,7 @@ async def _through(client: str, graph: _Looks, guard, method: str, url: str, pre
         patch.setattr(requests.Session, "send", answer)
         try:
             with guarding(guard):
-                requests.Session().request(method, url, headers=headers)
+                requests.Session().request(method, url, headers=headers, data=content)
         finally:
             patch.undo()
         return
@@ -1094,10 +1125,10 @@ async def _through(client: str, graph: _Looks, guard, method: str, url: str, pre
     with guarding(guard):
         if client == "sync httpx":
             with httpx.Client(transport=transport) as sync_client:
-                sync_client.request(method, url, headers=headers)
+                sync_client.request(method, url, headers=headers, content=content)
         else:
             async with httpx.AsyncClient(transport=transport) as async_client:
-                await async_client.request(method, url, headers=headers)
+                await async_client.request(method, url, headers=headers, content=content)
 
 
 @pytest.mark.parametrize("client", _CLIENTS)
@@ -1239,6 +1270,111 @@ async def test_a_drafts_look_that_lacks_a_recipients_list_refuses(client, look):
     with pytest.raises(SendRefused, match="could not read the recipients"):
         await _through(client, graph, guard, "POST", f"{GRAPH}/me/messages/d1/send")
     assert graph.methods == ["GET"] and guard.used == 0
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize("status", [203, 206])
+async def test_a_look_answered_other_than_200_refuses(client, status):
+    """Review of 5cb439b (r7), N5: Graph answers both looks, a GET of one item, with 200.
+    Any other status, a 2xx carrying the lists included, is not a read to trust."""
+    draft = _Looks((status, _people(to=(PAIR,))), write=(202, None))
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    with pytest.raises(SendRefused, match="could not read the recipients"):
+        await _through(client, draft, guard, "POST", f"{GRAPH}/me/messages/d1/send")
+    event = _Looks((status, {"attendees": []}))
+    with pytest.raises(SendRefused, match="could not read the attendees"):
+        await _through(client, event, NeverSends(tier="live_write"), "DELETE", _EVENT)
+    assert draft.methods == event.methods == ["GET"] and guard.used == 0
+
+
+# ── A `$batch` the guard cannot read (review of 5cb439b, r7, S1, N1, N4) ──
+#
+# A batch is judged by its sub-requests, so one whose body Python reads differently from
+# Graph, or not at all, could carry anything: a trailing comma or a comment Graph's
+# parser may forgive, a key written twice (Python keeps the last copy), a path whose
+# segments still encoded after one decoding, a method named twice. Every guard that
+# looks inside a batch refuses one before it leaves.
+
+_DELETE = '{"id": "1", "method": "DELETE", "url": "/me/events/e1"}'
+_READ = '{"id": "2", "method": "GET", "url": "/me/messages/m1"}'
+
+
+def _to(address: str) -> str:
+    return f'"toRecipients": [{{"emailAddress": {{"address": "{address}"}}}}]'
+
+
+_UNREADABLE_BATCHES = {
+    "trailing-comma": f'{{"requests": [{_DELETE},]}}',
+    "comment": f'{{"requests": [/* x */ {_DELETE}]}}',
+    "single-quotes": "{'requests': [" + _DELETE.replace('"', "'") + "]}",
+    "repeated-key": f'{{"requests": [{_DELETE}], "requests": [{_READ}]}}',
+    "repeated-key-other-case": f'{{"requests": [{_DELETE}], "Requests": [{_READ}]}}',
+    "repeated-method": '{"requests": [{"id": "1", "method": "DELETE", "method": "GET", '
+    '"url": "/me/events/e1"}]}',
+    # The pair last: Python would read only that copy, and Graph may read the first.
+    "repeated-recipients": '{"requests": [{"id": "1", "method": "POST", "url": "/me/sendMail", '
+    f'"body": {{"message": {{{_to(STRANGER)}, {_to(PAIR)}}}}}}}]}}',
+    "top-level-array": f"[{_DELETE}]",
+    "requests-an-object": f'{{"requests": {_DELETE}}}',
+    "no-requests": f'{{"value": [{_DELETE}]}}',
+    "no-sub-requests": '{"requests": []}',
+    "a-sub-request-not-an-object": '{"requests": ["DELETE /me/events/e1"]}',
+    "no-method": '{"requests": [{"id": "1", "url": "/me/events/e1"}]}',
+    "no-url": '{"requests": [{"id": "1", "method": "DELETE"}]}',
+    "method-not-a-string": '{"requests": [{"id": "1", "method": ["DELETE"], '
+    '"url": "/me/events/e1"}]}',
+    "method-override": '{"requests": [{"id": "1", "method": "GET", "url": "/me/events/e1", '
+    '"headers": {"X-HTTP-Method-Override": "DELETE"}}]}',
+    "encoded-twice": '{"requests": [{"id": "1", "method": "DELETE", "url": "/me/%2565vents/e1"}]}',
+    "empty": "",
+    "plain-text": "DELETE /me/events/e1",
+}
+
+
+def _tier(name: str):
+    if name == "live":
+        return ReadOnly(tier="live")
+    if name == "live_write":
+        return NeverSends(tier="live_write")
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    return guard
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize("tier", ["live", "live_write", "live_send"])
+@pytest.mark.parametrize("body", _UNREADABLE_BATCHES.values(), ids=_UNREADABLE_BATCHES.keys())
+async def test_a_batch_the_guard_cannot_read_never_leaves(client, tier, body):
+    graph = _Looks((200, {}), write=(200, {"responses": []}))
+    guard = _tier(tier)
+    if tier == "live":
+        refused = pytest.raises(WriteRefused, match="live is read-only")
+    else:
+        refused = pytest.raises(SendRefused, match="could not read this \\$batch")
+    with refused:
+        await _through(client, graph, guard, "POST", f"{GRAPH}/$batch", content=body.encode())
+    assert graph.seen == []
+    assert getattr(guard, "used", 0) == 0
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize("tier", ["live", "live_write", "live_send"])
+async def test_a_batch_written_as_json_dumps_writes_it_still_goes(client, tier):
+    """What `tools/batch.py` and the intent transport send: `json.dumps` of a dict, ids
+    quoted once. Reads pass every tier; a message move passes the writing tiers."""
+    reads = {"requests": [json.loads(_READ), {"id": "3", "method": "GET", "url": "/me/events/e1"}]}
+    moves = {
+        "requests": [
+            {"id": "1", "method": "POST", "url": "/me/messages/AAMk-a_b%3D/move", "body": {}},
+            {"id": "2", "method": "PATCH", "url": "/me/messages/AAMk-a_b%3D", "body": {}},
+        ]
+    }
+    for batch in (reads, moves) if tier != "live" else (reads,):
+        graph = _Looks((200, {}), write=(200, {"responses": []}))
+        content = json.dumps(batch).encode()
+        await _through(client, graph, _tier(tier), "POST", f"{GRAPH}/$batch", content=content)
+        assert graph.methods == ["POST"]
 
 
 # ── What the send tier writes to its log (review of 2f665e4, S3) ──────────
