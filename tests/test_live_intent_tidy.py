@@ -89,9 +89,13 @@ class TestTidyQueries:
                 pytest.skip("the Inbox has fewer than two senders")
             selection = _selection(**{"from": senders[:2]}, unread=False)
             inbox = await graph.get("/me/mailFolders/inbox", {"$select": "id"}, ids=False)
-            rows, total, exact, _ = await tidy._listing(
+            rows, total, exact, _, outside = await tidy._listing(
                 graph, inbox["id"], selection, "mark_unread", utc(_now())
             )
+        # Every row Graph listed holds to the selection locally (`in_selection`): its
+        # parentFolderId reads in the same form as the folder's own id, and its sender
+        # matches (review of 07e17c3). If not, every tidy would be nothing_to_do.
+        assert outside == 0, f"{outside} listed row(s) failed the local selection hold"
         assert exact is True and isinstance(total, int) and total >= len(rows)
         times = [parse_time(r["receivedDateTime"]) for r in rows]
         assert times == sorted(times)
@@ -105,9 +109,10 @@ class TestTidyQueries:
             domain = senders[0].split("@", 1)[1]
             selection = _selection(from_domain=[domain])
             inbox = await graph.get("/me/mailFolders/inbox", {"$select": "id"}, ids=False)
-            rows, total, _, scanned = await tidy._listing(
+            rows, total, _, scanned, outside = await tidy._listing(
                 graph, inbox["id"], selection, "archive", utc(_now())
             )
+        assert outside == 0, f"{outside} scanned row(s) of the domain failed the local hold"
         assert rows, "the domain of an Inbox sender matched nothing"
         assert all(sender_of(r)[0].endswith("@" + domain) for r in rows)
         assert scanned and scanned >= len(rows)
@@ -132,9 +137,11 @@ class TestTidyQueries:
         async with IntentGraph(real_graph_client.credential, RequestBudget(20)) as graph:
             inbox = await graph.get("/me/mailFolders/inbox", {"$select": "id"}, ids=False)
             selection = _selection()
-            rows, _, _, _ = await tidy._listing(
+            rows, _, _, _, outside = await tidy._listing(
                 graph, inbox["id"], selection, "archive", utc(_now())
             )
+            # No sender in this selection: each row is held on its folder and window alone.
+            assert outside == 0, f"{outside} Inbox row(s) failed the local folder hold"
             if not rows:
                 pytest.skip("the Inbox is empty")
             rows = rows[:5]
