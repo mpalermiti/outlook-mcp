@@ -158,8 +158,8 @@ outlook-mcp is designed with security in mind:
   slots, and the longest `skip` it takes; other clients and versions are not measured), so
   did every draft `outlook_send` sends (measured 2026-12-11 with its longest summary,
   quotes and backslashes in the subject), and so did every plan
-  `outlook_carry_out_far_reaching` carries out (measured with a stub server in front of
-  the tool's definition from the build at `a6a57fc`, with its one-row description: a tidy
+  `outlook_carry_out_far_reaching` carries out (measured 2026-12-12 with a stub server in
+  front of the tool's definition from the build at `a6a57fc`, with its one-row description: a tidy
   that adds a rule at 8 lines, the longest rule it carries out, an override at 8 lines and
   an undo of a rule, each with a row or more to spare).
 - **"Don't ask again" ends the per-plan or per-send approval** (intent tools). Claude Code

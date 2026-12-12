@@ -1910,3 +1910,103 @@ def test_r6_a_row_without_its_folder_cant_be_checked():
     assert tidy.in_selection(row, selection, "move", "2026-12-03T17:00:00Z", INBOX) is False
     row["parentFolderId"] = INBOX
     assert tidy.in_selection(row, selection, "move", "2026-12-03T17:00:00Z", INBOX) is True
+
+
+# ── Review of eccb77c (round 6) ────────────────────────────────────────────
+
+# Finding 1: the `sender` argument is read as Graph's data is, ASCII and one "@" checked
+# before lowercasing, so a Kelvin-sign sender never plans for the plain address.
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [f"{KELVIN}ate@x.io", f"a@{KELVIN}.io", f"{KELVIN}.io", "kate@x.io@y.io", "käte@x.io"],
+    ids=["kelvin-local", "kelvin-domain-in-address", "kelvin-domain", "two-at", "non-ascii"],
+)
+@pytest.mark.parametrize("from_now_on", ["rule", "other", None])
+async def test_r7_a_sender_argument_that_isnt_plain_ascii_is_refused_before_any_request(
+    box, plan_store, entry, from_now_on
+):
+    box.messages = [message(i, sender="kate@x.io") for i in range(3)]
+    with pytest.raises(ValueError, match="sender") as refused:
+        await make_plan(box, plan_store, sender=[entry], from_now_on=from_now_on)
+    assert "ASCII" in str(refused.value)
+    assert requests(box) == 0 and len(plan_store) == 0
+
+
+def test_r7_parse_senders_validates_before_it_lowercases():
+    assert tidy.parse_senders([" Kate@X.io ", "X.IO"]) == (["kate@x.io"], ["x.io"])
+    for entry in (f"{KELVIN}ate@x.io", f"{KELVIN}.io", "kate@x.io@y.io"):
+        with pytest.raises(ValueError, match="ASCII"):
+            tidy.parse_senders([entry])
+
+
+# Nit 2: a name that starts or ends with "/" makes the shown path ambiguous ("A/" › "B"
+# and "A" › "/B" both read «Inbox/A///B»), so a plan that keeps acting refuses it.
+
+
+@pytest.mark.parametrize(
+    ("parent", "child"), [("A/", "B"), ("A", "/B")], ids=["parent-ends", "child-starts"]
+)
+async def test_r7_a_name_at_a_slash_edge_refuses_a_plan_that_keeps_acting(
+    box, plan_store, parent, child
+):
+    box.folders["AAMkSlashParent="] = {
+        "id": "AAMkSlashParent=",
+        "displayName": parent,
+        "parentFolderId": INBOX,
+    }
+    box.folders["AAMkSlashChild="] = {
+        "id": "AAMkSlashChild=",
+        "displayName": child,
+        "parentFolderId": "AAMkSlashParent=",
+    }
+    box.messages = [message(i) for i in range(3)]
+    with pytest.raises(ValueError, match="can't show as it is"):
+        await make_plan(box, plan_store, action="move", to="AAMkSlashChild=")
+    assert len(plan_store) == 0 and writes(box) == []
+    env = await make_plan(box, plan_store, action="move", to="AAMkSlashChild=", from_now_on=None)
+    assert env["outcome"] == "planned"
+
+
+# Nit 3: a name the «…» slot would change is a folder-name problem, not a length one.
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Receiptsㅤ", "Recei͏pts", "Receipts️", "Receipts⠀", "Café", "A»B"],
+    ids=[
+        "hangul-filler",
+        "grapheme-joiner",
+        "variation-selector",
+        "braille-blank",
+        "decomposed",
+        "guillemet",
+    ],
+)
+async def test_r7_a_name_the_slot_would_change_gets_the_folder_name_message(box, plan_store, name):
+    box.folders["AAMkSlotName="] = {
+        "id": "AAMkSlotName=",
+        "displayName": name,
+        "parentFolderId": INBOX,
+    }
+    box.messages = [message(i) for i in range(3)]
+    with pytest.raises(ValueError) as refused:
+        await make_plan(box, plan_store, action="move", to="AAMkSlotName=")
+    assert "can't show as it is" in str(refused.value)
+    assert "shorter path" not in str(refused.value)
+    assert len(plan_store) == 0 and writes(box) == []
+
+
+# Nit 4: the folder check holds in a scan too.
+
+
+async def test_r7_a_scan_leaves_out_a_row_listed_from_another_folder(box, plan_store):
+    box.messages = [message(i, sender=f"p{i}@example.org") for i in range(3)]
+    stray = message(3, sender="q@example.org", folder=ARCHIVE)
+    box.messages.append(stray)
+    box.slipped_anywhere.add(stray["id"])
+    env = await make_plan(box, plan_store, action="categorize", to="News", sender=["example.org"])
+    assert env["understood"]["outside_selection_left_out"] == 1
+    stored = json.loads(plan_store._entries[env["plan_id"]].blob)
+    assert stray["id"] not in stored["ids"] and len(stored["ids"]) == 3

@@ -81,12 +81,13 @@ from outlook_mcp.intents.envelope import (
     suggestion,
     utc,
 )
-from outlook_mcp.intents.people import parse_time, row_address, sender_of
+from outlook_mcp.intents.people import parse_time, plain_address, row_address, sender_of
 from outlook_mcp.intents.says import (
     FROM_NOW_ON,
     PROMPT_WIDTH,
     SAYS_MAX_LINES,
     SLOT_MAX_WIDTH,
+    cleaned,
     display_width,
     slot,
     slot_line,
@@ -1080,17 +1081,24 @@ def parse_senders(sender: list[str] | None) -> tuple[list[str], list[str]]:
     for entry in sender:
         if not isinstance(entry, str) or not entry.strip():
             raise ValueError("sender takes addresses (a@b.com) or domains (b.com).")
-        value = entry.strip().lower()
-        if "@" in value:
-            try:
-                validate_email(value)
-            except ValueError:
-                raise ValueError(f"sender: {value[:60]!r} is not an address.") from None
+        text = entry.strip()
+        # Checked as written, then lowercased (review of eccb77c, finding 1): a KELVIN
+        # SIGN lowercases to "k", so a look-alike sender would plan for the real one.
+        if not text.isascii():
+            raise ValueError(
+                f"sender: {text[:60]!r} has a character outside ASCII; an address or domain "
+                "here is ASCII only, so a look-alike never stands for the sender it imitates."
+            )
+        if "@" in text:
+            value = plain_address(text)
+            if value is None:
+                raise ValueError(f"sender: {text[:60]!r} is not an address (ASCII, with one @).")
             if value not in addresses:
                 addresses.append(value)
         else:
+            value = text.lower()
             if not is_domain(value):
-                raise ValueError(f"sender: {value[:60]!r} is not an address or a domain.")
+                raise ValueError(f"sender: {text[:60]!r} is not an address or a domain.")
             if value not in domains:
                 domains.append(value)
     if len(addresses) > SENDER_ADDRESSES_MAX or len(domains) > SENDER_DOMAINS_MAX:
@@ -1162,8 +1170,19 @@ def _name_shown_as_is(name: object) -> bool:
     """Whether a folder's name reads in a summary exactly as it is: nothing taken out
     or run together, and not empty. Two folders whose names differ only in what
     ``_plain_name`` drops read the same (review of 07e17c3, finding 1). A "/" written
-    "//" in a path is notation, not a change."""
-    return isinstance(name, str) and bool(name) and _plain_name(name) == name
+    "//" in a path is notation, not a change, unless it opens or ends the name: then
+    "A/" › "B" and "A" › "/B" both read "A///B" (review of eccb77c, nit 2). What the
+    «…» slot itself would change (``says.cleaned``, NFC) counts too, so such a name
+    gets this reason rather than a length one (nit 3)."""
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and _plain_name(name) == name
+        and not name.startswith("/")
+        and not name.endswith("/")
+        and cleaned(name) == name
+        and unicodedata.normalize("NFC", name) == name
+    )
 
 
 # A plan that keeps acting refuses a folder whose name the summary can't show as it is.
