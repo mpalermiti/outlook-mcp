@@ -36,7 +36,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Claude Code offers "Yes, and don't ask again" at `outlook_send`'s approval prompt (2.1.340; on 2.1.346, "… for this tool in this project"). Choosing it lets every later send in that project go without a prompt. Leave it unchosen; SECURITY.md says how to take it back and how to keep the prompt anyway (an `ask` rule for `mcp__outlook__outlook_send`).
 - Claude Code 2.1.346 offers "Yes, and don't ask again for this tool in this project" at `outlook_carry_out_far_reaching`'s approval prompt too. Choosing it lets every later plan that sets an inbox rule or a Focused Inbox setting run in that project with no prompt showing its "From now on" line. Leave it unchosen; SECURITY.md says how to take it back and how to keep the prompt anyway (an `ask` rule for `mcp__outlook__outlook_carry_out_far_reaching`).
 
-## [1.36.2] — Unreleased
+## [1.36.2] — 2026-12-11
 
 A patch release for the intent tools (the opt-in preview). Nothing changes for an install that
 has not turned the `intents` group on.

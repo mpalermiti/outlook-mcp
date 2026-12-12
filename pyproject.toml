@@ -1,6 +1,6 @@
 [project]
 name = "outlook-graph-mcp"
-version = "1.36.1"
+version = "1.36.2"
 description = "MCP server for personal Outlook.com, Hotmail and Live accounts: mail, calendar, contacts and To Do via Microsoft Graph, with write limits you set"
 readme = "README.md"
 license = "MIT"
