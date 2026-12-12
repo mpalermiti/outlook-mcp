@@ -53,6 +53,7 @@ from outlook_mcp.intents import ids as intent_ids
 from outlook_mcp.intents import open_loops as intent_open_loops
 from outlook_mcp.intents import save_contact as intent_save_contact
 from outlook_mcp.intents import schedule as intent_schedule
+from outlook_mcp.intents import send as intent_send
 from outlook_mcp.intents import tidy as intent_tidy
 from outlook_mcp.intents import undo as intent_undo
 from outlook_mcp.tools import (
@@ -2479,11 +2480,12 @@ async def outlook_compose(
     subject: str | None = None,
     mode: Literal["new", "reply", "reply_all", "forward"] = "new",
     message_id: str | None = None,
+    send_at: str | None = None,
 ) -> dict:
-    """Write a draft for the user to review; it never sends. body: text or Markdown.
-    new: to and subject. reply, reply_all: message_id; Graph picks who and the subject
-    unless passed. forward: message_id and to. to, cc, bcc: addresses, or names of
-    people written to; an unclear name returns candidates and writes nothing."""
+    """A draft to review; it never sends. body: text/Markdown. new: to, subject. reply,
+    reply_all: message_id; Graph picks who, subject unless given. forward: message_id, to.
+    to, cc, bcc: addresses or names written to (unclear: candidates, no draft). send_at:
+    when it goes once sent (+2h)."""
     return await intent_compose.compose(
         _get_graph_client(ctx),
         body=body,
@@ -2493,6 +2495,7 @@ async def outlook_compose(
         subject=subject,
         mode=mode,
         message_id=message_id,
+        send_at=send_at,
         config=_get_config(ctx),
         signed_in=auth.saved_username(),
         loaded_tools=LOADED_TOOLS,
@@ -2689,6 +2692,25 @@ async def outlook_carry_out(
         skip=skip,
         config=_get_config(ctx),
         account=auth.saved_username(),
+    )
+
+
+@mcp.tool()
+@_compact_answer
+@_wrap_tool_errors
+async def outlook_send(ctx: Context, summary: list[str], handle: str) -> dict:
+    """summary, handle: the ready_to_send the person approved, as is"""
+    # One row of Claude Code's approval prompt, as outlook_carry_out's (P-UI1 on 2.1.346,
+    # contracts §9.3): two rows, cut and with a "ctrl+o to expand" row, left 15 beside
+    # the summary and a 9-line send hid line 1 at 80x24; one row leaves 13, so 8 lines
+    # have rows to spare. What it does is its name; `ready_to_send` is only in compose's
+    # answer, and a draft that no longer matches is refused, saying why.
+    return await intent_send.send(
+        _get_graph_client(ctx),
+        summary=summary,
+        handle=handle,
+        config=_get_config(ctx),
+        signed_in=auth.saved_username(),
     )
 
 

@@ -64,9 +64,11 @@ Sending (``live_send``), the one place a send is allowed:
   --sends N`` sets both). It runs only as the main test account.
 * Recipients: only the pair. Every request the test makes is checked before
   it leaves (``live_guard.SendGuard``): each recipient of a ``sendMail``, each
-  attendee of an invitation, the attendees of a meeting it updates or cancels.
-  A send whose recipients the request does not name (a reply, a draft's send)
-  is refused, as is changing or deleting any event the tier did not create.
+  attendee of an invitation, the attendees of a meeting it updates or cancels, and
+  the recipients and Reply-To of a draft it sends, read from the draft just before
+  (``outlook_send``'s tests). A send whose recipients the request does not name and
+  the guard can't read (a reply) is refused, as is changing or deleting any event
+  the tier did not create.
 * Counted: a test reserves the sends it will make before making any, and
   skips if the run's budget cannot cover them, so a test never stops halfway
   with an invitation it cannot cancel.

@@ -6,6 +6,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added (preview)
+- `outlook_send` (intents preview, 7b step 1): sends one draft `outlook_compose` made, exactly as its summary reads. It takes only `summary` and `handle`.
+  - `summary` is compose's new `ready_to_send.summary`, passed back unchanged, and `handle` its `ready_to_send.handle`: 22 characters that stand for the draft in this run of the server, for 15 minutes, so the approval prompt shows no 152-character Graph id. The summary is at most 8 lines of 62 columns, as a plan's is since 1.36.2, a quote or backslash counting two: that it can't be undone, a send time and its zone, a sender other than you, the subject, every recipient by address (never "and N more"), marked "(first time)" or "(lookalike)", what a lookalike looks like, where replies go, the files and the start of the text with an 11-character check of the text and of every file (its id, name, size and type), so a file swapped for another is caught.
+  - The server reads the draft again, recomputes the summary and refuses any difference, naming only which parts changed. It refuses a handle it doesn't know or that has expired, a draft compose didn't make in this run of the server (each carries a seal compose writes), one not in Drafts, one already being sent, one with no valid recipient or a send time under a minute away, and one that can't be shown whole.
+  - A send claims its draft, so two calls on one draft in one server send once. It marks the draft, reads it and its files again, and refuses if anything changed in between. The send goes once, never sent again and never waited out: when Graph throttles, the call takes its mark off and refuses with `throttled`, giving Graph's wait as information, and the next call checks the draft again before anything goes. A 5xx or no answer says the message may have gone and leaves the mark. Its receipt says it can't be undone.
+  - Needs `mail_send`, as the classic sends do, and is marked destructive.
+  - Made for Claude Code 2.1.346's approval prompt at 80×24, as 1.36.2's `outlook_carry_out` is: its description is one row ("summary, handle: the ready_to_send the person approved, as is"), it takes its arguments only exactly as its schema types them (an extra argument, or a summary sent as text, is refused before any request; its schema says `additionalProperties: false`), and it compares the summary exactly as sent, never after Unicode normalization. Measured on 2.1.346: its longest summaries show whole, with rows to spare.
+- `outlook_compose` returns `ready_to_send`, the summary `outlook_send` accepts and the handle it takes, or null with `understood.not_ready` saying why, and `next` offers `outlook_send`. It takes `send_at`, a send time 5 minutes to 30 days ahead, held on the draft until it is sent. Every draft it writes carries its seal.
+- The one-time tip on a classic send, reply or forward now names `outlook_compose`, saying it drafts and sends once approved.
+- The send tier's guard reads a draft's recipients and Reply-To before letting its send through, and holds them to the pair (`tests/live_guard.py`); the other tiers' file check also refuses the intent send path. The live tests (`tests/test_live_intent_send.py`, six sends) ran on 2026-12-11: P-F7 passed, P-S2 (a) passed (two `/send` at once on one draft: one sent, the other refused, one copy), and P-S2 (b), on a deferred draft, is to be run again: the test's own clean-up purged the copy before it went, so it now waits until 12 minutes past the send time before purging Drafts.
+
+### Security
+- Claude Code offers "Yes, and don't ask again" at `outlook_send`'s approval prompt (2.1.340; on 2.1.346, "… for this tool in this project"). Choosing it lets every later send in that project go without a prompt. Leave it unchosen; SECURITY.md says how to take it back and how to keep the prompt anyway (an `ask` rule for `mcp__outlook__outlook_send`).
+
 ## [1.36.2] — Unreleased
 
 A patch release for the intent tools (the opt-in preview). Nothing changes for an install that

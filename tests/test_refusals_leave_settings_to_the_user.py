@@ -16,10 +16,12 @@ import pytest
 from outlook_mcp import config
 from outlook_mcp.errors import (
     RULE_WRITE_NEEDS_SETTINGS_WRITE,
+    SEND_REFUSAL_CODES,
     AccountMismatchError,
     ConfigLoadError,
     PermissionDeniedError,
     ReadOnlyError,
+    SendMismatchError,
     UnencryptedTokenCacheError,
 )
 from outlook_mcp.tools.mail_attachments import resolve_attachment_path
@@ -154,3 +156,25 @@ def test_the_rule_write_refusal_says_a_changed_setting_waits_for_a_restart():
     assert "takes effect only after a restart" in text, text
     assert "`outlook-mcp auth`" in text, text
     assert "rule tools appear" not in text, text
+
+
+# outlook_send's refusals (intent contracts §9.3, §11.1) name no setting: each is about
+# the draft. None points at the classic send, which has no summary check (review of
+# #309, R2-1), and none tells the agent how to widen what the server may do.
+SEND_REFUSALS = [
+    SendMismatchError(code, why="a reason", parts="files", also="", retry_after=retry_after)
+    for code in (*sorted(SEND_REFUSAL_CODES), "send_text_changed", "send_changed_while_sending")
+    for retry_after in (None, 30)
+]
+
+
+@pytest.mark.parametrize(
+    "refusal", SEND_REFUSALS, ids=lambda r: f"{r.kind}{'-wait' if r.retry_after else ''}"
+)
+def test_a_send_refusal_names_no_setting_and_never_the_classic_send(refusal):
+    text = str(refusal)
+    for recipe in RECIPES:
+        assert recipe not in text, f"{recipe!r} in {text!r}"
+    for setting in ("allow_categories", "read_only", "config.json", "mail_send"):
+        assert setting not in text, (setting, text)
+    assert "outlook_send_draft" not in text and "send_draft" not in text

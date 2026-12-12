@@ -36,6 +36,7 @@ from outlook_mcp.errors import (
     GraphAPIError,
     graph_json,
     inner_error_code,
+    retry_after_of,
     wrap_http_status_error,
 )
 from outlook_mcp.intents import budget as _budget
@@ -73,12 +74,15 @@ def sub_error(reply: dict) -> GraphAPIError:
     body = reply.get("body") if isinstance(reply.get("body"), dict) else {}
     err = body.get("error") if isinstance(body.get("error"), dict) else {}
     status = reply.get("status") if isinstance(reply.get("status"), int) else 0
-    return GraphAPIError(
+    error = GraphAPIError(
         status,
         str(err.get("code") or "UnknownError"),
         str(err.get("message") or f"Graph API error (status {status})"),
         inner_code=inner_error_code(err),
     )
+    headers = reply.get("headers")
+    error.retry_after = retry_after_of(headers if isinstance(headers, Mapping) else None)
+    return error
 
 
 # What To Do answers a GET of a task its list doesn't hold, a deleted task included:
@@ -121,9 +125,14 @@ class IntentGraph:
         *,
         id_family: IdFamily | None = None,
         limiter: WeightedLimiter | None = None,
+        wait_when_throttled: bool = True,
     ) -> None:
         self.credential = credential
         self.budget = budget
+        # False for `outlook_send` (review of #311, S1): a throttled request comes back as
+        # its 429 at once, never waited out or sent again, so nothing in the call sleeps
+        # on a Retry-After and the draft is never sent after a wait no read covered.
+        self.wait_when_throttled = wait_when_throttled
         # The process-wide family and limiter unless given, looked up per call.
         self.id_family = id_family or _ids.ID_FAMILY
         self.limiter = limiter or _budget.LIMITER
@@ -173,6 +182,8 @@ class IntentGraph:
             headers["Content-Type"] = "application/json"
         headers.update(extra or {})
         retry = {} if retry_on is None else {"retry_on": retry_on}
+        if not self.wait_when_throttled:
+            retry = {"retry_on": ()}
         async with self.limiter.hold(units):
             response = await send_with_retry(
                 self._client, method, url, headers=headers, content=content, **retry
@@ -228,9 +239,11 @@ class IntentGraph:
         """One counted write, a POST or a PATCH of a JSON body to ``path`` (``/me/...``).
 
         For the private intent tools (``outlook_compose`` and the rest), which write
-        in the user's own mailbox. Re-sent only after a 429, which says the request
-        was not taken: never after a 5xx, whose write may have happened, so a retry
-        could leave a second draft, task or contact (#131's rule). ``ids`` says
+        in the user's own mailbox, and ``outlook_send``'s mark. Re-sent only after a
+        429, which says the request was not taken (never when the client doesn't wait
+        on throttling): never after a 5xx, whose write may have happened, so a retry
+        could leave a second draft, task or contact (#131's rule). ``outlook_send``'s
+        ``/send`` itself goes through ``send_once``, never through this. ``ids`` says
         whether the reply carries Outlook ids, and so speaks for the id family;
         ``if_match`` is the etag the write expects to find. A reply with no body
         answers ``{}``.
@@ -249,6 +262,18 @@ class IntentGraph:
         if ids:
             self.id_family.observe(response.headers.get("Preference-Applied"))
         return graph_json(response) if response.content else {}
+
+    async def send_once(self, path: str) -> httpx.Response:
+        """One counted POST with no body, sent once whatever comes back: ``outlook_send``'s
+        ``/send`` (review of #311, S1). Never sent again, not after a 429 and not after a
+        5xx, and nothing here waits; the reply comes back unread for the caller to judge.
+        A connection that fails raises its ``httpx`` error, as any request's does."""
+        if not _SEND_URL.fullmatch(path):
+            raise ValueError("IntentGraph.send_once sends only a draft's /send")
+        assert self._client is not None, "IntentGraph is used inside `async with`"
+        self.budget.spend(1)
+        async with self.limiter.hold(1):
+            return await self._client.post(GRAPH_BASE + path, headers=self._headers())
 
     async def delete(self, path: str, *, if_match: str | None = None) -> None:
         """One counted DELETE: undo's hard delete of an event, contact or To Do task the
@@ -274,20 +299,26 @@ class IntentGraph:
         return graph_json(response)
 
     async def get_many(
-        self, requests: list[tuple[str, Mapping[str, Any] | None]], *, ids: bool = True
+        self,
+        requests: list[tuple[str, Mapping[str, Any] | None]],
+        *,
+        ids: bool = True,
+        prefer: str | None = None,
     ) -> list[dict | GraphAPIError]:
         """Independent GETs of ``(path, params)``, in one unordered ``$batch`` when there
         are several: one request out instead of one each (step 7a, step 0: test 4 made
         3.7 times classic's Graph requests). Each result is the body ``get`` would
         return, or the ``GraphAPIError`` it would raise, for the caller to raise or
-        handle as it did. Counted as ``get`` would count them: one each."""
+        handle as it did. Counted as ``get`` would count them: one each. ``prefer`` is
+        another preference every read carries (a message body as HTML), combined with
+        the id one."""
         if len(requests) == 1:
             path, params = requests[0]
             try:
-                return [await self.get(path, params, ids=ids)]
+                return [await self.get(path, params, ids=ids, prefer=prefer)]
             except GraphAPIError as error:
                 return [error]
-        replies = await self.batch([build_url(p, q) for p, q in requests], ids=ids)
+        replies = await self.batch([build_url(p, q) for p, q in requests], ids=ids, prefer=prefer)
         return [
             reply["body"]
             if isinstance(reply.get("status"), int)
@@ -297,7 +328,9 @@ class IntentGraph:
             for reply in replies
         ]
 
-    async def batch(self, urls: list[str], *, ids: bool = True) -> list[dict]:
+    async def batch(
+        self, urls: list[str], *, ids: bool = True, prefer: str | None = None
+    ) -> list[dict]:
         """GET each relative URL in unordered ``$batch`` envelopes of at most 20.
 
         Every sub-request is counted before the first envelope leaves, so a batch
@@ -306,6 +339,7 @@ class IntentGraph:
         not raised, and ``sub_error`` reads it. With ``ids``, a successful
         sub-response without ``Preference-Applied`` for immutable ids is read again
         alone (one more request, counted), and that reply stands in for it.
+        ``prefer`` goes on every sub-request, combined with the id preference.
         """
         if not urls:
             return []
@@ -320,7 +354,7 @@ class IntentGraph:
                     "id": str(n),
                     "method": "GET",
                     "url": url,
-                    "headers": {"Prefer": combine_prefer(None)},
+                    "headers": {"Prefer": combine_prefer(prefer)},
                 }
                 for n, url in enumerate(chunk)
             ]
@@ -334,7 +368,9 @@ class IntentGraph:
                 )
                 return graph_json(response)
 
-            by_id = await retry_throttled_subrequests(post, requests)
+            by_id = await retry_throttled_subrequests(
+                post, requests, **({} if self.wait_when_throttled else {"max_retries": 0})
+            )
             for n in range(len(chunk)):
                 reply = by_id.get(str(n)) or {
                     "status": 0,
@@ -356,7 +392,7 @@ class IntentGraph:
                         # immutable is read again alone, whose reply says which family
                         # it is, as any lone read's does. Fail closed: a batch's
                         # silence never hands out regular ids (review of #296, M1).
-                        body = await self._get_url(GRAPH_BASE + chunk[n], ids=True)
+                        body = await self._get_url(GRAPH_BASE + chunk[n], ids=True, prefer=prefer)
                         reply = {"status": 200, "headers": {}, "body": body}
                 replies.append(reply)
         return replies
@@ -481,6 +517,7 @@ _sleep = asyncio.sleep
 _MOVE_URL = re.compile(r"/me/messages/[^/?#]+/move")
 _PATCH_URL = re.compile(r"/me/messages/[^/?#]+")
 _DELETE_URL = re.compile(r"/me/(?:events|contacts)/[^/?#]+|/me/todo/lists/[^/?#]+/tasks/[^/?#]+")
+_SEND_URL = re.compile(r"/me/messages/[^/?#]+/send")
 _NO_ANSWER = {
     "status": 0,
     "headers": {},

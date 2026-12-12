@@ -24,7 +24,11 @@ can pin them offline; ``tests/conftest.py`` wires them in:
    attendees, no forwarding rule, automatic reply or calendar sharing.
    ``live_send`` may send, but each recipient must be the paired test account,
    checked on the request itself before it leaves, and each send is counted
-   against the run's budget.
+   against the run's budget. A draft's send names no one, so its recipients (and
+   Reply-To) are read first, from the draft (``draft_send_target``), and held to
+   the same rule. Both writing tiers refuse an event write inside a ``$batch``
+   (``batched_event_write``): no look reaches inside one. Every tier refuses a
+   ``$batch`` it cannot read for certain (``unreadable_batch``).
 """
 
 from __future__ import annotations
@@ -341,15 +345,20 @@ def classify(
     url: str,
     body: Mapping | None,
     meetings: Mapping[str, tuple[str, ...]] | None = None,
+    drafts: Mapping[str, tuple[str, ...]] | None = None,
 ) -> Send | None:
     """The mail this request makes Exchange send, or None when it sends none.
 
     ``meetings`` are meetings that have attendees, by id: ones this run created,
     or ones the guard looked up before letting a change through. Changing or
-    deleting one sends them an update or a cancellation.
+    deleting one sends them an update or a cancellation. ``drafts`` are the
+    recipients and Reply-To of drafts the guard read just before this request
+    sends one (``draft_send_target``); a draft's send is otherwise to recipients
+    the request does not name.
     """
     method = method.upper()
     meetings = meetings or {}
+    drafts = drafts or {}
     parts = _segments(url)
     if not parts:
         return None
@@ -401,6 +410,9 @@ def classify(
     if method == "POST" and last in _SENDING_ACTIONS:
         if last in _RESPONSES and body.get("sendresponse") is False:
             return None  # answered without telling the organizer
+        draft = draft_send_target(method, url)
+        if draft is not None and draft in drafts:
+            return Send(_SENDING_ACTIONS[last], drafts[draft])
         if last == "cancel" and event_id in meetings:
             return Send(_SENDING_ACTIONS[last], meetings[event_id])
         return Send(_SENDING_ACTIONS[last], None)
@@ -421,6 +433,76 @@ def classify(
     return None
 
 
+def draft_send_target(method: str, url: str) -> str | None:
+    """The draft a request sends: the id in a POST to ``…/messages/{id}/send``, else
+    None. Only that shape: a send inside a ``$batch`` names no one and is refused."""
+    parts = _segments(url)
+    if method.upper() != "POST" or len(parts) < 3:
+        return None
+    if parts[-1].lower() != "send" or parts[-3].lower() != "messages":
+        return None
+    return parts[-2]
+
+
+# What a draft's send would mail: its recipients, and Reply-To, where answers go.
+_DRAFT_PEOPLE = ("toRecipients", "ccRecipients", "bccRecipients", "replyTo")
+
+# The Graph SDK writes `/me` as this placeholder and puts `/me` back only inside its own
+# middleware (kiota's UrlReplaceHandler, with msgraph's pair). A request the guard builds
+# carries no kiota options, so msgraph_core's AsyncGraphTransport sends it straight out,
+# placeholder and all, and Graph knows no such user (live 7b step 1, P-S2). So the
+# guard's own looks name the path as Graph receives it. Only where the SDK puts it, the
+# first segment after the version: anywhere else the look keeps it and Graph refuses
+# the look, which refuses the request. A client without the SDK's middleware that sends
+# the placeholder itself has its draft look read from /me and is counted, then fails at
+# Graph: one unit of the budget for a send that cannot happen (review of 2f665e4, N1, N2).
+# However many slashes come before it: the client the live tiers build (`GraphClient`,
+# either way the immutable-id switch is set) has a base URL ending in a slash, and the
+# SDK's template adds one, so the guard sees `/v1.0//users/me-token-to-replace/…`
+# (live P-S2 run 2, 12-11: every look kept the placeholder and both sends were refused).
+# Graph itself accepts the double slash: the SDK sends every request that way, its own
+# sends included, and live 12-11's drafts and sends were answered as usual.
+_SDK_ME = re.compile(r"^(/(?:v1\.0|beta))/+users/me-token-to-replace/")
+
+
+def _as_graph_gets_it(url: str) -> str:
+    """``url`` with the SDK's placeholder for ``/me`` put back, as its middleware does."""
+    split = urlsplit(url)
+    return split._replace(path=_SDK_ME.sub(r"\1/me/", split.path, count=1)).geturl()
+
+
+def draft_recipients_url(url: str) -> str:
+    """Where to read the recipients of the draft ``url`` sends: the draft itself."""
+    split = urlsplit(_as_graph_gets_it(url))
+    raw = [r for r in split.path.split("/") if r]
+    return f"{split.scheme}://{split.netloc}/{'/'.join(raw[:-1])}?$select={','.join(_DRAFT_PEOPLE)}"
+
+
+def _draft_people_found(draft_id: str, status: int, content) -> dict[str, tuple[str, ...]]:
+    """What a read of the draft says, as ``drafts`` for classify: every address it would
+    mail. A failed read refuses: nobody can vouch for who would get it.
+
+    So does a 200 without all four lists. ``$select`` of the four answers with each, an
+    empty one as ``[]`` (live P-S2 run 2, 12-11, read all four keys), so a missing or null
+    one is a read that went wrong, not "no one there" (review of e4a754f, r6, obs. 2).
+    Graph answers this GET 200; any other status refuses (review of 5cb439b, N5)."""
+    if status != 200:
+        raise SendRefused(
+            f"Refused before it left: could not read the recipients of the draft it would "
+            f"send (HTTP {status}), so they cannot be checked."
+        )
+    found = _folded(_json(content))
+    found = found if isinstance(found, Mapping) else {}
+    missing = [key for key in _DRAFT_PEOPLE if not isinstance(found.get(key.casefold()), list)]
+    if missing:
+        raise SendRefused(
+            f"Refused before it left: could not read the recipients of the draft it would "
+            f"send (HTTP {status} without {', '.join(missing)}), so they cannot be checked."
+        )
+    people = sum((_addresses(found[key.casefold()]) for key in _DRAFT_PEOPLE), ())
+    return {draft_id: people}
+
+
 def event_write_target(method: str, url: str) -> str | None:
     """The event a request changes or removes (a PATCH, DELETE or cancel of the
     event itself, not of its attachments), else None."""
@@ -436,9 +518,90 @@ def event_write_target(method: str, url: str) -> str | None:
     return None
 
 
+# Path segments a write to an event goes through.
+_EVENT_SEGMENTS = frozenset({"events", "calendarview"})
+
+_BATCHED_EVENT_WRITE = (
+    "Refused before it left: this request changes an event inside a $batch, where the guard "
+    "cannot read the event's attendees first, and a change to a meeting would mail them. "
+    "Send event changes one at a time."
+)
+
+
+_UNREADABLE_BATCH = (
+    "Refused before it left: could not read this $batch for certain (its body, a key "
+    "written twice, or a sub-request's method or URL), so what it would do cannot be checked."
+)
+
+# Headers that would make a sub-request do another method than the one it names.
+_METHOD_OVERRIDES = frozenset({"x-http-method", "x-http-method-override", "x-method-override"})
+
+
+def _is_batch(method: str, url: str) -> bool:
+    parts = _segments(url)
+    return method.upper() == "POST" and bool(parts) and parts[-1].lower() == "$batch"
+
+
+def _sub_request_names(url: str) -> set[str] | None:
+    """The segment names of a batched sub-request's path: decoded once, then split on
+    ``/`` and ``\\``. None when anything in it is still encoded after that one decoding,
+    which Graph might decode again (review of 5cb439b, N1: `%2F` hid `events`)."""
+    path = unquote(urlsplit("/" + url.lstrip("/")).path)
+    if "%" in path:
+        return None
+    return {name.lower() for raw in re.split(r"[/\\]", path) if raw for name in _segment(raw)}
+
+
+def unreadable_batch(method: str, url: str, body: Mapping | None) -> bool:
+    """Whether this is a ``$batch`` the guard cannot read for certain, and so refuses:
+    a body that is not one JSON object (``guarding`` reads it strictly, so a key written
+    twice counts), no non-empty ``requests`` list of objects, a sub-request without a
+    string method and URL or with a method override, or a write whose path hides its
+    segments. Every guard that looks inside a batch refuses one (review of 5cb439b, S1).
+    ``tools/batch.py`` and the intent transport send ``json.dumps`` of a dict, ids
+    quoted once, which reads cleanly."""
+    if not _is_batch(method, url):
+        return False
+    requests = (_folded(body) or {}).get("requests") if isinstance(body, Mapping) else None
+    if not isinstance(requests, list) or not requests:
+        return True
+    for sub in requests:
+        if not isinstance(sub, Mapping):
+            return True
+        sub_method, sub_url, headers = sub.get("method"), sub.get("url"), sub.get("headers")
+        if not isinstance(sub_method, str) or not isinstance(sub_url, str):
+            return True
+        if headers is not None and not isinstance(headers, Mapping):
+            return True
+        if _METHOD_OVERRIDES & set(headers or {}):
+            return True
+        if sub_method.upper() not in _READS and _sub_request_names(sub_url) is None:
+            return True
+    return False
+
+
+def batched_event_write(method: str, url: str, body: Mapping | None) -> bool:
+    """Whether this is a ``$batch`` with a sub-request that writes to an event: anything
+    but a read under ``events`` or ``calendarView``, creating one included.
+
+    No look reaches inside a batch, so the attendees of an event changed there are never
+    read (review of e4a754f, r6, observation 1). Nothing batches an event write, so the
+    writing tiers refuse one outright, even on an event the run created."""
+    if not _is_batch(method, url):
+        return False
+    requests = (_folded(body) or {}).get("requests") if isinstance(body, Mapping) else None
+    for sub in requests if isinstance(requests, list) else []:
+        if not isinstance(sub, Mapping) or str(sub.get("method", "")).upper() in _READS:
+            continue
+        names = _sub_request_names(str(sub.get("url", "")))
+        if names is None or names & _EVENT_SEGMENTS:
+            return True
+    return False
+
+
 def attendees_url(url: str, event_id: str) -> str:
     """Where to read the attendees of the event ``url`` changes."""
-    split = urlsplit(url)
+    split = urlsplit(_as_graph_gets_it(url))
     raw = [r for r in split.path.split("/") if r]
     for i in range(len(raw) - 1, -1, -1):
         name = unquote(raw[i]).split("(", 1)[0].lower()
@@ -463,19 +626,21 @@ class ReadOnly:
     def lookup(self, method: str, url: str) -> str | None:
         return None
 
-    def before(self, method: str, url: str, body: Mapping | None, existing=None) -> None:
+    def draft_lookup(self, method: str, url: str) -> str | None:
+        return None  # nothing but a read leaves this tier
+
+    def before(
+        self, method: str, url: str, body: Mapping | None, existing=None, drafts=None
+    ) -> None:
         method = method.upper()
         if method in _READS or _host(url) in SIGN_IN_HOSTS:
             return
         parts = _segments(url)
         if method == "POST" and _reads_only(url, parts):
             return
-        if method == "POST" and parts and parts[-1] == "$batch":
-            requests = (_folded(body) or {}).get("requests") if isinstance(body, Mapping) else None
-            if requests and all(
-                isinstance(r, Mapping) and str(r.get("method", "")).upper() in _READS
-                for r in requests
-            ):
+        if _is_batch(method, url) and not unreadable_batch(method, url, body):
+            requests = _folded(body)["requests"]
+            if all(r["method"].upper() in _READS for r in requests):
                 return
         raise WriteRefused(
             f"Refused before it left: {self.tier} is read-only, and this is a {method}. "
@@ -491,7 +656,8 @@ class NeverSends:
 
     An event it did not create this run may be someone's meeting, where a change
     or delete would mail the attendees: before one goes, :func:`guarding` reads
-    the event's attendees, and the change is refused if it has any.
+    the event's attendees, and the change is refused if it has any. Inside a
+    ``$batch`` they cannot be read, so an event write there is refused outright.
     """
 
     meetings: Mapping[str, tuple[str, ...]] = {}
@@ -504,9 +670,18 @@ class NeverSends:
         target = event_write_target(method, url)
         return target if target is not None and target not in self.known else None
 
-    def before(self, method: str, url: str, body: Mapping | None, existing=None) -> None:
+    def draft_lookup(self, method: str, url: str) -> str | None:
+        return None  # a draft's send is refused whoever it is to
+
+    def before(
+        self, method: str, url: str, body: Mapping | None, existing=None, drafts=None
+    ) -> None:
         if _host(url) in SIGN_IN_HOSTS:
             return
+        if unreadable_batch(method, url, body):
+            raise SendRefused(_UNREADABLE_BATCH)
+        if batched_event_write(method, url, body):
+            raise SendRefused(_BATCHED_EVENT_WRITE)
         sent = classify(method, url, body, existing)
         if sent:
             raise SendRefused(
@@ -525,6 +700,7 @@ class SendGuard:
     A test reserves the sends it will make before making any (:meth:`reserve`), so
     a test that cannot finish — an invitation it could not then cancel — never
     starts. Every send draws on the reservation, after each recipient is checked.
+    An event write inside a ``$batch`` is refused outright, as in ``live_write``.
     """
 
     pair: str
@@ -588,10 +764,20 @@ class SendGuard:
     def lookup(self, method: str, url: str) -> str | None:
         return None  # an event it did not create is refused outright
 
-    def before(self, method: str, url: str, body: Mapping | None, existing=None) -> None:
+    def draft_lookup(self, method: str, url: str) -> str | None:
+        """A draft's send: its recipients are read first and held to the pair rule."""
+        return draft_send_target(method, url)
+
+    def before(
+        self, method: str, url: str, body: Mapping | None, existing=None, drafts=None
+    ) -> None:
         if _host(url) in SIGN_IN_HOSTS:
             return
-        sent = classify(method, url, body, self.meetings)
+        if unreadable_batch(method, url, body):
+            raise SendRefused(_UNREADABLE_BATCH)
+        if batched_event_write(method, url, body):
+            raise SendRefused(_BATCHED_EVENT_WRITE)
+        sent = classify(method, url, body, self.meetings, drafts)
         if sent is None:
             target = event_write_target(method, url)
             if target is not None and target not in self.meetings and target not in self.known:
@@ -613,27 +799,83 @@ class SendGuard:
 # ── Holding every request to the guard ────────────────────────────────────
 
 
-def _json(content) -> Mapping | None:
+class _RepeatedKeyError(ValueError):
+    """A JSON object that names one key twice, in any case."""
+
+
+def _no_repeated_keys(pairs: list[tuple[str, object]]) -> dict:
+    seen: set[str] = set()
+    for key, _ in pairs:
+        if key.casefold() in seen:
+            raise _RepeatedKeyError(key)
+        seen.add(key.casefold())
+    return dict(pairs)
+
+
+def _json(content, *, strict: bool = False) -> Mapping | None:
+    """``content`` read as a JSON object; a marker when it is not one. ``strict`` also
+    makes a key written twice unreadable: Python keeps the last copy, and another parser
+    may keep the first (review of 5cb439b, S1)."""
     if not content:
         return None
     try:
-        value = json.loads(content)
+        value = json.loads(content, object_pairs_hook=_no_repeated_keys if strict else None)
     except (ValueError, UnicodeDecodeError):
         return {"<unreadable body>": True}
     return value if isinstance(value, Mapping) else {"<not an object>": True}
 
 
-def _attendees_found(event_id: str, status: int, content) -> dict[str, tuple[str, ...]]:
-    """What a lookup of the event's attendees says, as ``meetings`` for classify."""
-    if status == 404:
-        return {}  # gone: there is no one to tell
-    if not 200 <= status < 300:
+def _request_body(method: str, url: str, content) -> Mapping | None:
+    """What ``before`` judges a request by: its body, when :func:`wants_body`. A
+    ``$batch``'s is read strictly, so a key written twice refuses the batch."""
+    return _json(content, strict=_is_batch(method, url))
+
+
+# Graph's word that the item does not exist. Any other 404 (`ErrorInvalidUser` for a
+# user it has no such name for, `ResourceNotFound` for a path it has no route for, a body
+# it did not write) says the look itself was wrong, which the guard cannot tell from a
+# meeting (review of 2f665e4, S1).
+_GONE = "ErrorItemNotFound"
+
+
+def _error_code(content) -> str | None:
+    error = (_json(content) or {}).get("error")
+    code = error.get("code") if isinstance(error, Mapping) else None
+    return code if isinstance(code, str) else None
+
+
+def _attendees_found(event_id: str, status: int, content) -> dict[str, tuple[str, ...]] | None:
+    """What a look at the event's attendees says, as ``meetings`` for classify; None when
+    Graph says the event is gone, so there is no one to tell.
+
+    Anything else that is not a read of the attendees list refuses: another 404, any
+    other failure, and a 200 without the list (``$select=attendees`` always answers with
+    it; a 204 or a minimal return is not "no attendees", review of 2f665e4, S2). Graph
+    answers this GET 200, so another 2xx refuses too (review of 5cb439b, N5)."""
+    if status == 404 and _error_code(content) == _GONE:
+        return None
+    found = _folded(_json(content)) if status == 200 else None
+    attendees = found.get("attendees") if isinstance(found, Mapping) else None
+    if not isinstance(attendees, list):
         raise SendRefused(
             f"Refused before it left: could not read the attendees of the event it would "
             f"change (HTTP {status}), so it cannot tell whether the change would mail them."
         )
-    attendees = _addresses((_folded(_json(content)) or {}).get("attendees"))
+    attendees = _addresses(attendees)
     return {event_id: attendees} if attendees else {}
+
+
+def _not_gone_after_all(looked_gone: bool, status: int) -> None:
+    """The tripwire behind a look that said the event was gone: a change that then
+    succeeds shows the look read something other than what the change acted on, and the
+    change may have mailed the event's attendees. That cannot be called back; it is made
+    loud the first time, instead of passing unseen (review of 2f665e4, S1)."""
+    if looked_gone and 200 <= status < 300:
+        raise SendRefused(
+            "Stopped after it left: the guard's look said the event did not exist, and the "
+            f"change succeeded (HTTP {status}), so the look read something else and the "
+            "change may have mailed the event's attendees. Fix the look before the next run."
+        )
 
 
 def _created_event(method: str, url: str, body: Mapping | None, status: int):
@@ -652,9 +894,28 @@ def _remember(guard, content, attendees) -> None:
         guard.created(created["id"], attendees)
 
 
-def _authorization(headers) -> dict[str, str]:
-    value = headers.get("Authorization") if headers is not None else None
-    return {"Authorization": value} if value else {}
+def _drafts_for(drafts: dict) -> dict:
+    """``before``'s ``drafts`` keyword, only when a draft was read: a guard that never
+    looks a draft up (one that refuses any send) keeps its four-argument ``before``."""
+    return {"drafts": drafts} if drafts else {}
+
+
+def _look_headers(headers) -> dict[str, str]:
+    """What the guard's own look takes from the request it holds: the token, and the id
+    preference, so an immutable id in the path is read as the request names it. Whether
+    Graph reads one without the preference is unproven (``live_mailbox.Contacts.read``).
+
+    Only the ``IdType`` part of ``Prefer``: another preference, ``return=minimal`` say,
+    could turn the look into a 2xx with nothing in it (review of 2f665e4, S2). Split as
+    ``outlook_mcp.intents.ids`` splits it; this module imports nothing from the package."""
+    if headers is None:
+        return {}
+    taken = {"Authorization": token} if (token := headers.get("Authorization")) else {}
+    parts = [p.strip() for p in (headers.get("Prefer") or "").split(",")]
+    id_form = [p for p in parts if p.partition("=")[0].strip().lower() == "idtype"]
+    if id_form:
+        taken["Prefer"] = ", ".join(id_form)
+    return taken
 
 
 @contextlib.contextmanager
@@ -666,7 +927,9 @@ def guarding(guard):
     open themselves (``$batch``, delta, MIME, upload sessions) and any raw call a
     test makes. A child process is not covered: ``tests/live_mailbox.py``, the
     only one the tiers start, keeps its own rules. A created event is remembered,
-    so a later change or delete of it is judged for what it sends.
+    so a later change or delete of it is judged for what it sends. A change the
+    attendees look let go because Graph said the event was gone, and that then
+    succeeds, fails loudly after it left (:func:`_not_gone_after_all`).
     """
     import httpx
 
@@ -676,17 +939,28 @@ def guarding(guard):
 
     async def guarded_async(client, request, *args, **kwargs):
         method, url = request.method, str(request.url)
-        body = _json(await request.aread()) if wants_body(method, url) else None
+        body = (
+            _request_body(method, url, await request.aread()) if wants_body(method, url) else None
+        )
         existing = {}
         target = guard.lookup(method, url)
         if target is not None:
             look = client.build_request(
-                "GET", attendees_url(url, target), headers=_authorization(request.headers)
+                "GET", attendees_url(url, target), headers=_look_headers(request.headers)
             )
             found = await async_send(client, look)
             existing = _attendees_found(target, found.status_code, found.content)
-        guard.before(method, url, body, existing)
+        drafts = {}
+        draft = guard.draft_lookup(method, url)
+        if draft is not None:
+            look = client.build_request(
+                "GET", draft_recipients_url(url), headers=_look_headers(request.headers)
+            )
+            found = await async_send(client, look)
+            drafts = _draft_people_found(draft, found.status_code, found.content)
+        guard.before(method, url, body, existing or {}, **_drafts_for(drafts))
         response = await async_send(client, request, *args, **kwargs)
+        _not_gone_after_all(existing is None, response.status_code)
         attendees = _created_event(method, url, body, response.status_code)
         if attendees is not None:
             _remember(guard, await response.aread(), attendees)
@@ -694,17 +968,26 @@ def guarding(guard):
 
     def guarded_sync(client, request, *args, **kwargs):
         method, url = request.method, str(request.url)
-        body = _json(request.read()) if wants_body(method, url) else None
+        body = _request_body(method, url, request.read()) if wants_body(method, url) else None
         existing = {}
         target = guard.lookup(method, url)
         if target is not None:
             look = client.build_request(
-                "GET", attendees_url(url, target), headers=_authorization(request.headers)
+                "GET", attendees_url(url, target), headers=_look_headers(request.headers)
             )
             found = sync_send(client, look)
             existing = _attendees_found(target, found.status_code, found.content)
-        guard.before(method, url, body, existing)
+        drafts = {}
+        draft = guard.draft_lookup(method, url)
+        if draft is not None:
+            look = client.build_request(
+                "GET", draft_recipients_url(url), headers=_look_headers(request.headers)
+            )
+            found = sync_send(client, look)
+            drafts = _draft_people_found(draft, found.status_code, found.content)
+        guard.before(method, url, body, existing or {}, **_drafts_for(drafts))
         response = sync_send(client, request, *args, **kwargs)
+        _not_gone_after_all(existing is None, response.status_code)
         attendees = _created_event(method, url, body, response.status_code)
         if attendees is not None:
             _remember(guard, response.read(), attendees)
@@ -722,17 +1005,26 @@ def guarding(guard):
 
         def guarded_requests(session, request, **kwargs):
             method, url = (request.method or "GET"), request.url
-            body = _json(request.body) if wants_body(method, url) else None
+            body = _request_body(method, url, request.body) if wants_body(method, url) else None
             existing = {}
             target = guard.lookup(method, url)
             if target is not None:
                 look = requests.Request(
-                    "GET", attendees_url(url, target), headers=_authorization(request.headers)
+                    "GET", attendees_url(url, target), headers=_look_headers(request.headers)
                 ).prepare()
                 found = session_send(session, look, timeout=30)
                 existing = _attendees_found(target, found.status_code, found.content)
-            guard.before(method, url, body, existing)
+            drafts = {}
+            draft = guard.draft_lookup(method, url)
+            if draft is not None:
+                look = requests.Request(
+                    "GET", draft_recipients_url(url), headers=_look_headers(request.headers)
+                ).prepare()
+                found = session_send(session, look, timeout=30)
+                drafts = _draft_people_found(draft, found.status_code, found.content)
+            guard.before(method, url, body, existing or {}, **_drafts_for(drafts))
             response = session_send(session, request, **kwargs)
+            _not_gone_after_all(existing is None, response.status_code)
             attendees = _created_event(method, url, body, response.status_code)
             if attendees is not None:
                 _remember(guard, response.content, attendees)

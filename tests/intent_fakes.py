@@ -58,7 +58,8 @@ class Route:
 
 @dataclass
 class FakeGraph:
-    """Routes by method and path; a handler returns a body, or ``(status, body)``."""
+    """Routes by method and path; a handler returns a body, ``(status, body)``, or
+    ``(status, body, headers)`` for a reply that carries its own (``Retry-After``)."""
 
     routes: list[Route] = field(default_factory=list)
     seen: list[Seen] = field(default_factory=list)
@@ -129,8 +130,11 @@ class FakeGraph:
             match = route.pattern.match(seen.path)
             if match and route.method == seen.method:
                 answer = route.handler(seen, match)
-                status, payload = answer if isinstance(answer, tuple) else (200, answer)
-                headers = {}
+                if isinstance(answer, tuple) and len(answer) == 3:
+                    status, payload, headers = answer[0], answer[1], dict(answer[2])
+                else:
+                    status, payload = answer if isinstance(answer, tuple) else (200, answer)
+                    headers = {}
                 if (
                     200 <= status < 300
                     and self.preference_applied

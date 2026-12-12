@@ -170,6 +170,8 @@ class GraphAPIError(OutlookMCPError):
         self.status_code = status_code
         self.error_code = error_code
         self.inner_code = inner_code
+        # Seconds a throttled reply's Retry-After named, where the raw paths read one.
+        self.retry_after: float | None = None
 
 
 def inner_error_code(error: Any) -> str | None:
@@ -550,6 +552,104 @@ class ReceiptError(OutlookMCPError):
         super().__init__(code, message.format(problem=shown), action)
 
 
+# `outlook_send`'s refusals (intent contracts §9.3, §11.1): code → (message, action).
+# Server words only: a field is a fixed reason or the names of the summary's parts,
+# never a line of the summary or anything the draft holds (review of #309, S10). No
+# refusal hands back a summary, so no approval prompt ever carries one an agent made.
+_SEND_REFUSALS: dict[str, tuple[str, str | None]] = {
+    "not_a_draft": (
+        "This is not a draft in your Drafts folder ({why}), so it can't be sent here. "
+        "Nothing was sent.",
+        "Make the draft again with outlook_compose and show the person its summary.",
+    ),
+    # Never the classic outlook_send_draft, which would go around the summary check
+    # (review of #309, R2-1).
+    "not_composed": (
+        "This draft wasn't made by outlook_compose in this run of the server, or its "
+        "handle is unknown or more than 15 minutes old (a restart is the usual reason), so "
+        "outlook_send can't vouch for its summary. Nothing was sent.",
+        "Make the draft again with outlook_compose and show the person its summary, or the "
+        "person sends this one from Outlook.",
+    ),
+    "send_in_progress": (
+        "This draft is already being sent, or an earlier send ended with an unknown outcome.",
+        "Check Sent Items before trying again. If it is stuck, the person sends or deletes "
+        "it in Outlook.",
+    ),
+    "not_sendable": (
+        "This draft can't be sent as it is: {why}. Nothing was sent.",
+        "Make the draft again with outlook_compose and show the person its summary.",
+    ),
+    "send_unshowable": (
+        "This draft can't be shown whole in one approval: {why}. Nothing was sent.",
+        "Make a new draft with fewer recipients (outlook_compose), or the person sends this "
+        "one from Outlook.",
+    ),
+    "send_mismatch": (
+        "The draft changed since compose showed it: {parts}. Nothing was sent.",
+        "Make the draft again with outlook_compose and show the person its summary.",
+    ),
+    # The text is the one part the summary can't show whole: the person reads it in the
+    # conversation, where the agent wrote it (review of #309, S10).
+    # The check covers the text and every file (review of #311, S2): either may differ.
+    "send_text_changed": (
+        "The draft's text or its files changed since compose showed it{also}. Nothing was sent.",
+        "Read the draft (outlook_read_message) and show the person what it now holds; to "
+        "send it, make the draft again with outlook_compose.",
+    ),
+    # Graph asked to wait (review of #311, S1): the send is never sent again inside the
+    # call and nothing waits, so the next call reads and checks the draft again.
+    "throttled": (
+        "Microsoft Graph is throttling requests for this mailbox, so nothing was sent{wait}.",
+        "Call outlook_send again later with the same summary and handle: it reads the draft "
+        "again and checks everything before sending.",
+    ),
+    "send_changed_while_sending": (
+        "The draft changed while it was being sent: {parts}. Nothing was sent.",
+        "Make the draft again with outlook_compose and show the person its summary.",
+    ),
+}
+# The codes a client sees: the two variants above are `send_mismatch`.
+SEND_REFUSAL_CODES = frozenset(_SEND_REFUSALS) - {
+    "send_text_changed",
+    "send_changed_while_sending",
+}
+
+
+class SendMismatchError(OutlookMCPError):
+    """``outlook_send`` refused a draft before sending it (intent contracts §9.3, §11.1).
+
+    ``code`` is one of the keys above; ``send_text_changed`` and
+    ``send_changed_while_sending`` are ``send_mismatch`` worded for their case.
+    Fields are server words (a reason, the names of the parts that differ), sanitized
+    and cut all the same. ``retry_after`` is ``throttled``'s Retry-After, information only.
+    """
+
+    def __init__(
+        self,
+        code: str,
+        *,
+        retry_after: float | None = None,
+        **fields: object,
+    ):
+        from outlook_mcp.validation import sanitize_output
+
+        if code not in _SEND_REFUSALS:
+            raise ValueError(f"unknown send refusal {code!r}")
+        message, action = _SEND_REFUSALS[code]
+        shown = {name: sanitize_output(str(value))[:300] for name, value in fields.items()}
+        if code == "throttled":
+            seconds = None if retry_after is None else max(0, round(retry_after))
+            shown["wait"] = "" if seconds is None else f": Graph asked to wait {seconds} seconds"
+        message = message.format_map(shown)
+        self.fields = fields
+        self.kind = code
+        # What Graph's Retry-After said, in seconds, as information only: nothing waits.
+        self.retry_after = retry_after
+        public = code if code in SEND_REFUSAL_CODES else "send_mismatch"
+        super().__init__(public, message, action)
+
+
 class ArgumentsNotExactError(OutlookMCPError):
     """An act tool refused a call whose arguments weren't in the exact form its schema
     types them (review of #317, R2-S1; ``intents/exact.py``), before any request.
@@ -841,13 +941,28 @@ def wrap_http_status_error(exc: Exception) -> GraphAPIError:
 
     error_code = error_code or "UnknownError"
     message = message or f"Graph API error (status {status_code})"
-    return GraphAPIError(
+    wrapped = GraphAPIError(
         status_code,
         error_code,
         message,
         action=_lookup_hint(status_code, error_code),
         inner_code=inner_error_code(error),
     )
+    wrapped.retry_after = retry_after_of(response.headers)
+    return wrapped
+
+
+def retry_after_of(headers: Any) -> float | None:
+    """A reply's ``Retry-After`` in seconds, or ``None`` when it has none it can read."""
+    if not headers:
+        return None
+    for key, value in dict(headers).items():
+        if isinstance(key, str) and key.lower() == "retry-after":
+            try:
+                return max(0.0, float(value))
+            except (TypeError, ValueError):
+                return None
+    return None
 
 
 def left_in_drafts(exc: Exception, draft_id: str) -> GraphAPIError:
