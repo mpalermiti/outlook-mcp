@@ -368,6 +368,11 @@ async def test_p_s2_b_two_sends_of_one_deferred_draft(client, config, me, sends,
         )
         assert 1 <= len(got) <= 2, f"{len(got)} copies reached the pair"
     finally:
-        if left:
-            await _until(deadline)
-        _clean_up(pair_mailbox, marker)
+        # The purge runs however the wait ends: interrupted (Ctrl-C), the copy still in
+        # Drafts is purged before it can go, rather than left to send after the run
+        # (review of dbf3949, N1).
+        try:
+            if left:
+                await _until(deadline)
+        finally:
+            _clean_up(pair_mailbox, marker)
