@@ -46,6 +46,7 @@ from outlook_mcp.intents import capture_task as intent_capture_task
 from outlook_mcp.intents import catch_up as intent_catch_up
 from outlook_mcp.intents import compose as intent_compose
 from outlook_mcp.intents import envelope as intent_envelope
+from outlook_mcp.intents import exact as intent_exact
 from outlook_mcp.intents import find as intent_find
 from outlook_mcp.intents import follow_up as intent_follow_up
 from outlook_mcp.intents import ids as intent_ids
@@ -2673,8 +2674,13 @@ async def outlook_carry_out(
     plan_id: str,
     skip: list[int] | None = None,
 ) -> dict:
-    """Do a plan the person approved: pass its `says` unchanged as summary.
-    Changes only your own mailbox. skip: item numbers to leave out."""
+    """summary: the `says` the person approved, as is. skip: item numbers"""
+    # One row of Claude Code's approval prompt, not two (P-UI1 on 2.1.346, contracts
+    # §9.2): with 8 summary lines the prompt then has a row to spare at 80x24. What it
+    # does is its name; the person approves (review of #297, N9), and `summary` is what
+    # they approved, unchanged. "Changes only your own mailbox" is left out: the agent
+    # takes the act tool `next` offers, and the wrong one refuses naming the right one
+    # (plan_wrong_tool).
     return await intent_act.carry_out(
         _get_graph_client(ctx),
         tool="outlook_carry_out",
@@ -2691,6 +2697,9 @@ async def outlook_carry_out(
 # destructive annotations on all tools, then keeps the groups chosen near the
 # top of this module (`LOADED_GROUPS`, under "Which tools load").
 toolsets.configure(mcp, LOADED_GROUPS)
+# The act tools take their arguments exactly as their schema types them (review of #317,
+# R2-S1): the prompt draws what was sent, so nothing the SDK would rewrite is acted on.
+intent_exact.install(mcp)
 _report_the_selection(SELECTION, SELECTION_SOURCE, LOADED_TOOLS)
 
 

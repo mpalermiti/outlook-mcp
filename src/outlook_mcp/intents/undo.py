@@ -622,7 +622,7 @@ def _effect_lines(items: list[Mapping[str, Any]], folders: Mapping[str, Mapping]
 def _left_lines(counts: Mapping[str, int]) -> list[str]:
     """What was left out, its parts packed into lines of ``PROMPT_WIDTH``. Every part
     gets a place: past three lines they keep coming, and ``summarize`` refuses a plan
-    whose lines pass 10, rather than drop one."""
+    whose lines pass ``plans.SAYS_MAX_LINES``, rather than drop one."""
     parts = [_LEFT_WORDS[r].format(n=counts[r]) for r in _LEFT_WORDS if counts.get(r)]
     lines: list[str] = []
     openings = ("Left out: ", "Also left out: ")
@@ -657,9 +657,11 @@ TOO_LARGE = (
 
 def summarize(plan: Mapping[str, Any]) -> list[str]:
     """``says`` for an undo plan: what can't be undone first, then what goes to Deleted
-    Items, then the rest, then what was left out. At most 10 lines of ``PROMPT_WIDTH``.
+    Items, then the rest, then what was left out. At most 8 lines of ``PROMPT_WIDTH``
+    (``plans.SAYS_MAX_LINES``; 10 until Claude Code 2.1.346 drew two more rows on the
+    approval prompt).
 
-    Every effect has its line: a plan whose lines would pass 10 is refused, never cut
+    Every effect has its line: a plan whose lines would pass 8 is refused, never cut
     (P-UI1, 7a step 4: a line like "And 4 more kinds of change" left the approver unable
     to say what they were approving). No 7a tool's receipt comes near it.
     """

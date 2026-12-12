@@ -451,6 +451,19 @@ async def test_a_skip_outside_the_plan_is_refused_before_any_request(box, plan_s
     assert plan_store.state_of(env["plan_id"]) == "issued"
 
 
+async def test_a_skip_too_long_for_one_row_is_refused_before_any_request(box, plan_store):
+    """Review of #317, S1: P-UI1 on Claude Code 2.1.346 drew a skip of 18 numbers (72
+    columns) on three rows, which hid line 1 of an 8-line summary. Whatever the prompt
+    showed, that call does nothing; the plan stays, and a skip that fits one row runs."""
+    env = await make_plan(box, plan_store, n=45)
+    with pytest.raises(ValueError, match="one row"):
+        await run(box, plan_store, env, skip=list(range(10, 28)))
+    assert requests(box) == 0
+    assert plan_store.state_of(env["plan_id"]) == "issued"
+    result = await run(box, plan_store, env, skip=list(range(10, 26)))
+    assert sum(i["status"] == "skipped_by_request" for i in result["items"]) == 16
+
+
 async def test_skip_3_of_3_is_the_last_item(box, plan_store):
     env = await make_plan(box, plan_store)
     result = await run(box, plan_store, env, skip=[3])
@@ -575,15 +588,19 @@ async def test_a_run_cancelled_mid_batch_leaves_those_items_unknown_and_never_re
     assert len(writes(box)) == sent
 
 
-def test_the_description_fits_the_two_lines_an_approval_prompt_folds_to():
-    """P-UI1 amendment rule 4: an act tool's description stays within the two lines
-    Claude Code shows folded. Measured at 80x24 (Claude Code 2.1.335): the box wraps a
-    line past 70 columns, and a third line is cut, so two lines of at most 68."""
+def test_the_description_takes_one_row_of_the_approval_prompt():
+    """P-UI1 amendment rule 4: an act tool's description stays within what Claude Code
+    shows folded. Measured at 80x24 (Claude Code 2.1.335): the box wraps a line past 70
+    columns, and a third line is cut, so lines of at most 68. On Claude Code 2.1.346 the
+    prompt has two rows more (evals far-reaching-1211), so the description takes one row,
+    not two: a row to spare at 8 summary lines. It still says what the agent passes:
+    the `says` the person approved as `summary`, as is, and item numbers as `skip`."""
     import outlook_mcp.server as server
 
     tool = server.mcp._tool_manager.get_tool(CARRY_OUT)
     if tool is None:
         pytest.skip("intents not loaded in this selection")
-    lines = tool.description.splitlines()
-    assert len(lines) <= 2
-    assert all(len(line) <= 68 for line in lines), lines
+    (line,) = tool.description.splitlines()
+    assert len(line) <= 68, line
+    for needed in ("summary", "`says`", "the person approved", "as is", "skip", "item numbers"):
+        assert needed in line, needed

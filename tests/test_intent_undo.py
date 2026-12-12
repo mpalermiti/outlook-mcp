@@ -933,8 +933,9 @@ async def test_the_check_refuses_a_hard_delete_before_a_reversible_item(box, pla
 
 def test_a_summary_never_hides_a_change_it_would_make():
     """P-UI1 (7a step 4): a line standing for "more kinds of change" left the approver
-    unable to say what they approved, so a plan that can't show every effect in 10
-    lines is refused rather than cut."""
+    unable to say what they approved, so a plan that can't show every effect in 8
+    lines (10 until Claude Code 2.1.346's prompt drew two more rows) is refused rather
+    than cut."""
     etag = {"etag": 'W/"CQAAABYAAA0009"'}
 
     def rev(op, kind, n, **extra):
@@ -974,11 +975,16 @@ def test_a_summary_never_hides_a_change_it_would_make():
             not_undone=counts,
         )
 
-    assert len(make(items)["says"]) == 10
+    # Eight effects and two lines of what was left out: 10 lines, past the 8.
+    with pytest.raises(ValueError, match="never hides"):
+        make(items)
+    # Without the read-again and categories lines, 8: every effect still has its line.
+    fits = [items[0], *items[3:]]
+    assert len(make(fits)["says"]) == plans.SAYS_MAX_LINES
     with pytest.raises(ValueError, match="never hides"):
         make(
             [
-                *items[:6],
+                *fits[:4],
                 rev(
                     "patch_event",
                     "event",
@@ -992,7 +998,7 @@ def test_a_summary_never_hides_a_change_it_would_make():
                         "attendees": [],
                     },
                 ),
-                *items[6:],
+                *fits[4:],
             ]
         )
 

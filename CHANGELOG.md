@@ -6,6 +6,62 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.36.2] — Unreleased
+
+A patch release for the intent tools (the opt-in preview). Nothing changes for an install that
+has not turned the `intents` group on.
+
+**If you approve intent plans in Claude Code 2.1.346 or later:** 2.1.346 draws two more rows on
+`outlook_carry_out`'s approval prompt ("This tool: …" and "Yes, and don't ask again for this
+tool in this project"). On an 80×24 terminal, a 1.36.1 summary of 10 lines lost its first two
+lines off the top of the screen. 1.36.2 holds every plan's summary to 8 lines, counts a quote
+or backslash as the two columns the prompt draws, keeps `skip` to one row, and gives the tool
+a one-row description. Measured in Claude Code 2.1.346 at 80×24 with the longest plan each
+type makes: the whole summary shows, with a row to spare.
+
+91 tools, 71 by default.
+
+### Fixed (preview)
+- Every intent plan's summary is at most 8 lines (it was 10). Nothing is cut: a plan that can't
+  show what it does in 8 lines is refused and says what to leave out.
+  - `outlook_tidy`: a plan that can be carried out already had at most 8 lines. A plan that
+    keeps acting (a rule or a Focused Inbox override, shown for review only until a later
+    version) shows this run's senders on one line, "From a (31) and 69 from other senders". A
+    rule whose senders take two lines, on a plan that also leaves mail out for read receipts,
+    is refused and asks for fewer senders.
+  - `outlook_schedule`: a change that would need more than 8 lines is refused and says to leave
+    out the place, the note or `show_as`. 1.36.1's longest change (renamed and moved on a named
+    calendar, in a long time zone, with a place, a note, a free/busy change and overlaps) now
+    leaves out the place and the note.
+  - `outlook_undo`: a receipt whose undo would need more than 8 lines is refused, as one over 10
+    was. No receipt a 1.36 tool writes comes near it.
+- A summary line counts each `"` and `\` as two columns, as the approval prompt draws them
+  (escaped). A title, place, note, subject, name or folder path full of them is cut sooner, so
+  its line stays on one row; before, two such lines could push the summary's first line out
+  of view. A category of quotes now has room for fewer of them.
+- `outlook_carry_out` refuses a `skip` too long to draw on one row of the prompt (more than 64
+  columns, as `[3, 17]` is drawn; about 16 two-digit numbers) before any request, and says to
+  leave out fewer items or plan fewer. Claude Code drew a longer one on three or more rows.
+- `outlook_carry_out` refuses, before any request, a call whose arguments aren't exactly as its
+  schema types them: an argument it doesn't take, or `summary` or `skip` sent as text, or item
+  numbers sent as strings. Claude Code's prompt draws the arguments as sent, and the MCP SDK
+  would otherwise have dropped, parsed or converted them, so a padded call could push the
+  summary's first line out of view and still be carried out. Its schema now says
+  `additionalProperties: false`.
+- `outlook_carry_out` compares the summary exactly as sent, no longer after Unicode
+  normalization: a line in decomposed form (Hangul, say) is drawn wider than the stored line
+  it stands for. An agent that passes `says` unchanged is unaffected.
+- `outlook_carry_out`'s description is one line: "summary: the `says` the person approved, as
+  is. skip: item numbers". It no longer says "Changes only your own mailbox"; which plans it
+  carries out is unchanged. The intent tools cost 17 fewer proxy tokens per turn.
+
+### Security
+- Claude Code 2.1.346 offers "Yes, and don't ask again for this tool in this project" at
+  `outlook_carry_out`'s approval prompt (2.1.340 offered only Yes and No). Choosing it lets
+  every later plan in that project run without a prompt. Leave it unchosen. SECURITY.md says
+  how to take it back (`/permissions`, or the project's `.claude/settings.local.json`) and how
+  to keep the prompt anyway (an `ask` rule for `mcp__outlook__outlook_carry_out`).
+
 ## [1.36.1] — 2026-12-09
 
 A patch release for the intent tools (the opt-in preview). `outlook_find` now lists mail, or
