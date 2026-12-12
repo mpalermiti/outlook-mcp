@@ -460,6 +460,8 @@ _DRAFT_PEOPLE = ("toRecipients", "ccRecipients", "bccRecipients", "replyTo")
 # either way the immutable-id switch is set) has a base URL ending in a slash, and the
 # SDK's template adds one, so the guard sees `/v1.0//users/me-token-to-replace/…`
 # (live P-S2 run 2, 12-11: every look kept the placeholder and both sends were refused).
+# Graph itself accepts the double slash: the SDK sends every request that way, its own
+# sends included, and live 12-11's drafts and sends were answered as usual.
 _SDK_ME = re.compile(r"^(/(?:v1\.0|beta))/+users/me-token-to-replace/")
 
 

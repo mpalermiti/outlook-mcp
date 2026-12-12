@@ -16,19 +16,24 @@ Six sends in all, each test reserving its own first (``tests/live_guard.SendGuar
   in-process claim would refuse the second): how many copies reach the pair says
   whether Graph alone sends once. Two servers on one mailbox rest on this.
 - **P-S2 (b)** (2): the same on a draft deferred ten minutes, where a draft reads
-  ``isDraft: true`` for the whole wait.
+  ``isDraft: true`` for the whole wait. The pair is watched until 12 minutes past the
+  draft's send time, and nothing purges Drafts before then: a deferred message waits in
+  Drafts until Exchange sends it, and run 3 (12-11) stopped watching about 5 minutes past
+  the time and then purged Drafts, so its copy never went.
 
 P-S2 records what Graph did as a warning ("live observation") and fails only when no
 copy arrives: one copy or two are both findings, and the mark is kept either way.
 
 Everything carries ``LIVE_SEND_SUBJECT`` and is purged from both mailboxes afterwards.
-A deferred message that a failed test leaves in the Outbox still goes to the pair at its
-time; ``scripts/live-tests.sh leftovers`` lists it, and ``clean`` removes it.
+A deferred message waits in Drafts until it goes (P-S2 run 3, 12-11), so purging Drafts
+takes it; one a failed run leaves there still goes to the pair at its time.
+``scripts/live-tests.sh leftovers`` lists it, and ``clean`` removes it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import uuid
 import warnings
@@ -61,6 +66,15 @@ TOOLS = frozenset({"outlook_compose", "outlook_send"})
 # copy of the message is not created until the message successfully sends."
 SENT_COPY_WAIT = 60
 SENT_COPY_POLL = 5
+# P-S2 (b): how far past the deferred draft's send time the pair is watched for copies,
+# and the earliest the clean-up may purge Drafts. Counted from the send time, never from
+# the sends: a deferred message waits in Drafts until Exchange sends it, which can be
+# minutes late, and live run 3 (12-11) watched 900 s from the sends, about 5 minutes past
+# the time, then purged Drafts before the copy went (inconclusive).
+DEFERRED_GRACE = timedelta(minutes=12)
+# What the find's own process may take beyond its wait, so its timeout is never the
+# shorter of the two.
+FIND_SLACK = 120
 
 
 @pytest.fixture
@@ -107,6 +121,18 @@ def _reserve(sends, count: int) -> None:
 
 def _utc(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _seconds_until(moment: datetime) -> int:
+    """Whole seconds from now to ``moment``, at least one."""
+    return max(1, math.ceil((moment - datetime.now(timezone.utc)).total_seconds()))
+
+
+async def _until(moment: datetime) -> None:
+    """Sleep until ``moment``, when it is still ahead."""
+    left = (moment - datetime.now(timezone.utc)).total_seconds()
+    if left > 0:
+        await asyncio.sleep(left)
 
 
 def _clean_up(mailbox, marker: str) -> None:
@@ -318,19 +344,30 @@ async def test_p_s2_a_two_sends_of_one_draft(client, config, me, sends, pair_mai
 
 
 async def test_p_s2_b_two_sends_of_one_deferred_draft(client, config, me, sends, pair_mailbox):
-    """The same on a draft deferred ten minutes, which reads as a draft while it waits."""
+    """The same on a draft deferred ten minutes, which reads as a draft while it waits.
+
+    The pair is watched until ``DEFERRED_GRACE`` past the send time (the find returns
+    early only once both copies are in), and Drafts is never purged before then, whatever
+    ends the test: a purge would take a copy that hadn't gone yet."""
     _reserve(sends, 2)
     marker = _marker("p-s2-b")
     at = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=10)
+    deadline = at + DEFERRED_GRACE
+    left = False
     try:
         ready = await _ready(client, config, me, marker, send_at=_utc(at))
         answers = await _two_sends_at_once(client, config, ready["draft_id"])
-        got = _arrived(pair_mailbox, marker, at_least=2, wait="900", timeout=1020)
+        left = True  # at least one /send went out (the guard did not stop both)
+        wait = _seconds_until(deadline)
+        got = _arrived(pair_mailbox, marker, at_least=2, wait=str(wait), timeout=wait + FIND_SLACK)
         warnings.warn(
             f"live observation (P-S2 b): {len(got)} copies reached the pair; "
-            f"the two sends answered {answers}",
+            f"the two sends answered {answers}; watched until "
+            f"{round((datetime.now(timezone.utc) - at).total_seconds())} s past the send time",
             stacklevel=2,
         )
         assert 1 <= len(got) <= 2, f"{len(got)} copies reached the pair"
     finally:
+        if left:
+            await _until(deadline)
         _clean_up(pair_mailbox, marker)
