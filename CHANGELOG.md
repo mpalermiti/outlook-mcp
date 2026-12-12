@@ -6,7 +6,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-## [1.36.2] — Unreleased
+## [1.36.2] — 2026-12-11
 
 A patch release for the intent tools (the opt-in preview). Nothing changes for an install that
 has not turned the `intents` group on.
