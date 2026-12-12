@@ -216,7 +216,9 @@ class _Made:
 async def _make_folder(sdk, made: _Made, label: str) -> str:
     from msgraph.generated.models.mail_folder import MailFolder
 
-    name = f"{LIVE_WRITE_NAME} tidy {label} {secrets.token_hex(3)}"
+    # A plan that keeps acting shows its folders whole or is refused (FOLDER_CUT): a rule's
+    # target has 39 columns, so the keep-acting tests pass 2-letter labels (37 here).
+    name = f"{LIVE_WRITE_NAME} {label} {secrets.token_hex(3)}"
     folder = await sdk.me.mail_folders.post(MailFolder(display_name=name))
     made.folders.append(folder.id)
     return folder.id
@@ -514,8 +516,8 @@ async def test_a_rule_is_carried_out_far_reaching_read_back_and_undone(real_grap
     rule_ids: list[str] = []
     try:
         try:
-            source = await _make_folder(sdk, made, "rule-from")
-            target = await _make_folder(sdk, made, "rule-to")
+            source = await _make_folder(sdk, made, "rf")
+            target = await _make_folder(sdk, made, "rt")
             ids = [await _make_message_from(sdk, made, source, n, RULE_SENDER) for n in range(3)]
             await _settle()
             env = await tidy.plan_tidy(
@@ -627,7 +629,7 @@ async def test_an_override_is_posted_then_changed_in_place(real_graph_client):
     plan_store = store.PlanStore()
     try:
         try:
-            source = await _make_folder(sdk, made, "override")
+            source = await _make_folder(sdk, made, "ov")
             for n in range(3):
                 await _make_message_from(sdk, made, source, n, RULE_SENDER)
             await _settle()
