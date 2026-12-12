@@ -231,8 +231,10 @@ def _op_after(plan: Mapping[str, Any], reply: Mapping[str, Any]) -> dict | None:
 
 async def _membership(graph: IntentGraph, plan: Mapping[str, Any]) -> tuple[dict[str, dict], bool]:
     """§5.11: one listing of the source folder, at most 2 pages of 1,000, bounded by the
-    plan's own received window and selection. Each listed message's id, read state,
-    categories and flag; and whether the listing reached its end."""
+    plan's own received window and selection. Each listed message's id, sender, received
+    time, read state, categories and flag (the sender and time so each row is held to
+    the selection here too: review of a6a57fc, finding 1); and whether the listing
+    reached its end."""
     from outlook_mcp.intents.preconditions import MEMBERSHIP_PAGES, MEMBERSHIP_TOP
 
     body = await graph.get(
@@ -240,7 +242,7 @@ async def _membership(graph: IntentGraph, plan: Mapping[str, Any]) -> tuple[dict
         {
             "$filter": tidy.membership_filter(plan),
             "$orderby": "receivedDateTime asc",
-            "$select": "id,isRead,categories,flag",
+            "$select": "id,from,receivedDateTime,isRead,categories,flag",
             "$top": MEMBERSHIP_TOP,
         },
     )
@@ -275,6 +277,16 @@ async def _check_target(graph: IntentGraph, plan: Mapping[str, Any]) -> None:
         raise PlanRefusedError("plan_changed", changes=_TARGET_MOVED)
 
 
+# A planned message the membership listing shows outside the plan's selection, or
+# without what the check needs (review of a6a57fc, finding 1). Server words only.
+_OUTSIDE_SELECTION = (
+    "Listed now with a sender, received time or state this plan didn't select, so it was "
+    "left as it is."
+)
+_UNCONFIRMED = (
+    "Listed without the sender, received time or state needed to check it against this "
+    "plan's selection, so it was not touched."
+)
 _TARGET_GONE = "the folder this plan moves mail to is gone"
 _TARGET_MOVED = "the folder this plan moves mail to was renamed, moved or deleted"
 _TARGET_UNKNOWN = "where the folder this plan moves mail to sits can no longer be told"
@@ -379,6 +391,15 @@ async def _write_messages(
                 result(index, "gone", "not_in_folder")
             else:
                 result(index, "not_attempted", "membership_unconfirmed")
+            continue
+        held = tidy.in_selection(row, plan["selection"], action, plan["as_of"], membership=True)
+        if held is False:
+            # Graph listed it, but not as the plan selected it: never acted on.
+            result(index, "gone", "outside_selection", _OUTSIDE_SELECTION)
+            continue
+        if held is None:
+            # What the check needs is missing: the stricter reading, and a rule waits.
+            result(index, "not_attempted", "selection_unconfirmed", _UNCONFIRMED)
             continue
         if _already_so(action, row, plan):
             result(index, "already_so")

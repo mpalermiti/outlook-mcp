@@ -118,6 +118,10 @@ class TidyMailbox:
     # With `override_write_made`, the forced reply comes after the write happened.
     override_write_made: bool = False
     overrides_endless: bool = False
+    # Message ids every listing of their folder returns whatever its `$filter` says: a
+    # Graph that answers a filter with a row that doesn't match it (review of a6a57fc,
+    # finding 1). Tidy must hold each row to the selection itself.
+    slipped: set[str] = field(default_factory=set)
 
     WELL_KNOWN = {
         "msgfolderroot": ROOT,
@@ -250,10 +254,12 @@ class TidyMailbox:
     # ── Messages ────────────────────────────────────────────────────────
 
     def _list(self, seen: Seen, match) -> dict:
-        rows = self.in_folder(self.folder_id(match.group(1)))
+        everything = self.in_folder(self.folder_id(match.group(1)))
+        rows = everything
         text = seen.params.get("$filter") or ""
         for clause in _split_and(text):
             rows = [r for r in rows if _keep(r, clause)]
+        rows += [r for r in everything if r["id"] in self.slipped and r not in rows]
         rows = ordered(rows, seen)
         top = int(seen.params.get("$top") or 10)
         start = int(seen.params.get("$skiptoken") or 0)

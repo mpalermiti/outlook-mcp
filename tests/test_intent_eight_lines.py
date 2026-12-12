@@ -85,6 +85,14 @@ _ARCHIVE_TARGET = {
     "well_known": None,
     "within": None,
 }
+# A plan that keeps acting shows the folder it files into whole, or is refused (review of
+# a6a57fc, finding 2): its rule tests use a path that fits its lines.
+_RULE_TARGET = {
+    "folder_id": "AAMkClientUpdates",
+    "folder_path": "Archive by year/2026/Client updates",
+    "well_known": None,
+    "within": None,
+}
 _DELETED = {
     "folder_id": "AAMkDeleted",
     "folder_path": "Deleted Items",
@@ -145,13 +153,13 @@ def test_tidys_longest_rule_plan_names_its_senders_in_the_rules_own_lines():
     """10 lines in 1.36.1: the rule's 4, the action, which, received and 3 sender lines.
     From 7b step 2, 7: the rule's lines stay whole, line 1 first, and they name every
     sender, so there is no count of this run's senders (no 1.36.2 fold line either)."""
-    says_lines = _tidy(_FIVE, from_now_on="rule")["says"]
+    says_lines = _tidy(_FIVE, target=_RULE_TARGET, from_now_on="rule")["says"]
     assert says_lines == [
         "From now on, without asking: move new mail from 5 senders",
-        "The rule moves it to «Archive by year/…/Client updates»",
+        "The rule moves it to «Archive by year/2026/Client updates»",
         "Rule senders: news@example.com, hr@example.org, it@example.net",
         "More rule senders: newsletter@example.com, billing@example.org",
-        "Move 100 messages to «Archive by year/…/Client updates»",
+        "Move 100 messages to «Archive by year/2026/Client updates»",
         "Which: the oldest 100 of 1,284 in «…/Vendors and partners»",
         "Received 1 Jan 2026 to 16 Apr 2026",
     ]
@@ -160,7 +168,7 @@ def test_tidys_longest_rule_plan_names_its_senders_in_the_rules_own_lines():
 
 def test_a_rule_plan_has_no_count_of_this_runs_senders():
     counts = [("newsletter@example.com", 60), ("billing@example.org", 40)]
-    says_lines = _tidy(counts, from_now_on="rule")["says"]
+    says_lines = _tidy(counts, target=_RULE_TARGET, from_now_on="rule")["says"]
     assert says_lines[0].startswith(FROM_NOW_ON)
     assert "Rule senders: newsletter@example.com, billing@example.org" in says_lines
     assert not [line for line in says_lines[1:] if line.startswith(("From ", "And "))]
@@ -172,7 +180,7 @@ def test_a_rule_sender_too_long_for_one_line_takes_the_next_never_a_cut():
     others opens the next line whole, and the others follow it."""
     long = "weekly.digest@announcements.example.com"  # fits a rule line alone
     counts = [(long, 50), ("hr@example.org", 30), ("it@example.net", 20)]
-    plan = _tidy(counts, from_now_on="rule")
+    plan = _tidy(counts, target=_RULE_TARGET, from_now_on="rule")
     assert plan["says"][2:4] == [
         f"Rule senders: {long}",
         "More rule senders: hr@example.org, it@example.net",
@@ -190,7 +198,7 @@ def test_an_override_plan_at_its_longest_is_eight_lines():
         [(sender, 99)],
         target={
             "folder_id": "AAMkOldNews",
-            "folder_path": "Deleted Items/Old newsletters/2025/Vendors and partners",
+            "folder_path": "Deleted Items/Old newsletters/2025",
             "well_known": None,
             "within": "deleteditems",
         },

@@ -119,7 +119,7 @@ BY_SENDER_MAX = 10
 # Parents read above a folder before the walk must have reached the top. A folder
 # deeper than this is refused, never guessed to be outside a bin (review R2-1).
 FOLDER_DEPTH_MAX = 10
-LIST_SELECT = "id,from,receivedDateTime,subject,isRead,isReadReceiptRequested"
+LIST_SELECT = "id,from,receivedDateTime,subject,isRead,isReadReceiptRequested,flag"
 CATEGORY_MAX = 255
 # Where an archive and a delete go: Graph's well-known names (§5.4: delete moves mail
 # to Deleted Items; it never hard-deletes).
@@ -432,6 +432,12 @@ def check(plan: Mapping[str, Any]) -> None:
     senders = plan["by_sender"]
     if senders != _sorted_senders(senders) or len({s["address"] for s in senders}) != len(senders):
         raise ValueError("by_sender is not sorted, or names a sender twice")
+    if (selection["from"] or selection["from_domain"]) and not all(
+        matches_sender({"from": {"emailAddress": {"address": s["address"]}}}, selection)
+        for s in senders
+    ):
+        # Every message was held to the selection when planned (review of a6a57fc, 1).
+        raise ValueError("by_sender names a sender the selection doesn't")
     if any(s["count"] < 1 for s in senders) or sum(s["count"] for s in senders) > covered:
         raise ValueError("by_sender counts more messages than the plan holds")
     oldest = shapes.check_utc(plan["oldest"]["received"], "oldest")
@@ -544,6 +550,34 @@ def _path(path: str, before: str, after: str = "", *, width: int = PROMPT_WIDTH)
     return _from_left(parts[-1], room)
 
 
+# A plan that keeps acting shows the folder it files mail into whole (review of a6a57fc,
+# finding 2): `_path` cuts the middle, and "«Clients/…/Reviews»" can stand for two
+# folders. Refused, as an unshowable sender is, never cut; a one-time tidy keeps the cut.
+FOLDER_CUT = (
+    "The folder {what} can't be shown whole on its line of the approval (a path of at most "
+    "{most} columns there, a quote or backslash counting 2), so nothing was planned: a plan "
+    "that keeps acting never shows a folder cut, since two folders that differ in the "
+    "middle would read the same. Pick a folder with a shorter path (nearer the top, or "
+    "renamed), or leave from_now_on out."
+)
+
+
+def _whole_folder(path: str, before: str, *, what: str) -> str:
+    room = _room(before)
+    if display_width(path) > room or slot(path, room) != path:
+        raise ValueError(FOLDER_CUT.format(what=what, most=room))
+    return path
+
+
+def _target_shown(plan: Mapping[str, Any], before: str, *, what: str) -> str:
+    """The target folder in a line's slot: whole for a plan that keeps acting, else as
+    ``_path`` fits it (the plan holds the whole path)."""
+    path = plan["target"]["folder_path"]
+    if plan["from_now_on"] is not None:
+        return _whole_folder(path, before, what=what)
+    return _path(path, before)
+
+
 def _messages(n: int) -> str:
     return f"{n:,} message" + ("" if n == 1 else "s")
 
@@ -558,7 +592,8 @@ def _action_line(plan: Mapping[str, Any]) -> str:
     messages = _messages(n)
     if action in ("archive", "move"):
         before = f"{action.capitalize()} {messages} to "
-        return slot_line(before, _path(target["folder_path"], before), width=PROMPT_WIDTH)
+        shown = _target_shown(plan, before, what="this plan moves mail to")
+        return slot_line(before, shown, width=PROMPT_WIDTH)
     if action == "categorize":
         return slot_line(f"Categorize {messages}: ", target["category"], width=PROMPT_WIDTH)
     return {
@@ -757,9 +792,8 @@ def _from_now_on_lines(plan: Mapping[str, Any]) -> list[str]:
         lines = [FROM_NOW_ON + _RULE_FIRST[action].format(who=who)]
         if action in ("archive", "move"):
             before = "The rule moves it to "
-            lines.append(
-                slot_line(before, _path(target["folder_path"], before), width=PROMPT_WIDTH)
-            )
+            shown = _target_shown(plan, before, what="this rule files new mail into")
+            lines.append(slot_line(before, shown, width=PROMPT_WIDTH))
         elif action == "categorize":
             # 21 columns before the slot leave room for the 35 a category may have.
             lines.append(slot_line("The rule's category: ", target["category"], width=PROMPT_WIDTH))
@@ -963,6 +997,64 @@ def matches_sender(row: Mapping[str, Any], selection: Mapping[str, Any]) -> bool
     return any(address.endswith("@" + domain) for domain in selection["from_domain"])
 
 
+def in_selection(
+    row: Mapping[str, Any],
+    selection: Mapping[str, Any],
+    action: str,
+    as_of: str,
+    *,
+    membership: bool = False,
+) -> bool | None:
+    """Whether a listed row is one the selection means, checked here on what the row
+    carries, never on Graph's ``$filter`` alone (review of a6a57fc, finding 1): a plan
+    with ``from_now_on`` names its senders only in its rule's or override's lines, so
+    every message it acts on must provably be from them. The same clauses as
+    ``clauses`` and ``plan_filter`` (the membership listing leaves out the action's own
+    effect, as its filter does): a sender named (an address exactly, or one at a domain
+    named, as ``matches_sender``), received in the window up to ``as_of``, the read state
+    and, for unflag, the flag. ``None`` when the row lacks what a clause needs: the
+    stricter reading, never acted on."""
+    if selection["from"] or selection["from_domain"]:
+        address, _ = sender_of(dict(row))
+        if address is None:
+            return None
+        if not matches_sender(row, selection):
+            return False
+    received = parse_time(row.get("receivedDateTime"))
+    if received is None:
+        return None
+    if received < parse_time(selection["newer_than"] or RECEIVED_FLOOR):
+        return False
+    older = selection["older_than"]
+    if older is not None and older <= as_of:
+        if received >= parse_time(older):
+            return False
+    elif received > parse_time(as_of):
+        return False
+    own_effect = membership and action in ("mark_read", "mark_unread", "unflag")
+    if selection["unread"] is not None and not (own_effect and action != "unflag"):
+        if not isinstance(row.get("isRead"), bool):
+            return None
+        if row["isRead"] is selection["unread"]:
+            return False
+    if action == "unflag" and not own_effect:
+        flag = row.get("flag")
+        status = flag.get("flagStatus") if isinstance(flag, Mapping) else None
+        if not isinstance(status, str):
+            return None
+        if status != "flagged":
+            return False
+    return True
+
+
+# What the answer says when a listing held rows the selection doesn't mean (finding 1).
+OUTSIDE_SELECTION = (
+    "Graph listed {n} message{s} that this selection doesn't match, or that couldn't be "
+    "checked against it (sender, received time, read state); left out of the plan and "
+    "never acted on. The count of matching mail is shown as at least what was kept."
+)
+
+
 # ── Arguments ─────────────────────────────────────────────────────────────
 
 
@@ -1126,9 +1218,14 @@ async def read_folder(graph: IntentGraph, ref: str, known: Mapping[str, str]) ->
 
 async def _listing(
     graph: IntentGraph, folder_id: str, selection: Mapping[str, Any], action: str, as_of: str
-) -> tuple[list[dict], int | None, bool, int | None]:
-    """The matching rows, oldest first, with the total, whether it is exact, and how many
-    a scan read."""
+) -> tuple[list[dict], int | None, bool, int | None, int]:
+    """The matching rows, oldest first, with the total, whether it is exact, how many a
+    scan read, and how many listed rows were left out as outside the selection.
+
+    Every row is held to the selection here (``in_selection``), not on Graph's word:
+    one Graph lists that the selection doesn't mean is left out and counted, and the
+    count Graph gave for that listing is then shown as at least what was kept. A scan
+    matches senders itself, so another sender's mail there is not counted."""
     params: dict[str, Any] = {
         "$filter": plan_filter(selection, action, as_of),
         "$orderby": "receivedDateTime asc",
@@ -1139,27 +1236,38 @@ async def _listing(
         params["$top"] = plans.TIDY_MAX_MESSAGES
         params["$count"] = "true"
         body = await graph.get(path, params)
-        rows = [r for r in body.get("value") or [] if isinstance(r, dict)]
+        listed = [r for r in body.get("value") or [] if isinstance(r, dict)]
+        rows = [r for r in listed if in_selection(r, selection, action, as_of) is True]
+        outside = len(listed) - len(rows)
+        if outside:
+            return rows, len(rows), False, None, outside
         counted = body.get("@odata.count")
         if isinstance(counted, int) and not isinstance(counted, bool) and counted >= len(rows):
-            return rows, counted, True, None
+            return rows, counted, True, None, 0
         if not body.get("@odata.nextLink"):
-            return rows, len(rows), True, None
-        return rows, len(rows), False, None
+            return rows, len(rows), True, None, 0
+        return rows, len(rows), False, None, 0
     params["$top"] = SCAN_TOP
     body = await graph.get(path, params)
     matched: list[dict] = []
     scanned = 0
+    outside = 0
     for page_number in range(SCAN_PAGES):
         page = [r for r in body.get("value") or [] if isinstance(r, dict)]
         scanned += len(page)
-        matched += [r for r in page if matches_sender(r, selection)]
+        for row in page:
+            if not matches_sender(row, selection):
+                continue
+            if in_selection(row, selection, action, as_of) is True:
+                matched.append(row)
+            else:
+                outside += 1
         link = body.get("@odata.nextLink")
         if not link:
-            return matched, len(matched), True, scanned
+            return matched, len(matched), not outside, scanned, outside
         if page_number + 1 < SCAN_PAGES:
             body = await graph.follow(link)
-    return matched, len(matched), False, scanned
+    return matched, len(matched), False, scanned, outside
 
 
 async def _override_was(graph: IntentGraph, address: str) -> str | None:
@@ -1373,7 +1481,7 @@ async def plan_tidy(
                 check_target(action, to, target, source, from_now_on)
             elif category is not None:
                 target = {"category": category}
-            rows, total, exact, scanned = await _listing(
+            rows, total, exact, scanned, outside = await _listing(
                 graph, source["folder_id"], selection, action, as_of
             )
             rows, withheld = left_out(rows, action, target)
@@ -1400,6 +1508,11 @@ async def plan_tidy(
     }
     if withheld:
         understood["read_receipts_left_out"] = withheld
+    if outside:
+        understood["outside_selection_left_out"] = outside
+        understood["outside_selection"] = OUTSIDE_SELECTION.format(
+            n=outside, s="" if outside == 1 else "s"
+        )
     if from_now_on == "rule" and selection["from_domain"]:
         example = f"@{selection['from_domain'][0]}.example.net"
         understood["rule_matches"] = DOMAIN_RULE_NOTE.format(example=example)

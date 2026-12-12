@@ -33,6 +33,7 @@ from tests.intent_tidy_fakes import (
     ACCOUNT,
     ARCHIVE,
     DELETED,
+    INBOX,
     NOW,
     RECEIPTS,
     ZONE,
@@ -1105,7 +1106,14 @@ SECOND_LONGEST = "r" * 31 + "@example.com"  # 43: "More rule senders: " + it is 
 FIVE_DOMAINS = ["d1.example.com", "d2.example.com", "d3.example.com", "d4.example.com", "e.io"]
 LONGEST_DOMAIN = "d" * 29 + ".example.com"  # 41: "Senders containing: @" + it is 62
 LONGEST_OVERRIDE = "o" * 37 + "@example.com"  # 49: "That sender: " + it is 62
-QUOTED_PATH = 'Projects/"Q4" \\ Vendors/' + '"' * 30 + '/Client \\ updates "final"'
+# The widest folder a plan that keeps acting shows whole: 39 columns on "Move 100
+# messages to «…»" and "The rule moves it to «…»", a quote or backslash counting 2
+# (review of a6a57fc, finding 2: never cut); 36 on "Archive 100 messages to «…»".
+_MOVE_BASE = 'Projects/"Q4" \\ Vendors/'
+QUOTED_PATH = _MOVE_BASE + "x" * (39 - display_width(_MOVE_BASE))
+_ARCHIVE_BASE = 'Archive/"2026" \\ '
+QUOTED_ARCHIVE = _ARCHIVE_BASE + "y" * (36 - display_width(_ARCHIVE_BASE))
+_BIN_BASE = 'Deleted Items/"Old" \\ news/""'
 QUOTED_SOURCE = {"folder_id": "AAMkN3Source", "folder_path": 'Inbox/"News" \\ ' * 6}
 QUOTED_CATEGORY = '"' * 17 + "C"  # 35 columns as drawn, the most a category has
 SENDER_SETS = {
@@ -1133,10 +1141,9 @@ def _target(action: str) -> dict | None:
             "within": None,
         }
     if action == "archive":
-        path = 'Archive/"2026" \\ ' * 6
         return {
             "folder_id": "AAMkArchive",
-            "folder_path": path,
+            "folder_path": QUOTED_ARCHIVE,
             "well_known": "archive",
             "within": None,
         }
@@ -1241,7 +1248,8 @@ def test_n3_an_override_plan_at_its_widest_holds_to_62_as_drawn():
     a folder of quotes inside Deleted Items, and the most read-receipt lines: 8 lines."""
     target = {
         "folder_id": "AAMkN3Bin",
-        "folder_path": 'Deleted Items/"Old" \\ news/' + '"' * 40,
+        # 42 columns, the most "Move 1 message to «…»" shows whole (finding 2).
+        "folder_path": _BIN_BASE + "z" * (42 - display_width(_BIN_BASE)),
         "well_known": None,
         "within": "deleteditems",
     }
@@ -1373,3 +1381,235 @@ async def test_n3_a_skip_too_long_for_one_row_is_refused_before_any_request(box,
     assert sum(i["status"] == "skipped_by_request" for i in result["items"]) == 16
     # Skipped by request is not left unattempted: the rule is still written, last.
     assert result["items"][-1]["status"] == "done" and len(rule_posts(box)) == 1
+
+
+# ── Review of a6a57fc (round 4), finding 1: every row held to the selection ──
+#
+# A plan with `from_now_on` shows no count of this run's senders: its rule's or
+# override's own lines name them. That holds only if every message it acts on is from
+# them, so tidy never takes Graph's `$filter` on trust: each listed row is held to the
+# selection locally (sender, received window, read state, flag), when planning and
+# again in the carry-out's membership listing. A row outside it is never acted on, and
+# the answer says how many were left out; a row that can't be checked is left out too.
+
+from tests.intent_fakes import addr  # noqa: E402
+
+BANK = "ceo@bank.example"
+
+
+def _slip(box, *messages):
+    box.messages += list(messages)
+    box.slipped |= {m["id"] for m in messages}
+
+
+@pytest.mark.parametrize("from_now_on", ["rule", "other", None])
+async def test_r4_a_row_graph_slips_past_the_filter_is_left_out_and_counted(
+    box, plan_store, from_now_on
+):
+    """Every tidy plan, far-reaching or not: Graph answers the sender filter with two rows
+    from someone else. They are not in the plan, the answer counts them, and the count
+    Graph gave for that listing is no longer taken as exact."""
+    box.messages = [message(i) for i in range(3)]
+    _slip(box, message(3, sender=BANK), message(4, sender=BANK))
+    env = await make_plan(box, plan_store, from_now_on=from_now_on)
+    planned = json.loads(plan_store._entries[env["plan_id"]].blob)
+    assert planned["ids"] == ["AAMkMsg000", "AAMkMsg001", "AAMkMsg002"]
+    assert [s["address"] for s in planned["by_sender"]] == [SENDER]
+    assert planned["count"]["exact"] is False and planned["count"]["covered"] == 3
+    assert env["understood"]["outside_selection_left_out"] == 2
+    assert "left out" in env["understood"]["outside_selection"]
+    assert all(BANK not in line for line in env["plan"]["says"])
+
+
+async def test_r4_the_carried_out_plan_never_touches_a_slipped_row(box, plan_store):
+    box.messages = [message(i) for i in range(3)]
+    _slip(box, message(3, sender=BANK))
+    env = await make_plan(box, plan_store)
+    result = await run(box, plan_store, env)
+    assert [i["status"] for i in result["items"]] == ["done"] * 4
+    moved = [s.path for s in writes(box) if s.path.endswith("/move")]
+    assert len(moved) == 3 and not [p for p in moved if "AAMkMsg003" in p]
+
+
+@pytest.mark.parametrize(
+    ("slipped", "kwargs"),
+    [
+        (lambda: message(3, read=True), {"unread": True}),
+        (lambda: message(3, days_ago=-2), {}),
+        (lambda: {**message(3), "from": None}, {}),
+        (lambda: {**message(3), "receivedDateTime": "not a time"}, {}),
+    ],
+    ids=["read-under-unread", "received-after-the-plan", "no-sender", "no-readable-time"],
+)
+async def test_r4_a_row_outside_the_window_or_uncheckable_is_left_out(
+    box, plan_store, slipped, kwargs
+):
+    box.messages = [message(i) for i in range(3)]
+    _slip(box, slipped())
+    env = await make_plan(box, plan_store, **kwargs)
+    assert env["understood"]["outside_selection_left_out"] == 1
+    result = await run(box, plan_store, env)
+    assert len([s for s in writes(box) if s.path.endswith("/move")]) == 3
+    assert result["outcome"] == "carried_out"
+
+
+async def test_r4_a_domain_scan_counts_only_a_slip_not_another_domains_mail(box, plan_store):
+    """A domain plan scans and matches senders itself, so mail from other senders is
+    not a slip; a row at the domain that the date or read clause should have kept out
+    is."""
+    box.messages = [message(i, sender=f"p{i}@example.org") for i in range(3)]
+    box.messages += [message(3, sender="x@other.example")]
+    _slip(box, message(4, sender="q@example.org", read=True))
+    env = await make_plan(
+        box, plan_store, action="categorize", to="News", sender=["example.org"], unread=True
+    )
+    assert env["understood"]["outside_selection_left_out"] == 1
+    assert len(env["plan"]["says"]) <= 8
+
+
+async def test_r4_carry_out_never_acts_on_a_planned_row_now_outside_the_selection(box, plan_store):
+    """The membership listing is held to the selection too: a planned message Graph now
+    lists with another sender is `gone`, `outside_selection`, never written; the rule,
+    which the summary names by its senders, is still written last."""
+    env = await make_plan(box, plan_store)
+    box.messages[1]["from"] = addr(BANK)
+    box.slipped.add("AAMkMsg001")
+    result = await run(box, plan_store, env)
+    statuses = [(i["status"], i["code"]) for i in result["items"]]
+    assert statuses[1] == ("gone", "outside_selection")
+    assert result["items"][1]["message"]
+    assert not [s for s in writes(box) if "AAMkMsg001" in s.path]
+    assert statuses[0][0] == statuses[2][0] == "done"
+    assert statuses[3][0] == "done" and len(rule_posts(box)) == 1
+
+
+async def test_r4_carry_out_leaves_a_row_it_cant_check_unattempted(box, plan_store):
+    """Stricter when it can't tell: a membership row with no sender is not attempted,
+    and the rule waits for it."""
+    env = await make_plan(box, plan_store)
+    box.messages[1]["from"] = None
+    box.slipped.add("AAMkMsg001")
+    result = await run(box, plan_store, env)
+    assert (result["items"][1]["status"], result["items"][1]["code"]) == (
+        "not_attempted",
+        "selection_unconfirmed",
+    )
+    assert not [s for s in writes(box) if "AAMkMsg001" in s.path]
+    assert result["items"][3]["status"] == "not_attempted"
+    assert rule_posts(box) == []
+
+
+@pytest.mark.parametrize("from_now_on", ["rule", None])
+def test_r4_tidy_check_refuses_a_sender_count_outside_the_selection(from_now_on):
+    """Store integrity: a plan whose counted senders aren't all ones its selection names
+    is refused, sorted and summed correctly or not."""
+    plan = _n3_plan("move", ["a0@x.io"], covered=3, from_now_on=from_now_on)
+    tidy.check(plan)
+    tampered = {
+        **plan,
+        "by_sender": [{"address": "a0@x.io", "count": 2}, {"address": BANK, "count": 1}],
+    }
+    with pytest.raises(ValueError, match="by_sender names a sender the selection doesn't"):
+        tidy.check(tampered)
+
+
+# ── Review of a6a57fc (round 4), finding 2: a standing rule's folder, whole ──
+#
+# "The rule moves it to «Clients/…/Reviews»" can stand for two folders. A plan that keeps
+# acting shows the folder it files into whole on every line that names it, or is
+# refused, saying to pick a folder with a shorter path or leave from_now_on out; never
+# cut. A one-time tidy keeps #312's cut (the plan holds the whole path).
+
+ACME = "Clients/Acme Holdings International/Projects 2026/Invoices and statements/Reviews"
+ZETA = "Clients/Zeta Partners Worldwide Ltd/Projects 2026/Invoices and statements/Reviews"
+
+
+def _move_target(path: str, within: str | None = None) -> dict:
+    return {
+        "folder_id": "AAMkF" + str(abs(hash(path)))[:8],
+        "folder_path": path,
+        "well_known": None,
+        "within": within,
+    }
+
+
+def _plan_into(path: str, from_now_on: str | None, within: str | None = None) -> dict:
+    sender = LONGEST_OVERRIDE if from_now_on == "other" else "a0@x.io"
+    rows = [
+        {
+            "id": f"AAMkR4Message{i:03d}",
+            "from": {"emailAddress": {"address": sender}},
+            "receivedDateTime": (N3_NOW - timedelta(days=100 - i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "subject": f"Invented {i}",
+        }
+        for i in range(100)
+    ]
+    return tidy.build_plan(
+        plan_id=plans.new_plan_id(),
+        account=ACCOUNT,
+        zone=ZONE,
+        made=N3_NOW,
+        action="move",
+        selection={
+            "from": [sender],
+            "from_domain": [],
+            "older_than": None,
+            "newer_than": None,
+            "unread": None,
+        },
+        source={"folder_id": "AAMkR4Source", "folder_path": "Inbox"},
+        target=_move_target(path, within),
+        rows=rows,
+        total=100,
+        exact=True,
+        from_now_on=from_now_on,
+    )
+
+
+def test_r4_two_folders_that_differ_in_the_middle_read_the_same_cut():
+    """#312's cut, kept for a one-time tidy: both read «Clients/…/Reviews»."""
+    acme, zeta = _plan_into(ACME, None)["says"], _plan_into(ZETA, None)["says"]
+    assert acme[0] == zeta[0] == "Move 100 messages to «Clients/…/Reviews»"
+
+
+@pytest.mark.parametrize("path", [ACME, ZETA], ids=["acme", "zeta"])
+@pytest.mark.parametrize("from_now_on", ["rule", "other"])
+def test_r4_a_plan_that_keeps_acting_never_shows_its_folder_cut(path, from_now_on):
+    with pytest.raises(ValueError) as refused:
+        _plan_into(path, from_now_on)
+    text = str(refused.value)
+    assert "can't be shown whole" in text and "nothing was planned" in text
+    assert "shorter path" in text and "from_now_on" in text
+
+
+def test_r4_the_longest_folder_a_rule_shows_whole_and_one_column_more():
+    room = PROMPT_WIDTH - display_width("The rule moves it to ") - 2
+    assert room == PROMPT_WIDTH - display_width("Move 100 messages to ") - 2 == 39
+    base = 'Projects/"Q4" \\ Vendors/'
+    path = base + "x" * (room - display_width(base))
+    says = _plan_into(path, "rule")["says"]
+    assert says[1] == f"The rule moves it to «{path}»"
+    assert f"Move 100 messages to «{path}»" in says
+    assert display_width(says[1]) == PROMPT_WIDTH
+    with pytest.raises(ValueError, match="can't be shown whole"):
+        _plan_into(path + "x", "rule")
+
+
+def test_r4_a_rules_category_is_always_whole():
+    """A category is refused before any request unless the action line shows it whole
+    (`check_category`), and the rule's line has more room than that."""
+    rule_room = PROMPT_WIDTH - display_width("The rule's category: ") - 2
+    assert tidy.category_room() <= rule_room
+    plan = _n3_plan("categorize", ["a0@x.io"], from_now_on="rule")
+    assert plan["says"][1] == f"The rule's category: «{QUOTED_CATEGORY}»"
+
+
+async def test_r4_a_rule_into_a_folder_it_cant_show_whole_stores_and_writes_nothing(
+    box, plan_store
+):
+    name = "Invoices and statements reviewed in 2026"
+    box.folders["long"] = {"id": "long", "displayName": name, "parentFolderId": INBOX}
+    box.messages = [message(i) for i in range(3)]
+    with pytest.raises(ValueError, match="can't be shown whole"):
+        await make_plan(box, plan_store, action="move", to=f"Inbox/{name}")
+    assert len(plan_store) == 0 and writes(box) == []
