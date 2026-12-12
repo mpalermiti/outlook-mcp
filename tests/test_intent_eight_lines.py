@@ -125,7 +125,14 @@ def _rows(counts: list[tuple[str, int]]) -> list[dict]:
     return rows
 
 
+# A plan that keeps acting shows the folder it tidies whole too (round 4 follow-up): at
+# "the oldest 100 of 1,284" its line leaves 26 columns.
+_RULE_SOURCE = {"folder_id": "AAMkInboxSub", "folder_path": "Inbox/Vendors and partners"}
+
+
 def _tidy(counts, *, action="move", target=_ARCHIVE_TARGET, read_receipts=0, **kwargs) -> dict:
+    if kwargs.get("from_now_on") is not None:
+        kwargs.setdefault("source", _RULE_SOURCE)
     return tidy.build_plan(
         plan_id=plans.new_plan_id(),
         account=ACCOUNT,
@@ -139,7 +146,7 @@ def _tidy(counts, *, action="move", target=_ARCHIVE_TARGET, read_receipts=0, **k
             "newer_than": None,
             "unread": None,
         },
-        source=_SOURCE,
+        source=kwargs.pop("source", _SOURCE),
         target=target,
         rows=_rows(counts),
         total=1284,
@@ -160,7 +167,7 @@ def test_tidys_longest_rule_plan_names_its_senders_in_the_rules_own_lines():
         "Rule senders: news@example.com, hr@example.org, it@example.net",
         "More rule senders: newsletter@example.com, billing@example.org",
         "Move 100 messages to «Archive by year/2026/Client updates»",
-        "Which: the oldest 100 of 1,284 in «…/Vendors and partners»",
+        "Which: the oldest 100 of 1,284 in «Inbox/Vendors and partners»",
         "Received 1 Jan 2026 to 16 Apr 2026",
     ]
     _fits(says_lines)

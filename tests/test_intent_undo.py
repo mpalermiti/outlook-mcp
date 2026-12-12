@@ -1430,8 +1430,10 @@ async def test_n3_an_undo_that_deletes_a_rule_holds_to_62_columns_as_drawn(box, 
         body = json.dumps(line, ensure_ascii=False)[1:-1]
         return display_width(body.translate({ord('"'): "x", ord("\\"): "x"}))
 
-    box.folders[INBOX]["displayName"] = '"News" \\ ' * 8
     receipt, rule = await ruled(box, plan_store)
+    # Renamed after the tidy: a plan that keeps acting shows its source whole, so a name
+    # this long could not have been tidied with a rule; undo reads the folder as it is.
+    box.folders[INBOX]["displayName"] = '"News" \\ ' * 8
     env = await plan(box, plan_store, receipt, config=RULES_ON)
     says = env["plan"]["says"]
     assert says[:2] == [

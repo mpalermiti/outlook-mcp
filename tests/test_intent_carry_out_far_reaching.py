@@ -1114,7 +1114,13 @@ QUOTED_PATH = _MOVE_BASE + "x" * (39 - display_width(_MOVE_BASE))
 _ARCHIVE_BASE = 'Archive/"2026" \\ '
 QUOTED_ARCHIVE = _ARCHIVE_BASE + "y" * (36 - display_width(_ARCHIVE_BASE))
 _BIN_BASE = 'Deleted Items/"Old" \\ news/""'
-QUOTED_SOURCE = {"folder_id": "AAMkN3Source", "folder_path": 'Inbox/"News" \\ ' * 6}
+# The widest source folder "Which: the oldest 100 of 1,284,000+ in «…»" shows whole: 21
+# columns (round 4 follow-up: a plan that keeps acting never shows its folder cut).
+_SOURCE_BASE = 'Inbox/"News" \\ '
+QUOTED_SOURCE = {
+    "folder_id": "AAMkN3Source",
+    "folder_path": _SOURCE_BASE + "s" * (21 - display_width(_SOURCE_BASE)),
+}
 QUOTED_CATEGORY = '"' * 17 + "C"  # 35 columns as drawn, the most a category has
 SENDER_SETS = {
     "ten-addresses": TEN,
@@ -1533,7 +1539,9 @@ def _move_target(path: str, within: str | None = None) -> dict:
     }
 
 
-def _plan_into(path: str, from_now_on: str | None, within: str | None = None) -> dict:
+def _plan_into(
+    path: str, from_now_on: str | None, within: str | None = None, *, source: str = "Inbox"
+) -> dict:
     sender = LONGEST_OVERRIDE if from_now_on == "other" else "a0@x.io"
     rows = [
         {
@@ -1557,7 +1565,7 @@ def _plan_into(path: str, from_now_on: str | None, within: str | None = None) ->
             "newer_than": None,
             "unread": None,
         },
-        source={"folder_id": "AAMkR4Source", "folder_path": "Inbox"},
+        source={"folder_id": "AAMkR4Source", "folder_path": source},
         target=_move_target(path, within),
         rows=rows,
         total=100,
@@ -1613,3 +1621,97 @@ async def test_r4_a_rule_into_a_folder_it_cant_show_whole_stores_and_writes_noth
     with pytest.raises(ValueError, match="can't be shown whole"):
         await make_plan(box, plan_store, action="move", to=f"Inbox/{name}")
     assert len(plan_store) == 0 and writes(box) == []
+
+
+# ── Round 4, follow-up: the folder a plan that keeps acting tidies, whole too ──
+#
+# "Which: the oldest 100 of 1,284 in «Inbox/…/Reviews»" can stand for two folders as the
+# target's line could. A plan with `from_now_on` shows its source folder whole, in
+# whatever room the line leaves at 62 columns, or is refused before anything is stored,
+# as for the target. A one-time tidy keeps the cut.
+
+ACME_SOURCE = "Inbox/Clients Acme Holdings International/Reviews"
+ZETA_SOURCE = "Inbox/Clients Zeta Partners Worldwide Ltd/Reviews"
+
+
+def _plan_from(path: str, from_now_on: str | None, *, total: int = 1_284) -> dict:
+    sender = "a0@x.io"
+    rows = [
+        {
+            "id": f"AAMkR5Message{i:03d}",
+            "from": {"emailAddress": {"address": sender}},
+            "receivedDateTime": (N3_NOW - timedelta(days=100 - i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "subject": f"Invented {i}",
+        }
+        for i in range(100)
+    ]
+    return tidy.build_plan(
+        plan_id=plans.new_plan_id(),
+        account=ACCOUNT,
+        zone=ZONE,
+        made=N3_NOW,
+        action="move",
+        selection={
+            "from": [sender],
+            "from_domain": [],
+            "older_than": None,
+            "newer_than": None,
+            "unread": None,
+        },
+        source={"folder_id": "AAMkR5Source", "folder_path": path},
+        target=_move_target("Inbox/Receipts"),
+        rows=rows,
+        total=total,
+        exact=True,
+        from_now_on=from_now_on,
+    )
+
+
+def test_r5_two_source_folders_that_differ_in_the_middle_read_the_same_cut():
+    """The one-time tidy keeps the cut: both read the same."""
+    acme = [line for line in _plan_from(ACME_SOURCE, None)["says"] if line.startswith("Which")]
+    zeta = [line for line in _plan_from(ZETA_SOURCE, None)["says"] if line.startswith("Which")]
+    assert acme == zeta and "…" in acme[0]
+
+
+@pytest.mark.parametrize("path", [ACME_SOURCE, ZETA_SOURCE], ids=["acme", "zeta"])
+@pytest.mark.parametrize("from_now_on", ["rule", "other"])
+def test_r5_a_plan_that_keeps_acting_never_shows_its_source_cut(path, from_now_on):
+    with pytest.raises(ValueError) as refused:
+        if from_now_on == "other":
+            _plan_into("Inbox/Receipts", "other", source=path)
+        else:
+            _plan_from(path, "rule")
+    text = str(refused.value)
+    assert "this plan tidies" in text and "can't be shown whole" in text
+    assert "nothing was planned" in text and "shorter path" in text and "from_now_on" in text
+
+
+def test_r5_the_longest_source_the_which_line_shows_whole_and_one_column_more():
+    """At 100 of 1,284 the line leaves 26 columns for the folder: one of 26, quotes
+    counting 2, shows whole at 62; one of 27 is refused."""
+    before = "Which: the oldest 100 of 1,284 in "
+    room = PROMPT_WIDTH - display_width(before) - 2
+    assert room == 26
+    base = 'Inbox/"V" \\ '
+    path = base + "p" * (room - display_width(base))
+    says = _plan_from(path, "rule")["says"]
+    assert f"{before}«{path}»" in says
+    assert display_width(f"{before}«{path}»") == PROMPT_WIDTH
+    with pytest.raises(ValueError, match="this plan tidies"):
+        _plan_from(path + "p", "rule")
+
+
+async def test_r5_a_rule_from_a_folder_it_cant_show_whole_stores_and_writes_nothing(
+    box, plan_store
+):
+    # "Which: all 3 in «…»" leaves 44 columns; this path is 54.
+    name = "Clients Acme Holdings International Reviews 2026"
+    box.folders["deep"] = {"id": "deep", "displayName": name, "parentFolderId": INBOX}
+    box.messages = [message(i, folder="deep") for i in range(3)]
+    with pytest.raises(ValueError, match="this plan tidies"):
+        await make_plan(box, plan_store, folder=f"Inbox/{name}")
+    assert len(plan_store) == 0 and writes(box) == []
+    # Without from_now_on the same folder is tidied, its line cut as before.
+    env = await make_plan(box, plan_store, folder=f"Inbox/{name}", from_now_on=None)
+    assert env["outcome"] == "planned"

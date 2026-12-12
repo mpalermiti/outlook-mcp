@@ -551,8 +551,9 @@ def _path(path: str, before: str, after: str = "", *, width: int = PROMPT_WIDTH)
 
 
 # A plan that keeps acting shows the folder it files mail into whole (review of a6a57fc,
-# finding 2): `_path` cuts the middle, and "«Clients/…/Reviews»" can stand for two
-# folders. Refused, as an unshowable sender is, never cut; a one-time tidy keeps the cut.
+# finding 2), and the folder it tidies too: `_path` cuts the middle, and
+# "«Clients/…/Reviews»" can stand for two folders. Refused, as an unshowable sender is,
+# never cut, in whatever room its line leaves at 62; a one-time tidy keeps the cut.
 FOLDER_CUT = (
     "The folder {what} can't be shown whole on its line of the approval (a path of at most "
     "{most} columns there, a quote or backslash counting 2), so nothing was planned: a plan "
@@ -569,13 +570,17 @@ def _whole_folder(path: str, before: str, *, what: str) -> str:
     return path
 
 
-def _target_shown(plan: Mapping[str, Any], before: str, *, what: str) -> str:
-    """The target folder in a line's slot: whole for a plan that keeps acting, else as
-    ``_path`` fits it (the plan holds the whole path)."""
-    path = plan["target"]["folder_path"]
+def _folder_shown(plan: Mapping[str, Any], path: str, before: str, *, what: str) -> str:
+    """A folder in a line's slot: whole for a plan that keeps acting, the folder it tidies
+    and the one it files into alike, else as ``_path`` fits it (the plan holds the whole
+    path)."""
     if plan["from_now_on"] is not None:
         return _whole_folder(path, before, what=what)
     return _path(path, before)
+
+
+def _target_shown(plan: Mapping[str, Any], before: str, *, what: str) -> str:
+    return _folder_shown(plan, plan["target"]["folder_path"], before, what=what)
 
 
 def _messages(n: int) -> str:
@@ -626,7 +631,8 @@ def _which_line(plan: Mapping[str, Any]) -> str:
     else:
         shown = count["total_display"] if count["exact"] else f"{count['total'] or read:,}+"
         before = f"Which: the oldest {read:,} of {shown} in "
-    return slot_line(before, _path(path, before), width=PROMPT_WIDTH)
+    shown_path = _folder_shown(plan, path, before, what="this plan tidies")
+    return slot_line(before, shown_path, width=PROMPT_WIDTH)
 
 
 def _received_line(plan: Mapping[str, Any]) -> str:

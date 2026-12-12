@@ -149,8 +149,8 @@ outlook-mcp is designed with security in mind:
   tools refuse a `skip` too long for one row, and every act tool refuses any call whose
   arguments aren't exactly as its schema types them (an extra argument, a list or a number
   sent as text), since the prompt draws what was sent while the MCP SDK would act on a
-  rewritten form. A plan that keeps acting shows every sender it names and the folder it
-  files mail into whole, or is refused (never cut), and every message a tidy plan acts on
+  rewritten form. A plan that keeps acting shows every sender it names, the folder it
+  tidies and the folder it files mail into whole, or is refused (never cut), and every message a tidy plan acts on
   is checked by the server against the plan's selection (sender, received time, read
   state), not taken on Graph's filter alone. So in Claude Code 2.1.346 on an 80x24
   terminal (or larger) every plan `outlook_carry_out` carries out had its whole summary on
