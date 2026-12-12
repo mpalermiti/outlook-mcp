@@ -143,9 +143,11 @@ async def test_an_archive_moves_every_message_and_returns_a_sealed_receipt(box, 
     # One membership listing, then one batch of three moves.
     (listing,) = [s for s in box.graph.operations if s.path.endswith("/messages")]
     assert listing.path == f"/me/mailFolders/{INBOX}/messages"
-    # The sender and received time too, so each row is held to the selection here
-    # (review of a6a57fc, finding 1).
-    assert listing.params["$select"] == "id,from,receivedDateTime,isRead,categories,flag"
+    # The sender, received time and folder too, so each row is held to the selection
+    # here (reviews of a6a57fc, finding 1, and 07e17c3, nit 4).
+    assert listing.params["$select"] == (
+        "id,from,receivedDateTime,isRead,categories,flag,parentFolderId"
+    )
     assert listing.params["$top"] == "1000"
     assert listing.params["$filter"].startswith("receivedDateTime ge 2026-11-03T")
     assert {(s.method, s.body["destinationId"]) for s in writes(box)} == {("POST", ARCHIVE)}

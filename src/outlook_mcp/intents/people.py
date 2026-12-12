@@ -294,6 +294,29 @@ def recipients(row: dict, keys: Iterable[str] = ("toRecipients", "ccRecipients",
                 yield address.strip().lower(), name if isinstance(name, str) else None
 
 
+def plain_address(value: object) -> str | None:
+    """An address as a selection or a rule is matched on (review of 07e17c3): ASCII
+    only and one valid address (one "@"), checked before it is lowercased, then
+    lowercased. Anything else is ``None``, never folded into an ASCII match: a KELVIN
+    SIGN lowercases to "k", and "b@evil.com@x.io" is no address."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text.isascii():
+        return None
+    try:
+        return validate_email(text).lower()
+    except ValueError:
+        return None
+
+
+def row_address(row: object) -> str | None:
+    """``plain_address`` of a listed message's ``from``."""
+    sender = row.get("from") if isinstance(row, dict) else None
+    email = sender.get("emailAddress") if isinstance(sender, dict) else None
+    return plain_address(email.get("address")) if isinstance(email, dict) else None
+
+
 def sender_of(row: dict) -> tuple[str | None, str | None]:
     """``(address, name)`` of a row's ``from``, the address lowercased."""
     email = (

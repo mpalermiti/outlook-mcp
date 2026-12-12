@@ -242,7 +242,7 @@ async def _membership(graph: IntentGraph, plan: Mapping[str, Any]) -> tuple[dict
         {
             "$filter": tidy.membership_filter(plan),
             "$orderby": "receivedDateTime asc",
-            "$select": "id,from,receivedDateTime,isRead,categories,flag",
+            "$select": "id,from,receivedDateTime,isRead,categories,flag,parentFolderId",
             "$top": MEMBERSHIP_TOP,
         },
     )
@@ -280,12 +280,12 @@ async def _check_target(graph: IntentGraph, plan: Mapping[str, Any]) -> None:
 # A planned message the membership listing shows outside the plan's selection, or
 # without what the check needs (review of a6a57fc, finding 1). Server words only.
 _OUTSIDE_SELECTION = (
-    "Listed now with a sender, received time or state this plan didn't select, so it was "
-    "left as it is."
+    "Listed now with a folder, sender, received time or state this plan didn't select, so "
+    "it was left as it is."
 )
 _UNCONFIRMED = (
-    "Listed without the sender, received time or state needed to check it against this "
-    "plan's selection, so it was not touched."
+    "Listed without the folder, sender, received time or state needed to check it against "
+    "this plan's selection, so it was not touched."
 )
 _TARGET_GONE = "the folder this plan moves mail to is gone"
 _TARGET_MOVED = "the folder this plan moves mail to was renamed, moved or deleted"
@@ -392,7 +392,14 @@ async def _write_messages(
             else:
                 result(index, "not_attempted", "membership_unconfirmed")
             continue
-        held = tidy.in_selection(row, plan["selection"], action, plan["as_of"], membership=True)
+        held = tidy.in_selection(
+            row,
+            plan["selection"],
+            action,
+            plan["as_of"],
+            plan["source_folder_id"],
+            membership=True,
+        )
         if held is False:
             # Graph listed it, but not as the plan selected it: never acted on.
             result(index, "gone", "outside_selection", _OUTSIDE_SELECTION)

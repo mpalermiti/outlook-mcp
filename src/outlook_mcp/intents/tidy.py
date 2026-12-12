@@ -81,7 +81,7 @@ from outlook_mcp.intents.envelope import (
     suggestion,
     utc,
 )
-from outlook_mcp.intents.people import parse_time, sender_of
+from outlook_mcp.intents.people import parse_time, row_address, sender_of
 from outlook_mcp.intents.says import (
     FROM_NOW_ON,
     PROMPT_WIDTH,
@@ -119,7 +119,7 @@ BY_SENDER_MAX = 10
 # Parents read above a folder before the walk must have reached the top. A folder
 # deeper than this is refused, never guessed to be outside a bin (review R2-1).
 FOLDER_DEPTH_MAX = 10
-LIST_SELECT = "id,from,receivedDateTime,subject,isRead,isReadReceiptRequested,flag"
+LIST_SELECT = "id,from,receivedDateTime,subject,isRead,isReadReceiptRequested,flag,parentFolderId"
 CATEGORY_MAX = 255
 # Where an archive and a delete go: Graph's well-known names (§5.4: delete moves mail
 # to Deleted Items; it never hard-deletes).
@@ -858,13 +858,10 @@ def by_sender(rows: list[Mapping[str, Any]]) -> list[dict]:
     """The top senders of the planned messages, by count, then address."""
     counts: Counter[str] = Counter()
     for row in rows:
-        address, _ = sender_of(dict(row))
-        if address is None:
-            continue
-        try:
-            counts[validate_email(address.lower())] += 1
-        except ValueError:
-            continue
+        # ASCII and one valid address, as the selection is matched (review of 07e17c3).
+        address = row_address(dict(row))
+        if address is not None:
+            counts[address] += 1
     entries = [{"address": a, "count": c} for a, c in counts.items()]
     return _sorted_senders(entries)[:BY_SENDER_MAX]
 
@@ -993,14 +990,15 @@ def membership_filter(plan: Mapping[str, Any]) -> str:
 
 
 def matches_sender(row: Mapping[str, Any], selection: Mapping[str, Any]) -> bool:
-    """A scan's local sender test: an address named, or one at a domain named (§4.2)."""
-    address, _ = sender_of(dict(row))
+    """The local sender test (§4.2): an address named, or one whose domain, after its
+    one "@", is a domain named, exactly. ASCII only (``people.plain_address``): a
+    non-ASCII or malformed address matches nothing (review of 07e17c3)."""
+    address = row_address(dict(row))
     if address is None:
         return False
-    address = address.lower()
     if address in selection["from"]:
         return True
-    return any(address.endswith("@" + domain) for domain in selection["from_domain"])
+    return address.rpartition("@")[2] in selection["from_domain"]
 
 
 def in_selection(
@@ -1008,6 +1006,7 @@ def in_selection(
     selection: Mapping[str, Any],
     action: str,
     as_of: str,
+    folder_id: str,
     *,
     membership: bool = False,
 ) -> bool | None:
@@ -1019,10 +1018,16 @@ def in_selection(
     effect, as its filter does): a sender named (an address exactly, or one at a domain
     named, as ``matches_sender``), received in the window up to ``as_of``, the read state
     and, for unflag, the flag. ``None`` when the row lacks what a clause needs: the
-    stricter reading, never acted on."""
+    stricter reading, never acted on. The row's folder is held too: its
+    ``parentFolderId`` must be ``folder_id``, the folder the plan tidies (review of
+    07e17c3, nit 4)."""
+    parent = row.get("parentFolderId")
+    if not isinstance(parent, str):
+        return None
+    if parent != folder_id:
+        return False
     if selection["from"] or selection["from_domain"]:
-        address, _ = sender_of(dict(row))
-        if address is None:
+        if row_address(dict(row)) is None:
             return None
         if not matches_sender(row, selection):
             return False
@@ -1142,11 +1147,32 @@ def selection_from(
 # ── Reading (§4.3, §5.4) ──────────────────────────────────────────────────
 
 
+def _plain_name(name: object) -> str:
+    text = "".join(c for c in str(name or "") if unicodedata.category(c) not in shapes.NOT_PLAIN)
+    return " ".join(text.split()) or "(no name)"
+
+
 def _shown_name(name: object) -> str:
     """A folder's display name as one plain line: control, format and separator
     characters taken out. The «…» slot cleans it again for ``says``."""
-    text = "".join(c for c in str(name or "") if unicodedata.category(c) not in shapes.NOT_PLAIN)
-    return folder_path_part(" ".join(text.split()) or "(no name)")
+    return folder_path_part(_plain_name(name))
+
+
+def _name_shown_as_is(name: object) -> bool:
+    """Whether a folder's name reads in a summary exactly as it is: nothing taken out
+    or run together, and not empty. Two folders whose names differ only in what
+    ``_plain_name`` drops read the same (review of 07e17c3, finding 1). A "/" written
+    "//" in a path is notation, not a change."""
+    return isinstance(name, str) and bool(name) and _plain_name(name) == name
+
+
+# A plan that keeps acting refuses a folder whose name the summary can't show as it is.
+FOLDER_NAME_HIDDEN = (
+    "The folder {what} has a name the summary can't show as it is (invisible or control "
+    "characters, or spaces run together or at its ends, or no name), so two folders could "
+    "read the same; nothing was planned. Rename the folder in Outlook, or leave "
+    "from_now_on out."
+)
 
 
 async def well_known_ids(graph: IntentGraph) -> dict[str, str]:
@@ -1188,10 +1214,19 @@ async def read_folder(graph: IntentGraph, ref: str, known: Mapping[str, str]) ->
     in a name as "//"); ``well_known``, the name of the well-known folder it is, if any;
     and ``within``, the bin it sits below (``deleteditems`` or ``junkemail``), if any.
     The last two come from the folder ids walked, never from a display name."""
+    return (await read_folder_as_named(graph, ref, known))[0]
+
+
+async def read_folder_as_named(
+    graph: IntentGraph, ref: str, known: Mapping[str, str]
+) -> tuple[dict, bool]:
+    """``read_folder``, and whether every name on its path is shown as it is
+    (``_name_shown_as_is``): what a plan that keeps acting needs (review of 07e17c3)."""
     select = {"$select": "id,displayName,parentFolderId"}
     row = await graph.get(f"/me/mailFolders/{quote(ref, safe='')}", select, ids=False)
     folder_id = shapes.check_id(row.get("id"), "folder id")
     names = [_shown_name(row.get("displayName"))]
+    as_is = _name_shown_as_is(row.get("displayName"))
     above_ids: list[str] = []
     parent = row.get("parentFolderId")
     root = known["msgfolderroot"]
@@ -1210,6 +1245,7 @@ async def read_folder(graph: IntentGraph, ref: str, known: Mapping[str, str]) ->
         above_ids.append(parent)
         above = await graph.get(f"/me/mailFolders/{quote(parent, safe='')}", select, ids=False)
         names.insert(0, _shown_name(above.get("displayName")))
+        as_is = as_is and _name_shown_as_is(above.get("displayName"))
         parent = above.get("parentFolderId")
     if not reached:
         shown = "/".join(names)[-80:]
@@ -1219,7 +1255,13 @@ async def read_folder(graph: IntentGraph, ref: str, known: Mapping[str, str]) ->
         (n for n, i in known.items() if i == folder_id and n != "msgfolderroot"), None
     )
     within = next((b for b in BINS if known.get(b) in above_ids), None)
-    return {"folder_id": folder_id, "folder_path": path, "well_known": well_known, "within": within}
+    folder = {
+        "folder_id": folder_id,
+        "folder_path": path,
+        "well_known": well_known,
+        "within": within,
+    }
+    return folder, as_is
 
 
 async def _listing(
@@ -1243,7 +1285,7 @@ async def _listing(
         params["$count"] = "true"
         body = await graph.get(path, params)
         listed = [r for r in body.get("value") or [] if isinstance(r, dict)]
-        rows = [r for r in listed if in_selection(r, selection, action, as_of) is True]
+        rows = [r for r in listed if in_selection(r, selection, action, as_of, folder_id) is True]
         outside = len(listed) - len(rows)
         if outside:
             return rows, len(rows), False, None, outside
@@ -1264,7 +1306,7 @@ async def _listing(
         for row in page:
             if not matches_sender(row, selection):
                 continue
-            if in_selection(row, selection, action, as_of) is True:
+            if in_selection(row, selection, action, as_of, folder_id) is True:
                 matched.append(row)
             else:
                 outside += 1
@@ -1477,13 +1519,20 @@ async def plan_tidy(
         sdk = counted(graph_client.sdk_client, spent, graph.limiter)
         try:
             known = await well_known_ids(graph)
-            source = await read_folder(graph, await resolve_folder_id(sdk, folder), known)
+            source, source_as_is = await read_folder_as_named(
+                graph, await resolve_folder_id(sdk, folder), known
+            )
+            if from_now_on is not None and not source_as_is:
+                raise ValueError(FOLDER_NAME_HIDDEN.format(what="this plan tidies"))
             if source["well_known"] == "outbox":
                 raise ValueError(_OUTBOX)
             target: dict | None = None
             if action in MOVES:
                 ref = _WELL_KNOWN_TARGET.get(action) or await resolve_folder_id(sdk, str(to))
-                target = await read_folder(graph, ref, known)
+                target, target_as_is = await read_folder_as_named(graph, ref, known)
+                if from_now_on is not None and not target_as_is:
+                    what = "a rule files new mail into" if from_now_on == "rule" else "it moves to"
+                    raise ValueError(FOLDER_NAME_HIDDEN.format(what=what))
                 check_target(action, to, target, source, from_now_on)
             elif category is not None:
                 target = {"category": category}

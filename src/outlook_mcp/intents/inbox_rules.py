@@ -37,6 +37,7 @@ from urllib.parse import quote
 
 from outlook_mcp.intents import shapes
 from outlook_mcp.intents.envelope import is_domain
+from outlook_mcp.intents.people import plain_address
 from outlook_mcp.validation import validate_email
 
 if TYPE_CHECKING:
@@ -163,12 +164,12 @@ def _addresses(value: object) -> list[str] | None:
     for entry in value:
         email = entry.get("emailAddress") if isinstance(entry, Mapping) else None
         address = email.get("address") if isinstance(email, Mapping) else None
-        if not isinstance(address, str):
+        # ASCII and one valid address before lowercasing (review of 07e17c3): a Kelvin
+        # sign is never read as "k", so a changed sender is never taken for the same.
+        plain = plain_address(address)
+        if plain is None:
             return None
-        try:
-            found.append(validate_email(address.strip().lower()))
-        except ValueError:
-            return None
+        found.append(plain)
     return sorted(set(found))
 
 
@@ -180,9 +181,10 @@ def _domains(value: object) -> list[str] | None:
     for entry in value:
         if not isinstance(entry, str) or not entry.startswith("@"):
             return None
-        domain = entry[1:].strip().lower()
-        if not is_domain(domain):
+        domain = entry[1:].strip()
+        if not domain.isascii() or not is_domain(domain.lower()):
             return None
+        domain = domain.lower()
         found.append(domain)
     return sorted(set(found))
 
@@ -435,12 +437,18 @@ def classify_as(row: object) -> str | None:
 async def read_override(graph: IntentGraph, address: str) -> tuple[dict | None, bool]:
     """The sender's override as it is now (``None`` for none), from at most
     ``OVERRIDE_PAGES`` pages, and whether the listing reached its end."""
-    wanted = address.casefold()
+    # ASCII only, as a selection is matched (review of 07e17c3): an override for a
+    # Kelvin-sign look-alike is never read as this sender's.
+    wanted = plain_address(address)
     body = await graph.get(OVERRIDES, ids=False)
     for page_number in range(OVERRIDE_PAGES):
         for row in body.get("value") or []:
             sender = row.get("senderEmailAddress") if isinstance(row, dict) else None
-            if isinstance(sender, dict) and str(sender.get("address") or "").casefold() == wanted:
+            if (
+                wanted is not None
+                and isinstance(sender, dict)
+                and plain_address(sender.get("address")) == wanted
+            ):
                 return row, True
         link = body.get("@odata.nextLink")
         if not link:

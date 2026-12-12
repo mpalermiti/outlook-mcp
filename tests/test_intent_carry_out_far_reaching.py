@@ -1715,3 +1715,198 @@ async def test_r5_a_rule_from_a_folder_it_cant_show_whole_stores_and_writes_noth
     # Without from_now_on the same folder is tidied, its line cut as before.
     env = await make_plan(box, plan_store, folder=f"Inbox/{name}", from_now_on=None)
     assert env["outcome"] == "planned"
+
+
+# ── Review of 07e17c3 (round 5) ────────────────────────────────────────────
+
+from outlook_mcp.intents import inbox_rules as rules_module  # noqa: E402
+from outlook_mcp.intents import people  # noqa: E402
+
+KELVIN = "\u212a"  # KELVIN SIGN: lowercases to an ASCII "k"
+
+
+# Finding 1: on a plan that keeps acting, a folder name the summary can't show as it is
+# (invisible or control characters taken out, spaces run together, no name at all)
+# refuses the plan: two such folders would read the same, whole.
+
+HIDDEN_NAMES = {
+    "zero-width-space": "Receipts\u200b",
+    "doubled-space": "Tax  2026",
+    "soft-hyphen": "Ba\u00adnk",
+    "trailing-space": "Receipts ",
+    "no-name": "",
+}
+
+
+@pytest.mark.parametrize("name", list(HIDDEN_NAMES.values()), ids=list(HIDDEN_NAMES))
+@pytest.mark.parametrize("from_now_on", ["rule", "other"])
+async def test_r6_a_target_name_the_summary_cant_show_as_it_is_refuses(
+    box, plan_store, name, from_now_on
+):
+    box.folders["AAMkHidden="] = {"id": "AAMkHidden=", "displayName": name, "parentFolderId": INBOX}
+    box.messages = [message(i) for i in range(3)]
+    with pytest.raises(ValueError) as refused:
+        await make_plan(box, plan_store, action="move", to="AAMkHidden=", from_now_on=from_now_on)
+    text = str(refused.value)
+    assert "can't show as it is" in text and "Rename the folder" in text
+    assert "from_now_on" in text
+    assert len(plan_store) == 0 and writes(box) == []
+
+
+async def test_r6_a_source_or_parent_name_the_summary_cant_show_refuses(box, plan_store):
+    """Every segment of the path: here the folder tidied sits in a parent whose name has
+    a zero-width space."""
+    box.folders["AAMkOddParent="] = {
+        "id": "AAMkOddParent=",
+        "displayName": "Clients\u200b",
+        "parentFolderId": INBOX,
+    }
+    box.folders["AAMkChild="] = {
+        "id": "AAMkChild=",
+        "displayName": "Acme",
+        "parentFolderId": "AAMkOddParent=",
+    }
+    box.messages = [message(i, folder="AAMkChild=") for i in range(3)]
+    with pytest.raises(ValueError, match="this plan tidies has a name the summary can't show"):
+        await make_plan(box, plan_store, folder="AAMkChild=")
+    assert len(plan_store) == 0 and writes(box) == []
+
+
+@pytest.mark.parametrize("name", list(HIDDEN_NAMES.values()), ids=list(HIDDEN_NAMES))
+async def test_r6_a_one_time_tidy_into_such_a_folder_is_unchanged(box, plan_store, name):
+    box.folders["AAMkHidden="] = {"id": "AAMkHidden=", "displayName": name, "parentFolderId": INBOX}
+    box.messages = [message(i) for i in range(3)]
+    env = await make_plan(box, plan_store, action="move", to="AAMkHidden=", from_now_on=None)
+    assert env["outcome"] == "planned"
+
+
+async def test_r6_a_plain_name_with_a_slash_is_shown_as_it_is(box, plan_store):
+    """A "/" in a name is written "//" in a path: notation, not a change."""
+    box.folders["AAMkSlash="] = {"id": "AAMkSlash=", "displayName": "A/B", "parentFolderId": INBOX}
+    box.messages = [message(i) for i in range(3)]
+    env = await make_plan(box, plan_store, action="move", to="AAMkSlash=")
+    assert "The rule moves it to «Inbox/A//B»" in env["plan"]["says"]
+
+
+# Nit 3, as asked: senders are matched on ASCII only, and a domain is what follows the
+# address's one "@", exactly.
+
+
+@pytest.mark.parametrize(
+    ("address", "selection", "matched"),
+    [
+        ("kate@x.io", {"from": ["kate@x.io"], "from_domain": []}, True),
+        ("Kate@X.IO", {"from": ["kate@x.io"], "from_domain": []}, True),
+        (f"{KELVIN}ate@x.io", {"from": ["kate@x.io"], "from_domain": []}, False),
+        (f"a@{KELVIN}.io", {"from": [], "from_domain": ["k.io"]}, False),
+        ("b@evil.com@x.io", {"from": [], "from_domain": ["evil.com"]}, False),
+        ("b@evil.com@x.io", {"from": [], "from_domain": ["x.io"]}, False),
+        ("a@sub.x.io", {"from": [], "from_domain": ["x.io"]}, False),
+        ("a@x.io.evil.com", {"from": [], "from_domain": ["x.io"]}, False),
+        ("A@X.io", {"from": [], "from_domain": ["x.io"]}, True),
+    ],
+)
+def test_r6_sender_matching_is_ascii_and_exact(address, selection, matched):
+    row = {"from": {"emailAddress": {"address": address}}}
+    assert tidy.matches_sender(row, selection) is matched
+
+
+def test_r6_a_non_ascii_or_malformed_sender_cant_be_checked():
+    selection = {
+        "from": ["kate@x.io"],
+        "from_domain": [],
+        "older_than": None,
+        "newer_than": None,
+        "unread": None,
+    }
+    for address in (f"{KELVIN}ate@x.io", "kate@x.io@y.io", "kate"):
+        row = {
+            "from": {"emailAddress": {"address": address}},
+            "receivedDateTime": "2026-06-01T17:00:00Z",
+            "parentFolderId": INBOX,
+        }
+        assert tidy.in_selection(row, selection, "move", "2026-12-03T17:00:00Z", INBOX) is None
+    assert people.plain_address(f"{KELVIN}ate@x.io") is None
+    assert people.plain_address(" Kate@X.io ") == "kate@x.io"
+
+
+async def test_r6_a_kelvin_sign_row_graph_slips_in_is_left_out(box, plan_store):
+    box.messages = [message(i, sender="kate@x.io") for i in range(3)]
+    _slip(box, message(3, sender=f"{KELVIN}ate@x.io"))
+    env = await make_plan(box, plan_store, sender=["kate@x.io"])
+    assert env["understood"]["outside_selection_left_out"] == 1
+    stored = json.loads(plan_store._entries[env["plan_id"]].blob)
+    assert "AAMkMsg003" not in stored["ids"]
+
+
+def test_r6_by_sender_never_counts_a_folded_address():
+    rows = [
+        {"from": {"emailAddress": {"address": "kate@x.io"}}},
+        {"from": {"emailAddress": {"address": f"{KELVIN}ate@x.io"}}},
+    ]
+    assert tidy.by_sender(rows) == [{"address": "kate@x.io", "count": 1}]
+
+
+def test_r6_graphs_rule_and_override_rows_are_read_on_ascii_only():
+    """The same rule for what Graph holds: a rule naming the Kelvin form, or an
+    override for it, is never read as the plain sender's."""
+    rule = {"emailAddress": {"address": f"{KELVIN}ate@x.io"}}
+    assert rules_module._addresses([rule]) is None
+    assert rules_module._addresses([{"emailAddress": {"address": "Kate@x.io"}}]) == ["kate@x.io"]
+    assert rules_module._domains([f"@{KELVIN}.io"]) is None
+
+
+async def test_r6_an_override_for_a_folded_address_is_not_the_senders(box, plan_store):
+    box.overrides = [
+        {
+            "id": "ov-k",
+            "senderEmailAddress": {"address": f"{KELVIN}ate@x.io"},
+            "classifyAs": "focused",
+        }
+    ]
+    box.messages = [message(i, sender="kate@x.io") for i in range(3)]
+    env = await make_plan(box, plan_store, sender=["kate@x.io"], from_now_on="other")
+    assert "That sender is set to always go to Focused now" not in env["plan"]["says"]
+
+
+# Nit 4, as asked: a row's folder is held too. Each row's parentFolderId must be the
+# folder tidied, when planning and in the carry-out's membership listing.
+
+
+async def test_r6_a_row_listed_from_another_folder_is_left_out_and_counted(box, plan_store):
+    box.messages = [message(i) for i in range(3)]
+    stray = message(3, folder=ARCHIVE)
+    box.messages.append(stray)
+    box.slipped_anywhere.add(stray["id"])
+    env = await make_plan(box, plan_store)
+    assert env["understood"]["outside_selection_left_out"] == 1
+    stored = json.loads(plan_store._entries[env["plan_id"]].blob)
+    assert stored["ids"] == ["AAMkMsg000", "AAMkMsg001", "AAMkMsg002"]
+
+
+async def test_r6_carry_out_never_moves_a_row_listed_from_another_folder(box, plan_store):
+    env = await make_plan(box, plan_store)
+    box.messages[1]["parentFolderId"] = ARCHIVE
+    box.slipped_anywhere.add("AAMkMsg001")
+    result = await run(box, plan_store, env)
+    assert (result["items"][1]["status"], result["items"][1]["code"]) == (
+        "gone",
+        "outside_selection",
+    )
+    assert not [s for s in writes(box) if "AAMkMsg001" in s.path]
+
+
+def test_r6_a_row_without_its_folder_cant_be_checked():
+    selection = {
+        "from": [],
+        "from_domain": [],
+        "older_than": None,
+        "newer_than": None,
+        "unread": None,
+    }
+    row = {"receivedDateTime": "2026-06-01T17:00:00Z"}
+    assert tidy.in_selection(row, selection, "move", "2026-12-03T17:00:00Z", INBOX) is None
+    row["parentFolderId"] = ARCHIVE
+    assert tidy.in_selection(row, selection, "move", "2026-12-03T17:00:00Z", INBOX) is False
+    row["parentFolderId"] = INBOX
+    assert tidy.in_selection(row, selection, "move", "2026-12-03T17:00:00Z", INBOX) is True

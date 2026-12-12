@@ -126,9 +126,10 @@ async def test_the_filter_mode_query_is_exact(box, plan_store):
     assert listing.params["$orderby"] == "receivedDateTime asc"
     assert listing.params["$top"] == "100"
     assert listing.params["$count"] == "true"
-    # The flag too, so unflag's clause is held to the row here (review of a6a57fc, 1).
+    # The flag and folder too, so unflag's clause and the folder are held to the row
+    # here (reviews of a6a57fc, finding 1, and 07e17c3, nit 4).
     assert listing.params["$select"] == (
-        "id,from,receivedDateTime,subject,isRead,isReadReceiptRequested,flag"
+        "id,from,receivedDateTime,subject,isRead,isReadReceiptRequested,flag,parentFolderId"
     )
     assert "immutableid" in listing.headers["prefer"].lower()
 

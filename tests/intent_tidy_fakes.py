@@ -122,6 +122,9 @@ class TidyMailbox:
     # Graph that answers a filter with a row that doesn't match it (review of a6a57fc,
     # finding 1). Tidy must hold each row to the selection itself.
     slipped: set[str] = field(default_factory=set)
+    # Message ids every listing of any folder returns: a row listed under a folder it
+    # isn't in (review of 07e17c3, nit 4). Tidy holds each row's parentFolderId too.
+    slipped_anywhere: set[str] = field(default_factory=set)
 
     WELL_KNOWN = {
         "msgfolderroot": ROOT,
@@ -260,6 +263,7 @@ class TidyMailbox:
         for clause in _split_and(text):
             rows = [r for r in rows if _keep(r, clause)]
         rows += [r for r in everything if r["id"] in self.slipped and r not in rows]
+        rows += [r for r in self.messages if r["id"] in self.slipped_anywhere and r not in rows]
         rows = ordered(rows, seen)
         top = int(seen.params.get("$top") or 10)
         start = int(seen.params.get("$skiptoken") or 0)
