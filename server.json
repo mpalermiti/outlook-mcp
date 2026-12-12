@@ -3,7 +3,7 @@
   "name": "io.github.mpalermiti/outlook-mcp",
   "title": "Outlook MCP",
   "description": "Personal Outlook.com/Hotmail/Live: mail, calendar, contacts, To Do, with write limits (91 tools).",
-  "version": "1.36.1",
+  "version": "1.36.2",
   "websiteUrl": "https://github.com/mpalermiti/outlook-mcp",
   "repository": {
     "url": "https://github.com/mpalermiti/outlook-mcp",
@@ -14,7 +14,7 @@
     {
       "registryType": "pypi",
       "identifier": "outlook-graph-mcp",
-      "version": "1.36.1",
+      "version": "1.36.2",
       "transport": {
         "type": "stdio"
       }
