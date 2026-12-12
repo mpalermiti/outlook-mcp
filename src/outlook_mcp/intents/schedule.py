@@ -30,9 +30,12 @@ configured zone, an offset or ``Z``, ``+2h``), not before today; ``length`` is a
 (a legacy abbreviation falls back to UTC, as the classic writes do). A date alone (an
 all-day event), a repeating event and an online meeting are not built yet.
 
-**What the person reads** (``summarize``): at most 10 lines of ``PROMPT_WIDTH`` columns,
-so the summary fits an 80x24 approval prompt with no line wrapped (P-UI1); a plan that
-would need more is refused, never cut. The title, place and note are the agent's words, a
+**What the person reads** (``summarize``): at most 8 lines (``SAYS_MAX_LINES``) of
+``PROMPT_WIDTH`` columns, so the summary fits an 80x24 approval prompt with no line
+wrapped (P-UI1; 8 since Claude Code 2.1.346 drew two more rows on the prompt). A plan is
+one event, with nothing to aggregate, so one that would need more is refused, never cut,
+and told what to leave out (``TOO_LONG``): without the place, the note and a free/busy
+change, every plan fits. The title, place and note are the agent's words, a
 calendar's name the user's, and the keyed event's subject someone's: each sits in its
 line's «…» slot (§5.1). Times, the zone, counts and addresses are server text. After the
 review of #299: a title or place the slot would change is refused (``as_shown``), so what

@@ -1,12 +1,15 @@
 """A plan's `says` lines: the summary a person approves (contracts §5.1, amendment P-UI1).
 
 P-UI1 measured what an approval prompt shows at 80x24: every line must fit in 70
-columns, and there are at most 10 of them. The lines are fixed server templates;
+columns, and there are at most 8 of them (10 until Claude Code 2.1.346 drew two more
+rows on the prompt: ``test_intent_eight_lines.py``). The lines are fixed server templates;
 the one place another person's words appear is the «…» slot that names an event
 or message, and nothing there may break out of it, reorder the text around it,
 or add a line. The act tools compare the `summary` they are given with the lines
 recomputed from the stored plan, and refuse on any difference.
 """
+
+import unicodedata
 
 import pytest
 
@@ -25,7 +28,7 @@ from outlook_mcp.intents.says import (
 
 
 def test_the_limits_are_the_amendments():
-    assert SAYS_MAX_LINES == 10
+    assert SAYS_MAX_LINES == 8
     assert SAYS_MAX_WIDTH == 70
     assert says.SLOT_MAX_WIDTH == 60
 
@@ -145,8 +148,8 @@ def test_bad_lines_are_refused(lines):
         check_says(lines)
 
 
-def test_ten_lines_of_70_pass():
-    lines = [f"Line {n:02d}" + "x" * 63 for n in range(10)]
+def test_eight_lines_of_70_pass():
+    lines = [f"Line {n:02d}" + "x" * 63 for n in range(8)]
     assert check_says(lines) == lines
 
 
@@ -199,9 +202,40 @@ def test_any_difference_is_refused_naming_the_line(summary, line):
     assert str(refused.value).startswith(f"Line {line} of the summary")
 
 
-def test_a_canonically_equal_line_is_the_same_line():
-    stored = [slot_line("Cancel ", "Café")]
-    check_summary([stored[0].replace("é", "é")], stored)
+@pytest.mark.parametrize(
+    "stored",
+    [
+        slot_line("Cancel ", "Café"),
+        # Review of #317, R3-S1: decomposed Hangul is canonically equal to the stored
+        # line, but this line measures 61 columns stored and 85 as sent, wider than a row.
+        slot_line("Add ", "한국어 회의 " * 5, " to your calendar", width=62),
+        "Rename it «Ångström and Å»",
+    ],
+    ids=["latin-accent", "hangul-61-columns", "angstrom-sign"],
+)
+def test_a_line_sent_in_another_normal_form_is_refused(stored):
+    """The prompt draws the line as sent, and the server measured the stored one, so
+    they compare exactly: a decomposed (NFD) or otherwise re-normalized line is not the
+    line the server measured (review of #317, R3-S1). Every stored line is NFC already,
+    so an agent that passes ``says`` unchanged is never refused."""
+    assert unicodedata.is_normalized("NFC", stored)
+    refused_forms = 0
+    for form in ("NFD", "NFKD"):
+        sent = unicodedata.normalize(form, stored)
+        if sent == stored:
+            continue
+        with pytest.raises(PlanRefusedError) as refused:
+            check_summary([sent], [stored])
+        assert refused.value.code == "plan_summary_mismatch"
+        refused_forms += 1
+    assert refused_forms
+    check_summary([stored], [stored])
+
+
+def test_decomposed_hangul_is_wider_than_the_line_it_stands_for():
+    stored = slot_line("Add ", "한국어 회의 " * 5, " to your calendar", width=62)
+    assert display_width(stored) <= 62
+    assert display_width(unicodedata.normalize("NFD", stored)) > 62
 
 
 def test_a_compatibility_lookalike_is_not():

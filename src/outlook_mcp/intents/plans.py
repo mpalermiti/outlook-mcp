@@ -96,6 +96,16 @@ CALENDAR_MAX_EVENTS = 20
 ATTENDEES_MAX_ADDED = 50
 PLAN_MAX_BYTES = 65_536
 SKIP_MAX = 100
+# `skip` is drawn on the approval prompt, so it must stay on one row (review of #317, S1).
+# P-UI1 on Claude Code 2.1.346 at 80x24: "skip: [10, …, 25]" (64 columns) was one row; at
+# 72 the list moved onto three rows under "skip:", and 30 numbers took a row each, which
+# hid line 1 of an 8-line summary. A longer skip is refused before any request.
+SKIP_DRAWN_MAX = 64
+SKIP_TOO_LONG = (
+    f"skip must fit one row of the approval prompt ({SKIP_DRAWN_MAX} columns, as "
+    "[3, 17] is drawn), or it pushes the summary's first line out of view. Leave out fewer "
+    "items, or plan fewer."
+)
 ACT_DEADLINE_S = INTENT_DEADLINE_S
 # A blocked plan's preview adds one line ahead of the type's own.
 REVIEW_ONLY = "Review only: this plan can't be carried out — "
@@ -242,10 +252,11 @@ def item_ref(plan: Mapping[str, Any], index: int) -> str | None:
 def parse_skip(skip: object, count: int, *, lasting: bool = False) -> frozenset[int]:
     """``skip``'s item numbers (from 1, as the plan numbers them) as 0-based indexes.
 
-    It only removes items: a number outside the plan, a repeat, a non-integer, or
-    more than ``SKIP_MAX`` of them is refused (``ValueError``). ``count`` is what may be
-    skipped (``skippable``); with ``lasting``, item ``count + 1`` is the plan's rule or
-    override, which is refused with its own reason.
+    It only removes items: a number outside the plan, a repeat, a non-integer, more
+    than ``SKIP_MAX`` of them, or a list drawn wider than ``SKIP_DRAWN_MAX`` columns
+    (one row of the approval prompt) is refused (``ValueError``). ``count`` is what may
+    be skipped (``skippable``); with ``lasting``, item ``count + 1`` is the plan's rule
+    or override, which is refused with its own reason.
     """
     if skip is None:
         return frozenset()
@@ -269,6 +280,8 @@ def parse_skip(skip: object, count: int, *, lasting: bool = False) -> frozenset[
         if number - 1 in seen:
             raise ValueError(f"skip: item {number} is named twice")
         seen.add(number - 1)
+    if len("[" + ", ".join(str(n) for n in skip) + "]") > SKIP_DRAWN_MAX:
+        raise ValueError(SKIP_TOO_LONG)
     return frozenset(seen)
 
 

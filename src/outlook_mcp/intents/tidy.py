@@ -36,12 +36,17 @@ only (``blocked``, "needs a later version", ``plans.RULE_ACTIONS_NOT_BUILT``): i
 answer read receipts from then on, and the live check that would clear it needs the
 owner's Outlook.com setting.
 
-**What the person reads** (``summarize``): at most 10 lines, from fixed templates.
-Every line holds to 62 columns (``says.PROMPT_WIDTH``, as schedule and undo), a rule's
-and an override's too, and a last check refuses a plan that doesn't. P-UI1 on Claude
-Code 2.1.340 (2026-12-09): a line of 66 to 70 columns wraps onto a second row of an
-80-column approval prompt, and tidy's longest summary at 70 hid its first line on
-80×24.
+**What the person reads** (``summarize``): at most 8 lines (``says.SAYS_MAX_LINES``),
+from fixed templates. Every line holds to 62 columns (``says.PROMPT_WIDTH``, as schedule
+and undo), a rule's and an override's too, since ``outlook_carry_out_far_reaching``
+carries those out (7b step 2), and a last check refuses a plan that doesn't, naming what
+to leave out. P-UI1 on Claude Code 2.1.340 (2026-12-09): a line of 66 to 70 columns
+wraps onto a second row of an 80-column approval prompt, and tidy's longest summary at
+70 hid its first line on 80×24. On 2.1.346 (2026-12-11) the prompt has two rows more,
+so 8 lines, not 10: a plan without ``from_now_on`` has at most 8 already, and one with
+it has no "From …" count lines, since its rule's or override's lines name every sender
+(``FAR_REACHING_MAX_LINES``). Those sender lines are what the rule keeps doing, so they
+never fold: a rule whose senders don't fit its two lines is refused.
 Folder paths and category names are the user's own words and may be
 right-to-left, so each sits in its line's «…» slot (``says.py``, review R2-2).
 Senders are addresses, which are ASCII. Nothing here is other people's text but the
@@ -80,6 +85,7 @@ from outlook_mcp.intents.people import parse_time, sender_of
 from outlook_mcp.intents.says import (
     FROM_NOW_ON,
     PROMPT_WIDTH,
+    SAYS_MAX_LINES,
     SLOT_MAX_WIDTH,
     display_width,
     slot,
@@ -463,9 +469,6 @@ _WHERE = {
     ("well_known", "junkemail"): "That folder is Junk Email",
 }
 _READ_RECEIPTS = "Left out: {n} asking for a read receipt the sender could get"
-SAYS_LINES = 10
-
-
 def _room(before: str, after: str = "", width: int = PROMPT_WIDTH) -> int:
     """Columns the «…» slot has in a line, as ``says.slot_line`` reckons them."""
     return min(SLOT_MAX_WIDTH, width - display_width(before + after) - 2)
@@ -618,7 +621,8 @@ def _packed(openings: tuple[str, ...], parts: list[str]) -> tuple[list[str], lis
 
 def _sender_lines(plan: Mapping[str, Any], room: int) -> list[str]:
     """The top senders in at most ``room`` lines (2 or 3): one "From" line, one "Also
-    from" line when there is room, then the messages from senders not shown."""
+    from" line when there is room, then the messages from senders not shown. A plan with
+    ``from_now_on`` has none: its rule's or override's lines name every sender."""
     senders = plan["by_sender"]
     covered = plan["count"]["covered"]
     if not senders:
@@ -728,11 +732,11 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
             )
         lines = head
     else:
-        # At most 6 lines come before the senders here (the action, a bin's line, read
-        # receipts, which and received), so 2 or 3 remain for them.
-        room = min(3, SAYS_LINES - len(head))
+        # At most 5 lines come before the senders here (the action, a bin's line, read
+        # receipts, which and received), so 3 remain for them.
+        room = min(3, SAYS_MAX_LINES - len(head))
         if room < 2:
-            raise ValueError("this plan's summary would pass 10 lines")
+            raise ValueError(f"this plan's summary would pass {SAYS_MAX_LINES} lines")
         lines = [*head, *_sender_lines(plan, room)]
     # The last check (review of #312, N4; a rule's and an override's lines too from 7b
     # step 2): a plan never shows a line its approval prompt would wrap. A line that
