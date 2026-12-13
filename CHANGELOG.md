@@ -20,7 +20,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Security
 - Claude Code offers "Yes, and don't ask again" at `outlook_send`'s approval prompt (2.1.340; on 2.1.346, "… for this tool in this project"). Choosing it lets every later send in that project go without a prompt. Leave it unchosen; SECURITY.md says how to take it back and how to keep the prompt anyway (an `ask` rule for `mcp__outlook__outlook_send`).
 
-## [1.36.2] — Unreleased
+## [1.36.2] — 2026-12-11
 
 A patch release for the intent tools (the opt-in preview). Nothing changes for an install that
 has not turned the `intents` group on.
