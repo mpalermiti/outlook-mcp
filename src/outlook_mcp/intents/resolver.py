@@ -279,6 +279,26 @@ class Lookup:
         await self._build_sent(first, pages)
         return body
 
+    async def get_many_with_sent_table(
+        self,
+        requests: list[tuple[str, dict]],
+        *,
+        ids: bool = True,
+        prefer: str | None = None,
+        pages: int = SENT_PAGES,
+    ) -> list[dict | GraphAPIError]:
+        """Several independent reads and Q1's first page in one request, when the table
+        is not read yet (``outlook_send``'s first read, §9.3 step 3). Each read's result
+        is what ``graph.get_many`` gives, a body or the error, for the caller; the
+        table is built as ``sent_table`` builds it."""
+        if self._sent is not None:
+            return await self.graph.get_many(requests, ids=ids, prefer=prefer)
+        *bodies, first = await self.graph.get_many(
+            [*requests, (SENT_PATH, _SENT_QUERY)], ids=ids, prefer=prefer
+        )
+        await self._build_sent(first, pages)
+        return bodies
+
     async def _build_sent(self, first: dict | GraphAPIError, pages: int) -> None:
         """The sent table from Q1's first page (or its failure), and its later pages."""
         if isinstance(first, GraphAPIError):
@@ -310,9 +330,13 @@ async def open_lookup(
     now: datetime,
     zone: str,
     signed_in: str | None,
+    wait_when_throttled: bool = True,
 ) -> AsyncIterator[Lookup]:
-    """A ``Lookup`` over ``graph_client`` (its credential and SDK client) for one call."""
-    async with IntentGraph(graph_client.credential, budget) as graph:
+    """A ``Lookup`` over ``graph_client`` (its credential and SDK client) for one call.
+    ``wait_when_throttled=False`` hands a 429 back at once (``IntentGraph``)."""
+    async with IntentGraph(
+        graph_client.credential, budget, wait_when_throttled=wait_when_throttled
+    ) as graph:
         yield Lookup(
             graph=graph,
             sdk=counted(graph_client.sdk_client, budget, graph.limiter),

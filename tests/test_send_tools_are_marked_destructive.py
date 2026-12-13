@@ -68,6 +68,8 @@ def test_the_scan_finds_every_tool_that_can_send():
         "outlook_create_rule",
         "outlook_update_rule",
         "outlook_delete_rule",
+        # The intent tools' act tool for one draft (§9.3), found by its literal gate (§9.4).
+        "outlook_send",
     }
 
 

@@ -62,6 +62,8 @@ OUTCOMES = {
     "outlook_schedule": frozenset({"planned", "blocked", "nothing_to_do"}),
     "outlook_undo": frozenset({"planned", "blocked", "nothing_to_do"}),
     "outlook_carry_out": frozenset({"carried_out", "partly_carried_out"}),
+    # The act tool for one draft (§9.3, §12.7): sent now, or held until its send time.
+    "outlook_send": frozenset({"sent", "scheduled"}),
     # The private tools (§1.2): written, or a name was unclear and nothing was.
     "outlook_compose": frozenset({"done", "candidates"}),
     "outlook_capture_task": frozenset({"done", "candidates"}),

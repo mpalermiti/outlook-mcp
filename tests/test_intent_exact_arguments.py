@@ -83,8 +83,68 @@ def test_arguments_not_in_their_exact_form_are_named(arguments, named):
 
 
 def test_the_act_tools_that_take_exact_arguments():
-    """7b adds outlook_send and outlook_carry_out_far_reaching here when they land."""
-    assert {"outlook_carry_out"} <= exact.EXACT_TOOLS
+    """7b step 1 adds outlook_send; outlook_carry_out_far_reaching joins when it lands."""
+    assert {"outlook_carry_out", "outlook_send"} <= exact.EXACT_TOOLS
+
+
+# outlook_send's advertised schema (7b step 1), as `toolsets.lean_input_schema` leaves it.
+SEND_SCHEMA = {
+    "properties": {
+        "summary": {"items": {"type": "string"}, "type": "array"},
+        "handle": {"type": "string"},
+    },
+    "required": ["summary", "handle"],
+    "type": "object",
+}
+SEND_LINES = ["Can't be undone: send this email now", "Subject: «Lunch»", "To: pat@example.org"]
+HANDLE = "y3wukIA-wxcExeo4RQLvkA"
+
+
+def test_a_send_in_its_exact_form_passes():
+    assert exact.problem({"summary": SEND_LINES, "handle": HANDLE}, SEND_SCHEMA) is None
+
+
+@pytest.mark.parametrize(
+    ("arguments", "named"),
+    [
+        ({"summary": SEND_LINES, "handle": HANDLE, "zz_note": ["x" * 70] * 20}, "zz_note"),
+        ({"summary": json.dumps(SEND_LINES) + " " * 800, "handle": HANDLE}, "summary"),
+        ({"summary": [*SEND_LINES[:1], 3], "handle": HANDLE}, "summary"),
+        ({"summary": SEND_LINES, "handle": ["y3wukIA-wxcExeo4RQLvkA"]}, "handle"),
+        ({"summary": SEND_LINES, "handle": 42}, "handle"),
+        ({"summary": SEND_LINES}, "handle"),
+        ({"handle": HANDLE}, "summary"),
+        ({"summary": SEND_LINES, "handle": HANDLE, "draft_id": "AAMkAD" + "A" * 140}, "draft_id"),
+    ],
+    ids=[
+        "unknown-argument",
+        "summary-as-padded-json-string",
+        "summary-with-a-number",
+        "handle-as-list",
+        "handle-as-number",
+        "handle-missing",
+        "summary-missing",
+        "a-graph-id-beside-the-handle",
+    ],
+)
+def test_a_send_not_in_its_exact_form_is_named(arguments, named):
+    found = exact.problem(arguments, SEND_SCHEMA)
+    assert found is not None and named in found, found
+
+
+def _send_server(calls: list) -> MCPServer:
+    """A server with a tool of outlook_send's signature, set up as the real one is."""
+    server = MCPServer("exact-send-test")
+
+    @server.tool(name="outlook_send")
+    async def send(summary: list[str], handle: str) -> dict:
+        calls.append({"summary": summary, "handle": handle})
+        return {"outcome": "sent"}
+
+    for tool in server._tool_manager.list_tools():
+        tool.parameters = toolsets.lean_input_schema(tool.parameters)
+    exact.install(server)
+    return server
 
 
 def _server(calls: list) -> MCPServer:
@@ -102,10 +162,10 @@ def _server(calls: list) -> MCPServer:
     return server
 
 
-async def _call(server: MCPServer, arguments: dict):
+async def _call(server: MCPServer, arguments: dict, tool: str = "outlook_carry_out"):
     async with Client(server) as client:
         listed = (await client.list_tools()).tools
-        result = await client.call_tool("outlook_carry_out", arguments)
+        result = await client.call_tool(tool, arguments)
     return listed, result
 
 
@@ -126,6 +186,32 @@ def test_an_inexact_call_is_refused_before_the_tool_runs_and_an_exact_one_runs()
     listed, result = asyncio.run(_call(server, {"summary": LINES, "plan_id": PLAN, "skip": [3]}))
     assert not result.is_error
     assert calls == [{"summary": LINES, "plan_id": PLAN, "skip": [3]}]
+    (tool,) = listed
+    assert tool.input_schema["additionalProperties"] is False
+
+
+def test_an_inexact_send_is_refused_before_the_tool_runs_and_an_exact_one_runs():
+    """7b step 1: outlook_send's prompt draws its arguments as sent, as carry_out's does,
+    so it takes them only in their exact form; the tool, and so any request, never runs
+    on a call that isn't."""
+    calls: list = []
+    server = _send_server(calls)
+    for arguments in (
+        {"summary": SEND_LINES, "handle": HANDLE, "zz_note": ["x" * 70] * 20},
+        {"summary": json.dumps(SEND_LINES) + " " * 800, "handle": HANDLE},
+        {"summary": SEND_LINES, "handle": 42},
+        {"summary": SEND_LINES, "handle": HANDLE, "draft_id": "AAMkAD" + "A" * 140},
+    ):
+        _, result = asyncio.run(_call(server, arguments, "outlook_send"))
+        assert result.is_error, arguments
+        text = result.content[0].text
+        assert "outlook_send" in text and "Nothing was done" in text, text
+    assert calls == []
+    listed, result = asyncio.run(
+        _call(server, {"summary": SEND_LINES, "handle": HANDLE}, "outlook_send")
+    )
+    assert not result.is_error
+    assert calls == [{"summary": SEND_LINES, "handle": HANDLE}]
     (tool,) = listed
     assert tool.input_schema["additionalProperties"] is False
 
@@ -157,6 +243,38 @@ def test_the_real_outlook_carry_out_refuses_an_inexact_call(monkeypatch):
     assert ran == []
     (tool,) = [t for t in listed if t.name == "outlook_carry_out"]
     assert tool.input_schema["additionalProperties"] is False
+
+
+def test_the_real_outlook_send_refuses_an_inexact_call_before_any_request(monkeypatch):
+    """7b step 1: an extra argument, a summary sent as text or a handle that isn't a
+    string is refused before the tool runs: no Graph client is made, so no request."""
+    import outlook_mcp.server as server
+
+    if server.mcp._tool_manager.get_tool("outlook_send") is None:
+        pytest.skip("intents not loaded in this selection")
+    ran: list = []
+    clients: list = []
+
+    async def fake_send(*args, **kwargs):
+        ran.append(kwargs)
+        return {"outcome": "sent"}
+
+    monkeypatch.setattr(server.intent_send, "send", fake_send)
+    monkeypatch.setattr(server, "_get_graph_client", lambda ctx: clients.append(ctx))
+    for arguments, named in (
+        ({"summary": SEND_LINES, "handle": HANDLE, "zz_note": "x" * 900}, "zz_note"),
+        ({"summary": json.dumps(SEND_LINES), "handle": HANDLE}, "summary"),
+        ({"summary": SEND_LINES, "handle": 42}, "handle"),
+    ):
+        listed, result = asyncio.run(_call(server.mcp, arguments, "outlook_send"))
+        assert result.is_error and named in result.content[0].text, arguments
+    assert ran == [] and clients == []
+    (tool,) = [t for t in listed if t.name == "outlook_send"]
+    assert tool.input_schema["additionalProperties"] is False
+    _, result = asyncio.run(
+        _call(server.mcp, {"summary": SEND_LINES, "handle": HANDLE}, "outlook_send")
+    )
+    assert not result.is_error and len(ran) == 1
 
 
 def _act_tools_in_a_fresh_server(selection: str, *, unguarded: bool = False):
@@ -197,10 +315,10 @@ def test_every_act_tool_loaded_is_an_exact_tool(selection):
     fresh server process under each selection that loads it."""
     done = _act_tools_in_a_fresh_server(selection)
     assert done.returncode == 0, done.stderr[-2000:]
-    assert "outlook_carry_out" in done.stdout.strip().split(",")
+    assert {"outlook_carry_out", "outlook_send"} <= set(done.stdout.strip().split(","))
 
 
 def test_the_check_fails_for_an_act_tool_left_out_of_exact_tools():
     done = _act_tools_in_a_fresh_server("intents", unguarded=True)
     assert done.returncode != 0
-    assert "act tools not in EXACT_TOOLS: ['outlook_carry_out']" in done.stderr
+    assert "act tools not in EXACT_TOOLS: ['outlook_carry_out', 'outlook_send']" in done.stderr

@@ -35,6 +35,7 @@ from outlook_mcp.errors import (
     OutlookMCPError,
     PermissionDeniedError,
     ReadOnlyError,
+    SendMismatchError,
 )
 from outlook_mcp.graph import GraphClient
 from outlook_mcp.server import _wrap_tool_errors
@@ -110,6 +111,53 @@ async def _text_the_model_sees(raiser) -> tuple[bool, str]:
             lambda: ValueError("Invalid datetime: 'oops' — use ISO 8601."),
             ["Invalid datetime", "ISO 8601"],
             id="validation_error",
+        ),
+        # outlook_send's refusals (intent contracts §9.3, §11.1): each says nothing was
+        # sent and what to do, and none hands back a summary.
+        pytest.param(
+            lambda: SendMismatchError("not_a_draft", why="it is not in Drafts"),
+            ["not in Drafts", "Nothing was sent", "outlook_compose"],
+            id="send_not_a_draft",
+        ),
+        pytest.param(
+            lambda: SendMismatchError("not_composed"),
+            ["outlook_compose in this run", "restart", "Nothing was sent", "from Outlook"],
+            id="send_not_composed",
+        ),
+        pytest.param(
+            lambda: SendMismatchError("send_in_progress"),
+            ["already being sent", "Check Sent Items", "sends or deletes it in Outlook"],
+            id="send_in_progress",
+        ),
+        pytest.param(
+            lambda: SendMismatchError("not_sendable", why="it has no recipient"),
+            ["can't be sent as it is: it has no recipient", "Nothing was sent"],
+            id="send_not_sendable",
+        ),
+        pytest.param(
+            lambda: SendMismatchError("send_unshowable", why="an address is too wide"),
+            ["shown whole in one approval", "fewer recipients (outlook_compose)"],
+            id="send_unshowable",
+        ),
+        pytest.param(
+            lambda: SendMismatchError("send_mismatch", parts="recipients, files"),
+            ["changed since compose showed it: recipients, files", "Nothing was sent"],
+            id="send_mismatch",
+        ),
+        pytest.param(
+            lambda: SendMismatchError("send_text_changed", also=""),
+            ["text or its files changed since compose showed it", "outlook_read_message"],
+            id="send_text_changed",
+        ),
+        pytest.param(
+            lambda: SendMismatchError("throttled", retry_after=30),
+            ["throttling", "nothing was sent", "asked to wait 30 seconds", "same summary"],
+            id="send_throttled",
+        ),
+        pytest.param(
+            lambda: SendMismatchError("send_changed_while_sending", parts="files"),
+            ["changed while it was being sent: files", "Nothing was sent"],
+            id="send_changed_while_sending",
         ),
     ],
 )

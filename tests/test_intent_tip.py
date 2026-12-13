@@ -132,11 +132,20 @@ def test_tips_are_on_for_a_classic_install():
 
 def test_a_send_names_compose_only_once_there_is_a_send_to_go_with_it():
     """compose drafts and never sends (7a). A tip on a classic send, reply or forward
-    naming it would claim it does that job; those wait until `outlook_send` exists."""
+    naming it would claim it does that job, so those waited for `outlook_send` (7b step
+    1), and are on now it exists, saying what the pair does."""
+    assert toolsets.TOOL_GROUPS["outlook_send"] == toolsets.INTENTS
     for tool in ("outlook_send_message", "outlook_reply", "outlook_forward"):
         assert toolsets.TIP_MAP[tool] == "outlook_compose"
         assert toolsets.TIP_WAITS_FOR[tool] == ("outlook_send",)
-        assert toolsets.tip_for(tool, _classic_loaded()) is None, tool
+        tip = toolsets.tip_for(tool, _classic_loaded())
+        assert tip is not None and "(outlook_compose)" in tip, tool
+        assert "send it once approved" in tip and "fewer calls" not in tip, tool
+    # Without outlook_send they would wait again.
+    lacking = {k: v for k, v in toolsets.TOOL_GROUPS.items() if k != "outlook_send"}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(toolsets, "TOOL_GROUPS", lacking)
+        assert toolsets.tip_for("outlook_send_message", _classic_loaded()) is None
     # A draft is compose's job already.
     assert "(outlook_compose)" in toolsets.tip_for("outlook_create_draft", _classic_loaded())
 
@@ -146,6 +155,10 @@ def test_a_send_names_compose_only_once_there_is_a_send_to_go_with_it():
 # save_contact can't change addresses or categories, compose has no HTML, importance
 # or files. Each says what its newer tool does instead.
 SAYS = {
+    # A send through the intent tools is two calls, compose then outlook_send (7b step 1).
+    "outlook_send_message": "can draft mail by name and send it once approved",
+    "outlook_reply": "can draft a reply and send it once approved",
+    "outlook_forward": "can draft a forward and send it once approved",
     "outlook_flag_message": "can flag mail to follow up by a date",
     "outlook_create_draft": "can write drafts to people by name",
     "outlook_create_task": "can add up to ten tasks in one call",

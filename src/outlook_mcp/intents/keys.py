@@ -1,7 +1,7 @@
 """The process key: HMAC-SHA256 under 32 random bytes that live only in this process.
 
-Two things are sealed with it, each under its own context string so one seal can
-never stand in for the other:
+Three things are sealed with it, each under its own context string so one seal can
+never stand in for another:
 
 - **Receipts** (contracts §6.1, as decided for step 7a). A receipt goes out to the
   agent and comes back to ``outlook_undo``; only one whose seal verifies is planned
@@ -10,6 +10,9 @@ never stand in for the other:
   (``receipt_unverified``) and has to be reversed by hand.
 - **Stored plans** (``store.py``). A tripwire against the server's own bugs, not a
   boundary: code in this process that can write the store can use this key too.
+- **Drafts ``outlook_compose`` writes** (``draft_summary.py``): the mark that lets
+  ``outlook_send`` send only a draft this run made. A restart draws a new key, so a
+  draft made before it is refused (``not_composed``), as a receipt is.
 
 The key never leaves this object: no attribute prints it, it can't be pickled or
 copied, nothing logs it, and it is never part of an exception. A forked child draws
@@ -27,6 +30,10 @@ from typing import Any
 
 PLAN_SEAL = b"outlook-mcp plan seal v1\x00"
 RECEIPT_SEAL = b"outlook-mcp receipt seal v1\x00"
+# The mark `outlook_compose` leaves on each draft it writes, over the sign-in and the
+# draft's id, so `outlook_send` sends only a draft this run of the server made
+# (contracts §9.3, §12.12): a provenance mark, not a secret.
+COMPOSE_SEAL = b"outlook-mcp compose seal v1\x00"
 
 
 class ProcessKey:

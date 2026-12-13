@@ -124,3 +124,13 @@ def test_walker_catches_a_planted_phantom_field(tmp_path):
         assert bad == ["sensitivity"]
     finally:
         phantom.unlink()
+
+
+def test_the_scan_reads_outlook_send_and_its_summary():
+    """7b step 1: `outlook_send` and the summary it shares with compose are scanned. They
+    build no SDK model (their writes are raw JSON through `IntentGraph.write`, held on
+    the wire by `test_write_payloads_reach_the_wire.py::TestIntentSendWrites`), so the
+    scan finds nothing to check there today, and holds the first one that does."""
+    scanned = set(SRC_INTENTS.glob("*.py"))
+    for name in ("send.py", "draft_summary.py", "compose.py"):
+        assert SRC_INTENTS / name in scanned, name

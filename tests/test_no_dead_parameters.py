@@ -109,3 +109,12 @@ def test_allowlist_entries_still_exist():
 
 def test_every_allowlist_entry_is_justified():
     assert ALLOWED == set(_REASONS), "Every ALLOWED entry needs a reason in _REASONS"
+
+
+def test_outlook_send_and_its_summary_read_every_parameter():
+    """7b step 1, named so a move out of the scanned tree is noticed: every parameter
+    of `outlook_send`, the shared summary and compose (its `send_at` included) is read."""
+    for name in ("send.py", "draft_summary.py", "compose.py"):
+        path = SRC / "intents" / name
+        assert path.is_file(), name
+        assert _unread_parameters(path) == [], name

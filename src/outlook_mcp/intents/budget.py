@@ -56,6 +56,11 @@ CEILINGS = {
     "outlook_capture_task": 30,
     "outlook_follow_up": 6,
     "outlook_save_contact": 10,
+    # send (§9.3): 3 reads and the sent table's first page in one batch, its other two
+    # pages, Q7 for 5, the mark's PATCH, the read again (2), the send and a PATCH taking
+    # the mark off: 16 at most, and 17 leaves one for a sent table read again without
+    # the eventMessage cast (P-SI1).
+    "outlook_send": 17,
 }
 
 # Units on the limiter: one request, an unordered `$batch` (all four slots), or a

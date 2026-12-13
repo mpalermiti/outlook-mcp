@@ -5,16 +5,23 @@ get mail from it. Those decisions only run for real inside the live tiers, which
 CI never selects, so a guard that quietly stopped refusing would not fail anything
 until it was needed. They are pinned here instead, with nothing live involved:
 the addresses below are made up (example.com/example.org), and the Graph client
-is the real SDK over a transport that is a function.
+is the one the live tiers build (``GraphClient``), with only its last transport faked.
 """
 
 from __future__ import annotations
 
 import json
+import re
+from urllib.parse import urlsplit
 
+import httpx
 import pytest
+from azure.core.credentials import AccessToken
+from kiota_abstractions.api_error import APIError
 
 from outlook_mcp.config import Config
+from outlook_mcp.graph import GraphClient
+from outlook_mcp.intents import ids
 from outlook_mcp.tools.calendar_write import create_event, delete_event
 from outlook_mcp.tools.mail_write import send_message
 from tests.live_guard import (
@@ -31,13 +38,16 @@ from tests.live_guard import (
     SendRefused,
     WriteRefused,
     account_refusal,
+    attendees_url,
+    batched_event_write,
     classify,
+    draft_recipients_url,
+    draft_send_target,
     guarding,
     identity_of,
     refusal,
     settings_from,
 )
-from tests.test_batch import _graph_client_over
 
 MAIN = "main-test@example.com"
 PAIR = "pair-test@example.com"
@@ -299,6 +309,85 @@ def test_the_send_tier_changes_only_events_it_made():
     assert guard.log == ["a meeting cancellation"]
 
 
+# Review of e4a754f (r6), observation 1: a change inside a `$batch` gets no attendees look,
+# so an event write there could mail a meeting's attendees unseen. Nothing batches one
+# today; both writing tiers refuse it outright, even on an event the run created.
+_BATCHED_EVENT_WRITES = [
+    {"method": "PATCH", "url": "/me/events/e1", "body": {"subject": "moved"}},
+    {"method": "DELETE", "url": "/me/events/e1"},
+    {"method": "DELETE", "url": "me/events('e1')"},
+    {"method": "POST", "url": "/me/events/e1/cancel", "body": {"comment": "x"}},
+    {"method": "POST", "url": "/me/events/e1/forward", "body": {"toRecipients": _who(PAIR)}},
+    {"method": "POST", "url": "/me/events/e1/dismissReminder"},
+    {"method": "POST", "url": "/me/events/e1/attachments", "body": {"name": "a.txt"}},
+    {"method": "PATCH", "url": "/me/calendars/c1/events/e1", "body": {"subject": "moved"}},
+    {"method": "POST", "url": "/me/events", "body": {"subject": "no attendees"}},
+    # Review of 5cb439b (r7), N2: calendarView, the keys in another case, an absolute URL.
+    {"method": "PATCH", "url": "/me/calendarView/e1", "body": {"subject": "moved"}},
+    {"Method": "DELETE", "URL": "/me/events/e1"},
+    {"method": "delete", "url": f"{GRAPH}/me/events/e1"},
+    # N1: an encoded slash or a backslash no longer hides the segment.
+    {"method": "DELETE", "url": "/me%2Fevents%2Fe1"},
+    {"method": "DELETE", "url": "/me\\events\\e1"},
+    {"method": "DELETE", "url": "/me/ev%65nts/e1"},
+]
+
+
+def _batch_with(write: dict) -> dict:
+    return {
+        "requests": [{"id": "1", "method": "GET", "url": "/me/messages/m1"}, {"id": "2", **write}]
+    }
+
+
+def _write_id(write: dict) -> str:
+    folded = {key.lower(): value for key, value in write.items()}
+    return f"{folded['method']} {folded['url'].removeprefix(GRAPH)}"
+
+
+@pytest.mark.parametrize("write", _BATCHED_EVENT_WRITES, ids=_write_id)
+def test_a_batch_that_writes_an_event_is_refused_in_both_writing_tiers(write):
+    batch = _batch_with(write)
+    with pytest.raises(SendRefused, match="changes an event inside a \\$batch"):
+        NeverSends(tier="live_write").before("POST", f"{GRAPH}/$batch", batch)
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.created("e1", ())  # even one the run made: a batch is never looked inside
+    guard.reserve(1)
+    with pytest.raises(SendRefused, match="changes an event inside a \\$batch"):
+        guard.before("POST", f"{GRAPH}/$batch", batch)
+    assert guard.used == 0 and guard.reserved == 1
+
+
+def test_the_event_check_alone_reads_a_sub_request_without_a_method_as_a_write():
+    """N2: the guards refuse such a batch as unreadable first; the event check holds on
+    its own too, so neither rests on the other."""
+    for sub in ({"url": "/me/events/e1"}, {"method": None, "url": "/me/events/e1"}):
+        assert batched_event_write("POST", f"{GRAPH}/$batch", {"requests": [sub]})
+
+
+def test_a_batch_that_reads_events_or_writes_mail_is_not_an_event_write():
+    reads = {
+        "requests": [
+            {"id": "1", "method": "GET", "url": "/me/events/e1?$select=attendees"},
+            {"id": "2", "method": "GET", "url": "/me/calendarView?startDateTime=x"},
+        ]
+    }
+    NeverSends(tier="live_write").before("POST", f"{GRAPH}/$batch", reads)
+    SendGuard(pair=PAIR, budget=1).before("POST", f"{GRAPH}/$batch", reads)
+    moves = {"requests": [{"id": "1", "method": "PATCH", "url": "/me/messages/m1", "body": {}}]}
+    NeverSends(tier="live_write").before("POST", f"{GRAPH}/$batch", moves)
+
+
+@pytest.mark.parametrize("tier", ["live_write", "live_send"])
+async def test_a_batched_event_write_never_leaves(tier):
+    graph = _Recorder(events={"e1": ()})
+    guard = NeverSends(tier=tier) if tier == "live_write" else SendGuard(pair=PAIR, budget=1)
+    batch = _batch_with({"method": "DELETE", "url": "/me/events/e1"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(graph)) as client:
+        with guarding(guard), pytest.raises(SendRefused, match="inside a \\$batch"):
+            await client.post(f"{GRAPH}/$batch", json=batch)
+    assert graph.seen == []
+
+
 # ── More that sends: qualified names, rules, automatic replies, sharing ───
 
 
@@ -379,42 +468,115 @@ def test_the_read_only_tiers_send_nothing_but_reads():
 # ── Through `guarding`: the real tools, the real SDK, and raw calls ───────
 
 
-class _Recorder:
+def _as_graph_reads(path: str) -> str:
+    """``path`` as Graph reads it. The live tiers' SDK client sends `/v1.0//me/…` (its
+    base URL ends in a slash and its template adds one), and Graph answers that as
+    `/v1.0/me/…`: every classic tool's request goes out so. Only the slashes right after
+    the version: nowhere else has Graph been seen to forgive one (review of 5cb439b, N3)."""
+    return re.sub(r"^(/(?:v1\.0|beta))/+", r"\1/", path)
+
+
+def test_the_fakes_forgive_only_the_slashes_graph_was_seen_to_forgive():
+    assert _as_graph_reads("/v1.0//me/messages/d1") == "/v1.0/me/messages/d1"
+    assert _as_graph_reads("/v1.0///me/events/e1") == "/v1.0/me/events/e1"
+    assert _as_graph_reads("/v1.0/me/messages//d1") == "/v1.0/me/messages//d1"
+    assert _as_graph_reads("//v1.0/me/messages/d1") == "//v1.0/me/messages/d1"
+
+
+def _to_me(request) -> bool:
+    """Whether a request names the signed-in mailbox as Graph receives it: `/me`.
+
+    The SDK writes `/me` as `/users/me-token-to-replace` and puts `/me` back only in
+    its own middleware, which a request the guard builds itself skips (live 7b step 1,
+    P-S2). Graph has no user by that name."""
+    return _as_graph_reads(request.url.path).startswith("/v1.0/me/")
+
+
+def _no_such_user():
+    return httpx.Response(404, json={"error": {"code": "ErrorInvalidUser"}})
+
+
+class _Fake:
+    """What reached a fake Graph: ``seen`` as Graph reads each path, and ``wire`` exactly
+    as it arrived (method, decoded path, ``Prefer``), for the guard's own looks."""
+
+    def __init__(self) -> None:
+        self.seen: list[tuple[str, str]] = []
+        self.wire: list[tuple[str, str, str | None]] = []
+
+    def record(self, request) -> None:
+        self.seen.append((request.method, _as_graph_reads(request.url.path)))
+        self.wire.append((request.method, request.url.path, request.headers.get("Prefer")))
+
+
+class _Credential:
+    def get_token(self, *args, **kwargs):
+        return AccessToken("not-a-real-token", 9_999_999_999)
+
+
+def _built_as_live(handler, monkeypatch, *, immutable_ids: bool):
+    """The SDK client exactly as the live tiers build it: ``GraphClient`` over a credential
+    (conftest's ``send_graph_client``), with the immutable-id switch as the tier sets it
+    (on in ``test_live_intent_send.client``, so through ``ids.sdk_client()``). Only the
+    last transport, httpx's own, is faked: every hook and middleware a live run has, runs,
+    and ``guarding`` sees what it sees live, `/v1.0//users/me-token-to-replace/…`."""
+    monkeypatch.setattr(ids, "IMMUTABLE_IDS", immutable_ids)
+
+    async def wire(transport, request):
+        await request.aread()
+        return handler(request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", wire)
+    return GraphClient(_Credential()).sdk_client
+
+
+@pytest.fixture(params=["classic", "immutable ids"])
+def live_sdk(request, monkeypatch):
+    """Builds an SDK client both ways a live tier does: a classic process's, and one
+    with the intent tools' immutable-id switch on."""
+    immutable = request.param == "immutable ids"
+    return lambda handler: _built_as_live(handler, monkeypatch, immutable_ids=immutable)
+
+
+class _Recorder(_Fake):
     """A Graph endpoint that records what reached it and answers like Graph.
 
     ``events`` holds the attendees of events that already exist, for the
-    guard's look before it lets a change through.
+    guard's look before it lets a change through. Any read or change of an event it
+    does not hold is answered 404 ``ErrorItemNotFound``, as Graph answers one.
     """
 
     def __init__(self, events: dict | None = None) -> None:
-        self.seen: list[tuple[str, str]] = []
+        super().__init__()
         self.events = events or {}
 
     def __call__(self, request):
-        import httpx
-
-        self.seen.append((request.method, request.url.path))
+        self.record(request)
+        if not _to_me(request):
+            return _no_such_user()
         if request.method == "POST" and request.url.path.endswith("/events"):
             sent = json.loads(request.content)
+            self.events["meeting-1"] = ()  # it exists now: a change to it is answered
             return httpx.Response(201, json={"id": "meeting-1", "subject": sent.get("subject")})
-        if request.method == "GET" and "/events/" in request.url.path:
+        if "/events/" in request.url.path:
             event_id = request.url.path.rsplit("/", 1)[-1]
             if event_id not in self.events:
                 return httpx.Response(404, json={"error": {"code": "ErrorItemNotFound"}})
-            if self.events[event_id] is None:
+            if request.method == "GET" and self.events[event_id] is None:
                 return httpx.Response(503, json={"error": {"code": "ServiceUnavailable"}})
-            return httpx.Response(200, json={"attendees": _who(*self.events[event_id])})
+            if request.method == "GET":
+                return httpx.Response(200, json={"attendees": _who(*self.events[event_id])})
         return httpx.Response(202 if request.method == "POST" else 204)
 
 
 _CONFIG = Config(timezone="UTC")
 
 
-async def test_the_send_tool_cannot_reach_a_stranger():
+async def test_the_send_tool_cannot_reach_a_stranger(live_sdk):
     guard = SendGuard(pair=PAIR, budget=1)
     guard.reserve(1)
     graph = _Recorder()
-    sdk = _graph_client_over(graph)
+    sdk = live_sdk(graph)
     with guarding(guard):
         with pytest.raises(SendRefused):
             await send_message(sdk, to=[PAIR], cc=[STRANGER], subject="s", body="b", config=_CONFIG)
@@ -424,10 +586,10 @@ async def test_the_send_tool_cannot_reach_a_stranger():
     assert graph.seen == [("POST", "/v1.0/me/sendMail")] and guard.used == 1
 
 
-async def test_an_invitation_and_its_cancellation_are_both_counted():
+async def test_an_invitation_and_its_cancellation_are_both_counted(live_sdk):
     guard = SendGuard(pair=PAIR, budget=2)
     guard.reserve(2)
-    sdk = _graph_client_over(_Recorder())
+    sdk = live_sdk(_Recorder())
     with guarding(guard):
         created = await create_event(
             sdk,
@@ -444,10 +606,10 @@ async def test_an_invitation_and_its_cancellation_are_both_counted():
     assert guard.used == 2
 
 
-async def test_an_invitation_beyond_the_budget_never_leaves():
+async def test_an_invitation_beyond_the_budget_never_leaves(live_sdk):
     guard = SendGuard(pair=PAIR, budget=0)
     graph = _Recorder()
-    sdk = _graph_client_over(graph)
+    sdk = live_sdk(graph)
     with guarding(guard), pytest.raises(SendRefused):
         await create_event(
             sdk,
@@ -461,12 +623,12 @@ async def test_an_invitation_beyond_the_budget_never_leaves():
     assert graph.seen == []
 
 
-async def test_the_send_tier_changes_no_event_it_did_not_create():
+async def test_the_send_tier_changes_no_event_it_did_not_create(live_sdk):
     guard = SendGuard(pair=PAIR, budget=1)
     guard.reserve(1)
     graph = _Recorder()
     with guarding(guard), pytest.raises(SendRefused, match="only events it created"):
-        await _graph_client_over(graph).me.events.by_event_id("foreign").patch(_subject("x"))
+        await live_sdk(graph).me.events.by_event_id("foreign").patch(_subject("x"))
     assert graph.seen == []
 
 
@@ -476,19 +638,19 @@ def _subject(text):
     return Event(subject=text)
 
 
-async def test_the_write_tier_sends_nothing_through_the_sdk():
+async def test_the_write_tier_sends_nothing_through_the_sdk(live_sdk):
     graph = _Recorder()
-    sdk = _graph_client_over(graph)
+    sdk = live_sdk(graph)
     with guarding(NeverSends(tier="live_write")), pytest.raises(SendRefused):
         await send_message(sdk, to=[PAIR], subject="s", body="b", config=_CONFIG)
     assert graph.seen == []
 
 
-async def test_the_write_tier_may_not_change_an_existing_meeting():
+async def test_the_write_tier_may_not_change_an_existing_meeting(live_sdk):
     """An event the run did not create may be someone's meeting: its attendees are
     read first, and a change that would mail them is refused."""
     graph = _Recorder(events={"meeting": (STRANGER,), "plain": (), "flaky": None})
-    sdk = _graph_client_over(graph)
+    sdk = live_sdk(graph)
     with guarding(NeverSends(tier="live_write")) as guard:
         with pytest.raises(SendRefused, match="a meeting update"):
             await sdk.me.events.by_event_id("meeting").patch(_subject("moved"))
@@ -497,7 +659,10 @@ async def test_the_write_tier_may_not_change_an_existing_meeting():
         with pytest.raises(SendRefused, match="could not read the attendees"):
             await delete_event(sdk, "flaky", config=_CONFIG)
         await sdk.me.events.by_event_id("plain").patch(_subject("fine"))
-        await delete_event(sdk, "gone", config=_CONFIG)  # 404 on the look: no one to tell
+        # Graph says the item is gone (404 ErrorItemNotFound): no one to tell, so the
+        # delete goes, and Graph refuses it.
+        with pytest.raises(APIError):
+            await delete_event(sdk, "gone", config=_CONFIG)
 
         created = await create_event(
             sdk,
@@ -510,8 +675,14 @@ async def test_the_write_tier_may_not_change_an_existing_meeting():
         await delete_event(sdk, created["event_id"], config=_CONFIG)  # its own: no look
     assert ("PATCH", "/v1.0/me/events/meeting") not in graph.seen
     assert ("DELETE", "/v1.0/me/events/meeting") not in graph.seen
+    assert ("DELETE", "/v1.0/me/events/gone") in graph.seen
     assert created["event_id"] in guard.known
     assert graph.seen.count(("GET", "/v1.0/me/events/meeting-1")) == 0
+    # Each look as it reached the wire: at /me, one slash, whatever the SDK wrote.
+    looks = [path for method, path, _ in graph.wire if method == "GET"]
+    assert looks == [
+        f"/v1.0/me/events/{e}" for e in ("meeting", "meeting", "flaky", "plain", "gone")
+    ]
 
 
 async def test_a_raw_async_httpx_call_is_held_too():
@@ -586,3 +757,639 @@ def test_the_read_only_tiers_admit_the_one_post_that_changes_nothing():
             guard.before("POST", url, body)
     with pytest.raises(WriteRefused, match="live is read-only"):
         guard.before("PATCH", f"{GRAPH}/me/translateExchangeIds", body)
+
+
+# ── A draft's send (outlook_send, 7b step 1) ──────────────────────────────
+#
+# `POST …/messages/{id}/send` names no one: the draft holds who gets it. The send tier
+# reads the draft's recipients and Reply-To just before, and holds them to the pair
+# rule; the other tiers refuse it without reading.
+
+
+class _Drafts(_Fake):
+    """A Graph endpoint holding drafts: a GET answers who each would mail."""
+
+    def __init__(self, drafts: dict) -> None:
+        super().__init__()
+        self.drafts = drafts
+
+    def __call__(self, request):
+        self.record(request)
+        if not _to_me(request):
+            return _no_such_user()
+        draft_id = request.url.path.split("/messages/", 1)[-1].split("/", 1)[0]
+        if request.method == "GET":
+            people = self.drafts.get(draft_id)
+            if people is None:
+                return httpx.Response(503, json={"error": {"code": "ServiceUnavailable"}})
+            assert "toRecipients" in request.url.params["$select"]
+            return httpx.Response(200, json=people)
+        return httpx.Response(202)
+
+
+def _people(to=(), cc=(), bcc=(), reply_to=()):
+    return {
+        "toRecipients": _who(*to),
+        "ccRecipients": _who(*cc),
+        "bccRecipients": _who(*bcc),
+        "replyTo": _who(*reply_to),
+    }
+
+
+@pytest.mark.parametrize(
+    ("url", "found"),
+    [
+        (f"{GRAPH}/me/messages/d1/send", "d1"),
+        (f"{GRAPH}/users/u1/messages/d1/send", "d1"),
+        (f"{GRAPH}/me/messages('d1')/microsoft.graph.send", "d1"),
+        (f"{GRAPH}/me/messages/d1/reply", None),
+        (f"{GRAPH}/me/sendMail", None),
+        (f"{GRAPH}/me/events/e1/send", None),
+    ],
+)
+def test_a_drafts_send_is_known_by_its_path(url, found):
+    assert draft_send_target("POST", url) == found
+    assert draft_send_target("GET", url) is None
+
+
+_PLACEHOLDER = "/users/me-token-to-replace"
+
+
+@pytest.mark.parametrize(
+    ("url", "look"),
+    [
+        (f"{GRAPH}{_PLACEHOLDER}/messages/d1/send", "/v1.0/me/messages/d1"),
+        # The live tiers' client writes two slashes before it (P-S2 run 2, 12-11).
+        (f"{GRAPH}/{_PLACEHOLDER}/messages/d1/send", "/v1.0/me/messages/d1"),
+        (f"{GRAPH}//{_PLACEHOLDER}/messages/d1/send", "/v1.0/me/messages/d1"),
+        (
+            f"https://graph.microsoft.com/beta/{_PLACEHOLDER}/messages/d1/send",
+            "/beta/me/messages/d1",
+        ),
+        (f"{GRAPH}/me/messages/d1/send", "/v1.0/me/messages/d1"),
+        (f"{GRAPH}//me/messages/d1/send", "/v1.0/me/messages/d1"),
+        # Not where the SDK writes it: kept, so Graph refuses the look (review, N1).
+        (
+            f"{GRAPH}{_PLACEHOLDER}-x/mailFolders{_PLACEHOLDER}/messages/d1/send",
+            f"/v1.0{_PLACEHOLDER}-x/mailFolders{_PLACEHOLDER}/messages/d1",
+        ),
+        (
+            f"{GRAPH}//mailFolders/{_PLACEHOLDER}/messages/d1/send",
+            f"/v1.0/mailFolders{_PLACEHOLDER}/messages/d1",
+        ),
+    ],
+)
+def test_a_look_puts_me_back_only_where_the_sdk_writes_it(url, look):
+    assert urlsplit(draft_recipients_url(url)).path == look
+
+
+@pytest.mark.parametrize(
+    ("url", "look"),
+    [
+        (f"{GRAPH}{_PLACEHOLDER}/events/e1", "/v1.0/me/events/e1"),
+        (f"{GRAPH}/{_PLACEHOLDER}/events/e1", "/v1.0/me/events/e1"),
+        (
+            f"{GRAPH}//{_PLACEHOLDER}/calendars/c1/events/e1/cancel",
+            "/v1.0/me/calendars/c1/events/e1",
+        ),
+        (f"{GRAPH}//me/events/e1", "/v1.0/me/events/e1"),
+        (
+            f"{GRAPH}//mailFolders/{_PLACEHOLDER}/events/e1",
+            f"/v1.0/mailFolders{_PLACEHOLDER}/events/e1",
+        ),
+    ],
+)
+def test_an_attendees_look_puts_me_back_only_where_the_sdk_writes_it(url, look):
+    assert urlsplit(attendees_url(url, "e1")).path == look
+
+
+def test_a_drafts_send_is_to_the_people_read_from_it():
+    sent = classify("POST", f"{GRAPH}/me/messages/d1/send", None, drafts={"d1": (PAIR,)})
+    assert sent.what == "send a draft" and sent.recipients == (PAIR,)
+    # Another draft's recipients say nothing about this one.
+    unread = classify("POST", f"{GRAPH}/me/messages/d2/send", None, drafts={"d1": (PAIR,)})
+    assert unread.recipients is None
+
+
+@pytest.mark.asyncio
+async def test_the_send_tier_sends_a_draft_only_to_the_pair_and_counts_it():
+    import httpx
+
+    graph = _Drafts(
+        {
+            "ok": _people(to=(PAIR,)),
+            "cc": _people(to=(PAIR,), cc=(STRANGER,)),
+            "bcc": _people(to=(PAIR,), bcc=(STRANGER,)),
+            "replies": _people(to=(PAIR,), reply_to=(STRANGER,)),
+            "nobody": _people(),
+            "flaky": None,
+        }
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(graph))
+    guard = SendGuard(pair=PAIR, budget=2)
+    guard.reserve(1)
+    with guarding(guard):
+        for refused in ("cc", "bcc", "replies", "nobody"):
+            with pytest.raises(SendRefused):
+                await client.post(f"{GRAPH}/me/messages/{refused}/send")
+        with pytest.raises(SendRefused, match="could not read the recipients"):
+            await client.post(f"{GRAPH}/me/messages/flaky/send")
+        assert guard.used == 0
+        await client.post(f"{GRAPH}/me/messages/ok/send")
+        assert guard.used == 1 and guard.log == ["send a draft"]
+        # Beyond the reservation, even to the pair.
+        with pytest.raises(SendRefused, match="did not reserve"):
+            await client.post(f"{GRAPH}/me/messages/ok/send")
+    posted = [path for method, path in graph.seen if method == "POST"]
+    assert posted == ["/v1.0/me/messages/ok/send"]
+    await client.aclose()
+
+
+def test_a_drafts_send_through_sync_httpx_is_read_and_held_too():
+    """Review of #311, N10: the sync client's look at the draft, as the async one's."""
+    import httpx
+
+    graph = _Drafts({"cc": _people(to=(PAIR,), cc=(STRANGER,)), "ok": _people(to=(PAIR,))})
+    client = httpx.Client(transport=httpx.MockTransport(graph))
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    with guarding(guard):
+        with pytest.raises(SendRefused):
+            client.post(f"{GRAPH}/me/messages/cc/send")
+        client.post(f"{GRAPH}/me/messages/ok/send")
+    assert guard.used == 1
+    assert [p for m, p in graph.seen if m == "POST"] == ["/v1.0/me/messages/ok/send"]
+    assert ("GET", "/v1.0/me/messages/cc") in graph.seen
+
+
+@pytest.mark.asyncio
+async def test_a_drafts_send_through_the_sdk_is_read_from_me(live_sdk):
+    """Live 7b step 1, P-S2: the classic `send_draft` goes through the SDK, whose URL
+    says `/users/me-token-to-replace` until its middleware rewrites it. The guard's own
+    look skips that middleware, so it must name `/me` itself, or Graph refuses the look
+    and the guard refuses every SDK send."""
+    from outlook_mcp.tools.mail_drafts import send_draft
+
+    graph = _Drafts({"ok": _people(to=(PAIR,)), "cc": _people(to=(PAIR,), cc=(STRANGER,))})
+    sdk = live_sdk(graph)
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    with guarding(guard):
+        with pytest.raises(SendRefused, match="other than the paired"):
+            await send_draft(sdk, "cc", config=_CONFIG)
+        await send_draft(sdk, "ok", config=_CONFIG)
+    assert guard.used == 1
+    looked = [p for m, p, _ in graph.wire if m == "GET"]
+    assert looked == ["/v1.0/me/messages/cc", "/v1.0/me/messages/ok"]
+    assert [p for m, p in graph.seen if m == "POST"] == ["/v1.0/me/messages/ok/send"]
+
+
+# An immutable id as Graph hands one out: URL-safe base64, so `-` and `_`, and `=` padding,
+# which the SDK writes into the path as `%3D`. Made up.
+_IMMUTABLE_ID = "AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0A_bQz3lgXEqbD2PSXcUxFgAAAgEMAAAAzZ9-_x=="
+
+
+@pytest.mark.asyncio
+async def test_a_classic_drafts_send_on_the_send_tiers_client_is_read_from_me(monkeypatch):
+    """Live P-S2 run 2 (12-11): on the client the send tier builds (immutable ids on, so
+    `ids.sdk_client()`), the SDK hands the guard `/v1.0//users/me-token-to-replace/…`. The
+    look kept the placeholder, Graph answered 404, and the guard refused both classic
+    sends. What reaches the wire is asserted here, not what the guard meant to build."""
+    from outlook_mcp.tools.mail_drafts import send_draft
+
+    graph = _Drafts({_IMMUTABLE_ID: _people(to=(PAIR,))})
+    sdk = _built_as_live(graph, monkeypatch, immutable_ids=True)
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    with guarding(guard):
+        assert await send_draft(sdk, _IMMUTABLE_ID, config=_CONFIG) == {
+            "status": "sent",
+            "draft_id": _IMMUTABLE_ID,
+        }
+    (look_method, look_path, look_prefer), (send_method, send_path, send_prefer) = graph.wire
+    assert (look_method, look_path) == ("GET", f"/v1.0/me/messages/{_IMMUTABLE_ID}")
+    assert look_prefer == ids.IMMUTABLE_ID_PREFERENCE
+    assert send_method == "POST" and send_prefer == ids.IMMUTABLE_ID_PREFERENCE
+    assert _as_graph_reads(send_path) == f"/v1.0/me/messages/{_IMMUTABLE_ID}/send"
+    assert guard.used == 1 and guard.log == ["send a draft"]
+
+
+@pytest.mark.asyncio
+async def test_an_sdk_event_change_on_the_live_client_is_read_from_me(monkeypatch):
+    """The attendees look has the same path rule: on the immutable-id client, a change
+    to someone's meeting is refused for what it would mail, and a change to an event
+    with no attendees goes, each after one look at `/me/events/{id}`."""
+    meeting, plain = f"{_IMMUTABLE_ID[:-2]}A=", _IMMUTABLE_ID
+    graph = _Recorder(events={meeting: (STRANGER,), plain: ()})
+    sdk = _built_as_live(graph, monkeypatch, immutable_ids=True)
+    with guarding(NeverSends(tier="live_write")):
+        with pytest.raises(SendRefused, match="a meeting update"):
+            await sdk.me.events.by_event_id(meeting).patch(_subject("moved"))
+        await delete_event(sdk, plain, config=_CONFIG)
+    immutable = ids.IMMUTABLE_ID_PREFERENCE
+    assert graph.wire[:2] == [
+        ("GET", f"/v1.0/me/events/{meeting}", immutable),
+        ("GET", f"/v1.0/me/events/{plain}", immutable),
+    ]
+    assert [(m, _as_graph_reads(p)) for m, p, _ in graph.wire[2:]] == [
+        ("DELETE", f"/v1.0/me/events/{plain}")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_drafts_look_asks_for_ids_as_its_send_does():
+    """The look reads the id in the send's path with the send's id preference: whether
+    Graph reads an immutable id without it is unproven (live_mailbox.Contacts.read)."""
+    import httpx
+
+    immutable = 'IdType="ImmutableId"'
+    asked = []
+
+    def graph(request):
+        if request.method == "GET":
+            asked.append(request.headers.get("Prefer"))
+            return httpx.Response(200, json=_people(to=(PAIR,)))
+        return httpx.Response(202)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(graph))
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    with guarding(guard):
+        await client.post(f"{GRAPH}/me/messages/d1/send", headers={"Prefer": immutable})
+    assert asked == [immutable] and guard.used == 1
+    await client.aclose()
+
+
+def test_a_drafts_send_through_requests_is_read_and_held_too():
+    import requests
+
+    def answer(session, request, **kwargs):
+        response = requests.Response()
+        response.status_code = 200 if request.method == "GET" else 202
+        people = _people(to=(PAIR,), bcc=(STRANGER,))
+        response._content = json.dumps(people).encode() if request.method == "GET" else b""
+        return response
+
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    patch = pytest.MonkeyPatch()
+    patch.setattr(requests.Session, "send", answer)
+    try:
+        with guarding(guard), pytest.raises(SendRefused):
+            requests.Session().post(f"{GRAPH}/me/messages/d1/send")
+    finally:
+        patch.undo()
+    assert guard.used == 0
+
+
+@pytest.mark.asyncio
+async def test_the_other_tiers_refuse_a_drafts_send_without_reading_it():
+    import httpx
+
+    graph = _Drafts({"ok": _people(to=(PAIR,))})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(graph))
+    with guarding(NeverSends(tier="live_write")), pytest.raises(SendRefused):
+        await client.post(f"{GRAPH}/me/messages/ok/send")
+    with guarding(ReadOnly(tier="live")), pytest.raises(WriteRefused):
+        await client.post(f"{GRAPH}/me/messages/ok/send")
+    assert graph.seen == []
+    await client.aclose()
+
+
+# ── What the guard's own looks trust (review of 2f665e4, S1 and S2) ───────
+#
+# A look is a request the guard builds itself, so a mistake in building it (a wrong
+# path, a wrong id form) is answered with an error, never with "no one to tell". Only
+# Graph's word that the event is gone (404 `ErrorItemNotFound`) or a read of its
+# attendees list lets a change go, and a look carries only the request's id preference.
+# Each rule is held on all three clients `guarding` patches.
+
+_CLIENTS = ("async httpx", "sync httpx", "requests")
+_EVENT = f"{GRAPH}/me/events/e1"
+_ITEM_NOT_FOUND = (404, {"error": {"code": "ErrorItemNotFound"}})
+
+
+class _Looks:
+    """A Graph endpoint that answers the guard's look with ``look`` and the request
+    itself with ``write``, each a status and a JSON body (raw bytes, or None for none).
+    Records the method, path and ``Prefer`` of what reached it."""
+
+    def __init__(self, look, write=(204, None)) -> None:
+        self.look, self.write = look, write
+        self.seen: list[tuple[str, str, str | None]] = []
+
+    def answer(self, method: str, path: str, prefer: str | None) -> tuple[int, bytes]:
+        self.seen.append((method, path, prefer))
+        status, content = self.look if method == "GET" else self.write
+        if content is None:
+            return status, b""
+        return status, content if isinstance(content, bytes) else json.dumps(content).encode()
+
+    @property
+    def methods(self) -> list[str]:
+        return [method for method, _, _ in self.seen]
+
+
+async def _through(
+    client: str, graph: _Looks, guard, method: str, url: str, prefer=None, content=None
+):
+    """``method url`` sent through one kind of client while ``guard`` holds it, with
+    ``content`` (bytes) as its body when given."""
+    import requests
+
+    headers = {"Prefer": prefer} if prefer else None
+    if client == "requests":
+
+        def answer(session, request, **kwargs):
+            path = urlsplit(request.url).path
+            status, content = graph.answer(request.method, path, request.headers.get("Prefer"))
+            response = requests.Response()
+            response.status_code, response._content = status, content
+            return response
+
+        patch = pytest.MonkeyPatch()
+        patch.setattr(requests.Session, "send", answer)
+        try:
+            with guarding(guard):
+                requests.Session().request(method, url, headers=headers, data=content)
+        finally:
+            patch.undo()
+        return
+
+    def handler(request):
+        prefer = request.headers.get("Prefer")
+        status, content = graph.answer(request.method, request.url.path, prefer)
+        return httpx.Response(status, content=content)
+
+    transport = httpx.MockTransport(handler)
+    with guarding(guard):
+        if client == "sync httpx":
+            with httpx.Client(transport=transport) as sync_client:
+                sync_client.request(method, url, headers=headers, content=content)
+        else:
+            async with httpx.AsyncClient(transport=transport) as async_client:
+                await async_client.request(method, url, headers=headers, content=content)
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize(
+    "look",
+    [
+        (404, {"error": {"code": "ErrorInvalidUser"}}),
+        (404, {"error": {"code": "ResourceNotFound"}}),
+        (404, b"<html>Not Found</html>"),
+        (404, None),
+    ],
+    ids=["no-such-user", "no-such-route", "not-json", "no-body"],
+)
+async def test_only_graphs_item_not_found_says_an_event_is_gone(client, look):
+    """S1: a 404 for any other reason is a look that went wrong (live 7b step 1 found one:
+    the SDK's placeholder for /me), not an event with no one to tell."""
+    graph = _Looks(look)
+    with pytest.raises(SendRefused, match="could not read the attendees"):
+        await _through(client, graph, NeverSends(tier="live_write"), "DELETE", _EVENT)
+    assert graph.methods == ["GET"]
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+async def test_a_change_to_an_event_that_is_gone_still_goes(client):
+    """Deleting an event twice, or one already removed, is not refused: Graph says the
+    item is gone, and the change then fails at Graph."""
+    graph = _Looks(_ITEM_NOT_FOUND, write=_ITEM_NOT_FOUND)
+    await _through(client, graph, NeverSends(tier="live_write"), "DELETE", _EVENT)
+    assert graph.methods == ["GET", "DELETE"]
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize("method", ["DELETE", "PATCH"])
+async def test_a_change_that_succeeds_after_the_look_said_gone_fails_loudly(client, method):
+    """S1's tripwire: the look said the event did not exist, and the change succeeded,
+    so the look read something else. What was mailed cannot be called back, but the
+    first time it happens fails the test instead of passing unseen."""
+    graph = _Looks(_ITEM_NOT_FOUND, write=(204, None))
+    with pytest.raises(SendRefused, match="said the event did not exist"):
+        await _through(client, graph, NeverSends(tier="live_write"), method, _EVENT)
+    assert graph.methods == ["GET", method]
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize(
+    "look",
+    [
+        (204, None),
+        (200, {"id": "e1"}),
+        (200, {"attendees": None}),
+        (200, b"<html></html>"),
+    ],
+    ids=["no-content", "no-attendees-key", "attendees-null", "not-json"],
+)
+async def test_a_look_that_reads_no_attendees_list_refuses(client, look):
+    """S2: `$select=attendees` always answers with the list. A 2xx without it (a minimal
+    return, say) is not "no attendees"."""
+    graph = _Looks(look)
+    with pytest.raises(SendRefused, match="could not read the attendees"):
+        await _through(client, graph, NeverSends(tier="live_write"), "DELETE", _EVENT)
+    assert graph.methods == ["GET"]
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+async def test_an_event_whose_attendees_list_is_empty_may_change(client):
+    graph = _Looks((200, {"attendees": []}))
+    await _through(client, graph, NeverSends(tier="live_write"), "DELETE", _EVENT)
+    assert graph.methods == ["GET", "DELETE"]
+
+
+_ASKED = 'IdType="ImmutableId", return=minimal, outlook.timezone="UTC"'
+
+
+def _id_preferences():
+    from outlook_mcp.intents import ids
+
+    immutable = ids.IMMUTABLE_ID_PREFERENCE
+    return [
+        (_ASKED, immutable),
+        (ids.combine_prefer("odata.maxpagesize=10"), immutable),
+        ('return=minimal, IdType="RestId"', 'IdType="RestId"'),
+        ("return=minimal", None),
+        (None, None),
+    ]
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize(("asked", "looked"), _id_preferences())
+async def test_the_attendees_look_asks_only_for_the_changes_id_form(client, asked, looked):
+    """S2: the look reads the id in the path as the request names it, and takes no other
+    preference: one like `return=minimal` could make its answer a 2xx with no body."""
+    graph = _Looks((200, {"attendees": []}))
+    guard = NeverSends(tier="live_write")
+    await _through(client, graph, guard, "DELETE", _EVENT, prefer=asked)
+    (_, _, look), (_, _, change) = graph.seen
+    assert look == looked
+    assert change == asked
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize(("asked", "looked"), _id_preferences())
+async def test_the_drafts_look_asks_only_for_the_sends_id_form(client, asked, looked):
+    graph = _Looks((200, _people(to=(PAIR,))), write=(202, None))
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    await _through(client, graph, guard, "POST", f"{GRAPH}/me/messages/d1/send", prefer=asked)
+    (_, _, look), (_, _, sent) = graph.seen
+    assert look == looked
+    assert sent == asked and guard.used == 1
+
+
+def _without(key: str) -> dict:
+    people = _people(to=(PAIR,))
+    del people[key]
+    return people
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize(
+    "look",
+    [
+        *(
+            (200, _without(key))
+            for key in ("toRecipients", "ccRecipients", "bccRecipients", "replyTo")
+        ),
+        (200, {**_people(to=(PAIR,)), "bccRecipients": None}),
+        (200, {"id": "d1"}),
+        (204, None),
+        (200, b"<html></html>"),
+    ],
+    ids=["no-to", "no-cc", "no-bcc", "no-reply-to", "bcc-null", "none", "no-content", "not-json"],
+)
+async def test_a_drafts_look_that_lacks_a_recipients_list_refuses(client, look):
+    """Review of e4a754f (r6), observation 2: live P-S2 run 2 read all four lists in the
+    draft look's 200, so one that lacks any of them is not "no one there": it refuses."""
+    graph = _Looks(look, write=(202, None))
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    with pytest.raises(SendRefused, match="could not read the recipients"):
+        await _through(client, graph, guard, "POST", f"{GRAPH}/me/messages/d1/send")
+    assert graph.methods == ["GET"] and guard.used == 0
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize("status", [203, 206])
+async def test_a_look_answered_other_than_200_refuses(client, status):
+    """Review of 5cb439b (r7), N5: Graph answers both looks, a GET of one item, with 200.
+    Any other status, a 2xx carrying the lists included, is not a read to trust."""
+    draft = _Looks((status, _people(to=(PAIR,))), write=(202, None))
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    with pytest.raises(SendRefused, match="could not read the recipients"):
+        await _through(client, draft, guard, "POST", f"{GRAPH}/me/messages/d1/send")
+    event = _Looks((status, {"attendees": []}))
+    with pytest.raises(SendRefused, match="could not read the attendees"):
+        await _through(client, event, NeverSends(tier="live_write"), "DELETE", _EVENT)
+    assert draft.methods == event.methods == ["GET"] and guard.used == 0
+
+
+# ── A `$batch` the guard cannot read (review of 5cb439b, r7, S1, N1, N4) ──
+#
+# A batch is judged by its sub-requests, so one whose body Python reads differently from
+# Graph, or not at all, could carry anything: a trailing comma or a comment Graph's
+# parser may forgive, a key written twice (Python keeps the last copy), a path whose
+# segments still encoded after one decoding, a method named twice. Every guard that
+# looks inside a batch refuses one before it leaves.
+
+_DELETE = '{"id": "1", "method": "DELETE", "url": "/me/events/e1"}'
+_READ = '{"id": "2", "method": "GET", "url": "/me/messages/m1"}'
+
+
+def _to(address: str) -> str:
+    return f'"toRecipients": [{{"emailAddress": {{"address": "{address}"}}}}]'
+
+
+_UNREADABLE_BATCHES = {
+    "trailing-comma": f'{{"requests": [{_DELETE},]}}',
+    "comment": f'{{"requests": [/* x */ {_DELETE}]}}',
+    "single-quotes": "{'requests': [" + _DELETE.replace('"', "'") + "]}",
+    "repeated-key": f'{{"requests": [{_DELETE}], "requests": [{_READ}]}}',
+    "repeated-key-other-case": f'{{"requests": [{_DELETE}], "Requests": [{_READ}]}}',
+    "repeated-method": '{"requests": [{"id": "1", "method": "DELETE", "method": "GET", '
+    '"url": "/me/events/e1"}]}',
+    # The pair last: Python would read only that copy, and Graph may read the first.
+    "repeated-recipients": '{"requests": [{"id": "1", "method": "POST", "url": "/me/sendMail", '
+    f'"body": {{"message": {{{_to(STRANGER)}, {_to(PAIR)}}}}}}}]}}',
+    "top-level-array": f"[{_DELETE}]",
+    "requests-an-object": f'{{"requests": {_DELETE}}}',
+    "no-requests": f'{{"value": [{_DELETE}]}}',
+    "no-sub-requests": '{"requests": []}',
+    "a-sub-request-not-an-object": '{"requests": ["DELETE /me/events/e1"]}',
+    "no-method": '{"requests": [{"id": "1", "url": "/me/events/e1"}]}',
+    "no-url": '{"requests": [{"id": "1", "method": "DELETE"}]}',
+    "method-not-a-string": '{"requests": [{"id": "1", "method": ["DELETE"], '
+    '"url": "/me/events/e1"}]}',
+    "method-override": '{"requests": [{"id": "1", "method": "GET", "url": "/me/events/e1", '
+    '"headers": {"X-HTTP-Method-Override": "DELETE"}}]}',
+    "encoded-twice": '{"requests": [{"id": "1", "method": "DELETE", "url": "/me/%2565vents/e1"}]}',
+    "empty": "",
+    "plain-text": "DELETE /me/events/e1",
+}
+
+
+def _tier(name: str):
+    if name == "live":
+        return ReadOnly(tier="live")
+    if name == "live_write":
+        return NeverSends(tier="live_write")
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    return guard
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize("tier", ["live", "live_write", "live_send"])
+@pytest.mark.parametrize("body", _UNREADABLE_BATCHES.values(), ids=_UNREADABLE_BATCHES.keys())
+async def test_a_batch_the_guard_cannot_read_never_leaves(client, tier, body):
+    graph = _Looks((200, {}), write=(200, {"responses": []}))
+    guard = _tier(tier)
+    if tier == "live":
+        refused = pytest.raises(WriteRefused, match="live is read-only")
+    else:
+        refused = pytest.raises(SendRefused, match="could not read this \\$batch")
+    with refused:
+        await _through(client, graph, guard, "POST", f"{GRAPH}/$batch", content=body.encode())
+    assert graph.seen == []
+    assert getattr(guard, "used", 0) == 0
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize("tier", ["live", "live_write", "live_send"])
+async def test_a_batch_written_as_json_dumps_writes_it_still_goes(client, tier):
+    """What `tools/batch.py` and the intent transport send: `json.dumps` of a dict, ids
+    quoted once. Reads pass every tier; a message move passes the writing tiers."""
+    reads = {"requests": [json.loads(_READ), {"id": "3", "method": "GET", "url": "/me/events/e1"}]}
+    moves = {
+        "requests": [
+            {"id": "1", "method": "POST", "url": "/me/messages/AAMk-a_b%3D/move", "body": {}},
+            {"id": "2", "method": "PATCH", "url": "/me/messages/AAMk-a_b%3D", "body": {}},
+        ]
+    }
+    for batch in (reads, moves) if tier != "live" else (reads,):
+        graph = _Looks((200, {}), write=(200, {"responses": []}))
+        content = json.dumps(batch).encode()
+        await _through(client, graph, _tier(tier), "POST", f"{GRAPH}/$batch", content=content)
+        assert graph.methods == ["POST"]
+
+
+# ── What the send tier writes to its log (review of 2f665e4, S3) ──────────
+
+
+def test_a_sends_answer_is_logged_without_graphs_own_words():
+    """`test_live_intent_send._answer`: Exchange's recipient errors can name the
+    recipient, so only the guard's own refusal, which names roles and never an address,
+    is logged as text. Any other error is its class, HTTP status and Graph's code."""
+    from outlook_mcp.errors import GraphAPIError
+    from tests.test_live_intent_send import _answer
+
+    assert _answer({"status": "sent"}) == "sent"
+    refusal = "Refused before it left: send a draft names no recipient."
+    assert _answer(SendRefused(f"{refusal}\nmore")) == f"SendRefused: {refusal}"
+    graph = GraphAPIError(400, "ErrorInvalidRecipients", f"Recipient {STRANGER} is invalid.")
+    assert _answer(graph) == "GraphAPIError 400 ErrorInvalidRecipients"
+    assert _answer(RuntimeError(f"no route to {STRANGER}")) == "RuntimeError"
