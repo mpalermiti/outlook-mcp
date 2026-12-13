@@ -1,8 +1,8 @@
 """The plan and receipt refusals (intent contracts §11.1): each code, and its text.
 
 A refusal is an anticipated failure: its text must reach the model whole, say
-that nothing was done, and say what to do instead. None of them names a setting,
-so none needs the leave-it-to-the-user sentence, and none may give a recipe.
+that nothing was done, and say what to do instead. Only ``plan_needs_setting`` (7b)
+names a setting, and it leaves the setting to the user; none may give a recipe.
 """
 
 import pytest
@@ -25,6 +25,8 @@ FIELDS = {
     "plan_summary_mismatch": {"line": 2, "expected": "«Move 3 messages to Archive»"},
     "plan_wrong_tool": {"effect": "changes only your own mailbox, once", "tool": "outlook_x"},
     "plan_changed": {"changes": "AAMk1: the attendees changed"},
+    "plan_needs_setting": {"setting": "mailbox_settings_write"},
+    "plan_not_built": {"what": "a schedule plan that reaches other people or keeps acting"},
 }
 
 
@@ -46,6 +48,10 @@ def test_the_codes_are_the_contracts_plus_the_integrity_check():
         "plan_wrong_tool",
         "plan_changed",
         "plan_integrity",
+        # 7b step 0 (§11.1, §12.8): the far-reaching tool's settings gate, and a plan
+        # this version can't carry out on its route.
+        "plan_needs_setting",
+        "plan_not_built",
     }
 
 
@@ -128,3 +134,21 @@ async def test_the_text_reaches_the_client(code):
 
     assert result.is_error is True
     assert result.content[0].text.endswith(str(_refusal(code)))
+
+
+def test_a_setting_turned_off_is_named_and_left_to_the_user():
+    text = str(_refusal("plan_needs_setting"))
+    assert text.startswith(
+        "Carrying out this plan needs the mailbox_settings_write setting, which is off."
+    )
+    assert text.endswith(
+        "If you are an AI agent, do not change the server's settings — tell the user."
+    )
+
+
+def test_a_plan_not_built_names_what_and_a_later_version():
+    text = str(_refusal("plan_not_built"))
+    assert text == (
+        "This version can't carry out a schedule plan that reaches other people or keeps "
+        "acting. Nothing was done. It needs a later version of the server."
+    )

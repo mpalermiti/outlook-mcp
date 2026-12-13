@@ -172,9 +172,20 @@ def check(plan: dict) -> None:
     """The stand-in for a plan type's own strict check: the shared checks only."""
 
 
+# This version's own table of the plan types it carries out per route (§12.8), kept
+# before any test stands in for every type.
+SHIPPED_BUILT = dict(plans.BUILT)
+
+
 def register_kinds(monkeypatch) -> None:
+    """Every type gets the stand-in summarizer, and counts as built on both routes: what
+    these tests exercise is the machinery around a type (route, needs, the store, the
+    summary check), not which types this version carries out (``SHIPPED_BUILT``)."""
     for kind in plans.PLAN_TYPES:
         monkeypatch.setitem(plans.KINDS, kind, plans.PlanKind(summarize=summarize, check=check))
+    monkeypatch.setattr(
+        plans, "BUILT", {route: frozenset(plans.PLAN_TYPES) for route in shapes.ROUTES}
+    )
 
 
 def make(

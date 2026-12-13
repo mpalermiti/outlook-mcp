@@ -33,8 +33,9 @@ or a ``$ref``. All of that happens before any request.
 - an **event that would email anyone**: one that now has attendees, or sits on someone
   else's calendar, decided from a live read, never from the receipt (``would_notify``).
   At carry-out an event that gained attendees since the plan refuses the whole plan;
-- a rule or a Focused Inbox override, which keeps acting (``keeps_acting``); and any kind
-  this version doesn't reverse (``not_built``). No 7a tool records either;
+- a Focused Inbox override, which keeps acting (``keeps_acting``; its receipt keeps
+  ``was`` for a later version, §12.12); and any kind this version doesn't reverse
+  (``not_built``);
 - what is gone, or already as it was;
 - after the review of #299, two of tidy's rules (``guard``):
   - **where mail goes back to** is read as tidy reads a target (``tidy.read_folder``: the
@@ -48,7 +49,16 @@ or a ``$ref``. All of that happens before any request.
     (``read_receipt``; ``tidy.asks_for_read_receipt``, so a row without the field counts
     as asking). A draft is the user's own, unsent: no receipt can go to anyone.
 
-So an undo plan is always ``mailbox``: it reaches no one and leaves nothing acting.
+**A rule tidy made** (7b step 2, §12.12) is deleted: ``delete_rule``, read live at plan
+time and again at carry-out (``GET`` of the rule; a 404 is ``gone``), and deleted only
+while it is switched on and everything but its place in the order is as the receipt's
+``snapshot`` recorded it (``inbox_rules.matches_snapshot``); otherwise it is
+``changed_since`` and left as the person has it. A rule has no etag: the read is the
+precondition (§5.11). Its delete can't be undone, and it changes what keeps acting, so
+the plan routes ``far_reaching`` and needs ``mail_rules`` and ``mailbox_settings_write``;
+the other reversals ride with it on ``outlook_carry_out_far_reaching`` (§5.2). It is
+written last, and only when no other item of the run was left unattempted (§12.8).
+Without a rule, an undo plan is ``mailbox``: it reaches no one and leaves nothing acting.
 
 **What the person reads** (``summarize``): what can't be undone first, then what goes
 to Deleted Items, then the rest, then what was left out, each within ``PROMPT_WIDTH``
@@ -71,7 +81,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from outlook_mcp.errors import GraphAPIError, PlanRefusedError
-from outlook_mcp.intents import act, budget, plans, private, receipts, shapes, tidy
+from outlook_mcp.intents import act, budget, inbox_rules, plans, private, receipts, shapes, tidy
 from outlook_mcp.intents.budget import BudgetExhausted, RequestBudget
 from outlook_mcp.intents.envelope import (
     build_envelope,
@@ -103,6 +113,21 @@ if TYPE_CHECKING:
 
 TOOL = "outlook_undo"
 UNDO_MAX = plans.TIDY_MAX_MESSAGES
+# What keeps acting, reversed: a rule's delete, an override's. A tidy run records at most
+# one, beside up to 100 message changes, so undo takes 100 changes plus that one (decided
+# in 7b step 2, fix round 1: a 100-message tidy that adds a rule left a 101-change receipt
+# undo refused, and a plan that can be carried out must be undoable).
+LASTING_REVERSALS = frozenset(
+    {("delete_rule", "rule"), ("delete_override", "override"), ("restore_override", "override")}
+)
+
+
+def _counted(reversals: list[Mapping[str, Any]]) -> tuple[int, int]:
+    """How many reversals count against ``UNDO_MAX``, and how many keep acting."""
+    lasting = sum(1 for r in reversals if (r.get("op"), r.get("kind")) in LASTING_REVERSALS)
+    return len(reversals) - lasting, lasting
+
+
 DELETED_ITEMS = receipts.DELETED_ITEMS
 # The reversals this version plans, as (op, kind): what 7a's tools record. The rest of
 # §6.2.1 is by hand (`not_built`).
@@ -118,6 +143,8 @@ BUILT = frozenset(
         ("delete_event", "event"),
         ("patch_contact", "contact"),
         ("patch_event", "event"),
+        # 7b step 2 (§12.12): a rule tidy made. An override stays by hand.
+        ("delete_rule", "rule"),
     }
 )
 _MESSAGE_OPS = frozenset(
@@ -129,7 +156,9 @@ _MESSAGE_OPS = frozenset(
         "draft_to_deleted_items",
     }
 )
-_HARD = ("delete_event", "delete_contact", "delete_task")
+# Hard deletes: last in a plan, first in its summary. A rule's comes last of all: it
+# changes what keeps acting (§12.8).
+_HARD = ("delete_event", "delete_contact", "delete_task", "delete_rule")
 # Reversals whose precondition is the version (etag) the receipt recorded.
 _VERSIONED = frozenset(
     {"draft_to_deleted_items", "delete_task", "delete_contact", "delete_event"}
@@ -151,8 +180,7 @@ BY_HAND = {
         "else's calendar. Change or cancel it by hand in Outlook."
     ),
     "keeps_acting": (
-        "Rules and Focused Inbox overrides are changed by hand in Outlook's settings in "
-        "this version."
+        "A Focused Inbox override is changed back by hand in Outlook's settings in this version."
     ),
     "not_built": "This version can't reverse this kind of change. Reverse it by hand.",
     "gone": "It no longer exists.",
@@ -234,6 +262,9 @@ def _read_request(rev: Mapping[str, Any]) -> tuple[str, dict, bool]:
         return f"/me/contacts/{_q(item_id)}", {"$select": _contact_select(rev)}, True
     if kind == "task":
         return f"/me/todo/lists/{_q(rev['parent'])}/tasks/{_q(item_id)}", {}, False
+    if kind == "rule":
+        # Not an Outlook item id: its reply never speaks for the id family (§6.3).
+        return inbox_rules.rule_path(item_id), {}, False
     fields = EVENT_SELECT.split(",") + (["body"] if "body" in _text(rev) else [])
     if (rev.get("expect") or {}).get("content"):
         # Everything the change's digest covers, for when only the etag moved (`classify`).
@@ -377,6 +408,10 @@ def classify(rev: Mapping[str, Any], live: Live, known: Mapping[str, str]) -> st
         if now == _flag_key(wanted["flag"]):
             return "already_so"
         return "proceed" if now == _flag_key(expect["flag"]) else "changed_since"
+    if op == "delete_rule":
+        # Switched on, and all but its place in the order as the receipt recorded it.
+        snapshot = expect.get("snapshot") or {}
+        return "proceed" if inbox_rules.matches_snapshot(body, snapshot) else "changed_since"
     if rev["kind"] == "event":
         if live.own is not True or attendee_addresses(body):
             return "would_notify"
@@ -494,11 +529,15 @@ def _name(rev: Mapping[str, Any], body: Mapping[str, Any]) -> dict:
 
 def _left_reason(rev: Mapping[str, Any]) -> str | None:
     """Why a reversal is left out before anything is read, or None to read it."""
-    if rev["op"] in shapes.FAR_REVERSALS or rev["kind"] in _KEEPS_ACTING:
+    built = (rev["op"], rev["kind"]) in BUILT
+    if not built and (rev["op"] in shapes.FAR_REVERSALS or rev["kind"] in _KEEPS_ACTING):
         return "keeps_acting"
-    if (rev["op"], rev["kind"]) not in BUILT or (rev["kind"] == "task" and not rev.get("parent")):
+    if not built or (rev["kind"] == "task" and not rev.get("parent")):
         return "not_built"
     if rev["op"] in _VERSIONED and not (rev.get("expect") or {}).get("etag"):
+        return "no_version"
+    if rev["op"] == "delete_rule" and not (rev.get("expect") or {}).get("snapshot"):
+        # Nothing to check the live rule against: never deleted on a guess.
         return "no_version"
     return None
 
@@ -568,11 +607,21 @@ def _one_or_many(
     return many.format(n=len(group))
 
 
+RULE_LINE = "Can't be undone: delete your rule from tidy"
+
+
 def _effect_lines(items: list[Mapping[str, Any]], folders: Mapping[str, Mapping]) -> list[str]:
     by_op: dict[str, list] = {}
     for item in items:
         by_op.setdefault(item["op"], []).append(item)
     lines: list[str] = []
+    if group := by_op.get("delete_rule"):
+        # §12.12: two lines, first. The name is the server's own ("outlook-mcp tidy
+        # <date> <plan id>"), which the read just made shows unchanged: no «…» slot,
+        # which would cut the part that tells two rules apart. A tidy run makes one rule.
+        if len(group) != 1:
+            raise ValueError("an undo plan deletes at most one rule")
+        lines += [RULE_LINE, f"Rule: {group[0]['expect']['snapshot']['name']}"]
     cant = "Can't be undone: delete "
     if group := by_op.get("delete_event"):
         lines.append(
@@ -646,6 +695,13 @@ TOO_MANY_KINDS = (
     "This receipt holds more kinds of change than one approval can show, so undo can't plan "
     "it: a summary never hides what it does. Reverse its changes by hand."
 )
+# An undo that deletes a rule is held to 8 lines (P-UI1 on Claude Code 2.1.346): its own
+# words when that is the cause (review of 1020309, N-d). A tidy receipt needs 5 at most.
+TOO_MANY_LINES_WITH_A_RULE = (
+    "Undoing this receipt deletes a rule, and its summary would pass the {most} lines an "
+    "approval of removing a rule shows whole, so undo can't plan it: a summary never hides "
+    "what it does. Reverse its changes by hand."
+)
 # A 100-message tidy with Outlook's ids is about 52 KB (round 2, N1); only a receipt
 # whose mail goes back to many folders with long names can pass 64 KiB.
 TOO_LARGE = (
@@ -669,6 +725,11 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
         *_effect_lines(plan["items"], _folders_by_ref(plan)),
         *_left_lines(plan["not_undone"]),
     ]
+    # Deleting a rule changes what keeps acting: its approval shows at most 8 lines, as a
+    # tidy that sets one does (P-UI1 on Claude Code 2.1.346; tidy.FAR_REACHING_MAX_LINES).
+    deletes_a_rule = any(item.get("op") == "delete_rule" for item in plan["items"])
+    if deletes_a_rule and len(lines) > tidy.FAR_REACHING_MAX_LINES:
+        raise ValueError(TOO_MANY_LINES_WITH_A_RULE.format(most=tidy.FAR_REACHING_MAX_LINES))
     if len(lines) > plans.SAYS_MAX_LINES:
         raise ValueError(TOO_MANY_KINDS)
     return lines
@@ -747,8 +808,11 @@ def check(plan: Mapping[str, Any]) -> None:
     hard deletes come last, the folders mail goes back to are each held once, and what
     was left out adds up."""
     items = plan["items"]
-    if len(items) > UNDO_MAX:
-        raise ValueError(f"an undo plan reverses at most {UNDO_MAX} changes")
+    changes, lasting = _counted(items)
+    if changes > UNDO_MAX or lasting > 1:
+        raise ValueError(
+            f"an undo plan reverses at most {UNDO_MAX} changes and one rule or override"
+        )
     hard_seen = False
     for n, item in enumerate(items, 1):
         op, kind = item.get("op"), item.get("kind")
@@ -773,6 +837,11 @@ def check(plan: Mapping[str, Any]) -> None:
                 raise ValueError(f"item {n}: a {op} sets and expects {field} only")
         if op.startswith("patch_"):
             receipts._check_was(kind, wanted, f"item {n}.set")
+        if op == "delete_rule":
+            if wanted or set(expect) != {"snapshot"} or not expect["snapshot"].get("name"):
+                raise ValueError(f"item {n}: a rule's delete expects its snapshot, nothing else")
+            if n != len(items):
+                raise ValueError("a rule's delete comes last: it changes what keeps acting")
         hard = op in _HARD
         if hard_seen and not hard:
             raise ValueError("hard deletes come after every reversible change")
@@ -906,9 +975,11 @@ async def plan_undo(
     verified = receipts.validate_receipt(receipt, account=account)
     data = verified.data
     reversals = receipts.reverse_ops(verified)
-    if len(reversals) > UNDO_MAX:
+    changes, lasting = _counted(reversals)
+    if changes > UNDO_MAX or lasting > 1:
         raise ValueError(
             f"This receipt lists {len(reversals)} changes; undo reverses at most {UNDO_MAX} "
+            "and one rule or override "
             "at once."
         )
     left: list[dict] = []
@@ -940,8 +1011,9 @@ async def plan_undo(
         else:
             left.append(_left_item(rev, verdict, live.body))
     planned = [_planned(rev, live) for rev, live in proceed]
-    # Reversible changes first, hard deletes last (§5.10 step 5); newest first within each.
-    planned.sort(key=lambda item: item["op"] in _HARD)
+    # Reversible changes first, hard deletes last (§5.10 step 5), and a rule's delete,
+    # which changes what keeps acting, last of all (§12.8); newest first within each.
+    planned.sort(key=lambda item: (item["op"] in _HARD, item["op"] == "delete_rule"))
     counts: dict[str, int] = {}
     for entry in left:
         counts[entry["reason"]] = counts.get(entry["reason"], 0) + 1
@@ -957,7 +1029,8 @@ async def plan_undo(
             reason: BY_HAND[reason] for reason in dict.fromkeys(entry["reason"] for entry in listed)
         },
     }
-    sections = [section("left_out", listed, cap=UNDO_MAX)]
+    # 100 changes, the rule or override, and the receipt's own cannot_undo entry.
+    sections = [section("left_out", listed, cap=UNDO_MAX + 2)]
     if not planned:
         env = build_envelope(
             tool=TOOL,
@@ -998,7 +1071,13 @@ async def plan_undo(
     else:
         preview = _preview(plan_store.issue(plan))
         stored_id, outcome = plan_id, "planned"
-        offers = [suggestion("carry_out", "outlook_carry_out", {"plan_id": plan_id})]
+        # The act tool the route names: the far-reaching one when a rule is deleted. Each
+        # named as written, so the hint scan reads it.
+        if plan["route"] == plans.FAR_REACHING:
+            offer = suggestion("carry_out", "outlook_carry_out_far_reaching", {"plan_id": plan_id})
+        else:
+            offer = suggestion("carry_out", "outlook_carry_out", {"plan_id": plan_id})
+        offers = [offer]
     # One numbered list, the numbers `skip` takes: no field the agent can't use.
     numbered = []
     for n, item in enumerate(planned, 1):
@@ -1011,7 +1090,7 @@ async def plan_undo(
         outcome=outcome,
         as_of=moment,
         understood=understood,
-        sections=[section("reversals", numbered, cap=UNDO_MAX), *sections],
+        sections=[section("reversals", numbered, cap=UNDO_MAX + 1), *sections],
         failed_sections=[],
         graph_requests=spent.spent,
         next=build_next(offers, loaded_tools),
@@ -1161,6 +1240,11 @@ async def _write_single(
         # To Do's If-Match is unproven (P-B4): the read just made is the precondition.
         call = lambda: graph.delete(path)  # noqa: E731
         return await act.send_one(claim, index, call, after=lambda reply: [], records=False)
+    if op == "delete_rule":
+        # A rule has no etag: the read just made is the precondition (§5.11, §12.12).
+        path = inbox_rules.rule_path(item_id)
+        call = lambda: graph.delete(path)  # noqa: E731
+        return await act.send_one(claim, index, call, after=lambda reply: [], records=False)
     kind_path = "/me/contacts/" if item["kind"] == "contact" else "/me/events/"
     path = kind_path + _q(item_id)
     if op in ("delete_contact", "delete_event"):
@@ -1250,6 +1334,12 @@ async def run_undo(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
                 single.append((rev, live.body or {}))
         stopped = await act.send_batches(graph, claim, deadline, batch, result)
         for rev, live in single:
+            if rev["op"] == "delete_rule" and not stopped:
+                # What keeps acting goes last, and only when nothing before it in this
+                # run was left unattempted (§12.8).
+                if any(r["status"] == "not_attempted" for r in results.values()):
+                    result(rev["index"], "not_attempted", "waits_for_the_rest")
+                    continue
             if stopped or not deadline.may_start():
                 result(rev["index"], "not_attempted", "stopped" if stopped else "deadline")
                 continue

@@ -2698,6 +2698,32 @@ async def outlook_carry_out(
 @mcp.tool()
 @_compact_answer
 @_wrap_tool_errors
+async def outlook_carry_out_far_reaching(
+    ctx: Context,
+    summary: list[str],
+    plan_id: str,
+    skip: list[int] | None = None,
+) -> dict:
+    """summary: the `says` the person approved, as is. skip: item numbers"""
+    # One row of Claude Code's approval prompt, as outlook_carry_out's (P-UI1 on 2.1.346,
+    # contracts §12.8): with two rows an 8-line summary filled the prompt at 80x24 with
+    # no row to spare; one row leaves one. What it does is its name, and line 1 of every
+    # plan it takes says it ("From now on, without asking: …", "Can't be undone: …").
+    # The wrong act tool refuses, naming the right one (plan_wrong_tool).
+    return await intent_act.carry_out(
+        _get_graph_client(ctx),
+        tool="outlook_carry_out_far_reaching",
+        summary=summary,
+        plan_id=plan_id,
+        skip=skip,
+        config=_get_config(ctx),
+        account=auth.saved_username(),
+    )
+
+
+@mcp.tool()
+@_compact_answer
+@_wrap_tool_errors
 async def outlook_send(ctx: Context, summary: list[str], handle: str) -> dict:
     """summary, handle: the ready_to_send the person approved, as is"""
     # One row of Claude Code's approval prompt, as outlook_carry_out's (P-UI1 on 2.1.346,

@@ -124,6 +124,7 @@ EXPECTED_TOOLS = [
     "outlook_schedule",
     "outlook_undo",
     "outlook_carry_out",
+    "outlook_carry_out_far_reaching",
     "outlook_send",
 ]
 

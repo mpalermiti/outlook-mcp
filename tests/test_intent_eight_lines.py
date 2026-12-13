@@ -11,10 +11,11 @@ which leaves one row spare for the next client change.
 
 What each summarizer does with a plan that needed 9 or 10 lines:
 
-- **tidy** aggregates (§5.1, "bulk plans aggregate"): a plan with ``from_now_on`` has one
-  line left for this run's senders, "From a (31) and 69 from other senders". The rule's
-  own sender lines are what it keeps doing, so they are never folded: when even one
-  sender line has no room, the plan is refused and told to name fewer senders.
+- **tidy** aggregates (§5.1, "bulk plans aggregate"): a plan without ``from_now_on`` has
+  at most 8 already. A plan with it (7b step 2, carried out by
+  ``outlook_carry_out_far_reaching``) has no "From …" count lines: its rule's or
+  override's own lines name every sender, and they are what it keeps doing, so they are
+  never folded. A rule whose senders don't fit those lines is refused.
 - **schedule** is one event, nothing to aggregate: refused, never cut, and told what to
   leave out (``schedule.TOO_LONG``).
 - **undo** shows every effect and every reason something was left out (7a step 4): refused,
@@ -72,7 +73,7 @@ def test_a_review_only_preview_keeps_one_line_more_than_a_summary():
     assert shown[0].startswith(plans.REVIEW_ONLY)
 
 
-# ── tidy: a plan with `from_now_on` folds this run's senders into one line ─
+# ── tidy: a plan with `from_now_on` names its senders in its own lines ─────
 
 _SOURCE = {
     "folder_id": "AAMkInboxSub",
@@ -81,6 +82,14 @@ _SOURCE = {
 _ARCHIVE_TARGET = {
     "folder_id": "AAMkVendorUpdates",
     "folder_path": "Archive by year/2026/Vendors and partners/Client updates",
+    "well_known": None,
+    "within": None,
+}
+# A plan that keeps acting shows the folder it files into whole, or is refused (review of
+# a6a57fc, finding 2): its rule tests use a path that fits its lines.
+_RULE_TARGET = {
+    "folder_id": "AAMkClientUpdates",
+    "folder_path": "Archive by year/2026/Client updates",
     "well_known": None,
     "within": None,
 }
@@ -116,7 +125,14 @@ def _rows(counts: list[tuple[str, int]]) -> list[dict]:
     return rows
 
 
+# A plan that keeps acting shows the folder it tidies whole too (round 4 follow-up): at
+# "the oldest 100 of 1,284" its line leaves 26 columns.
+_RULE_SOURCE = {"folder_id": "AAMkInboxSub", "folder_path": "Inbox/Vendors and partners"}
+
+
 def _tidy(counts, *, action="move", target=_ARCHIVE_TARGET, read_receipts=0, **kwargs) -> dict:
+    if kwargs.get("from_now_on") is not None:
+        kwargs.setdefault("source", _RULE_SOURCE)
     return tidy.build_plan(
         plan_id=plans.new_plan_id(),
         account=ACCOUNT,
@@ -130,7 +146,7 @@ def _tidy(counts, *, action="move", target=_ARCHIVE_TARGET, read_receipts=0, **k
             "newer_than": None,
             "unread": None,
         },
-        source=_SOURCE,
+        source=kwargs.pop("source", _SOURCE),
         target=target,
         rows=_rows(counts),
         total=1284,
@@ -140,76 +156,79 @@ def _tidy(counts, *, action="move", target=_ARCHIVE_TARGET, read_receipts=0, **k
     )
 
 
-def test_tidys_longest_rule_plan_folds_its_senders_into_one_line():
+def test_tidys_longest_rule_plan_names_its_senders_in_the_rules_own_lines():
     """10 lines in 1.36.1: the rule's 4, the action, which, received and 3 sender lines.
-    Now 8: the rule's lines stay whole, line 1 first, and this run's senders take one."""
-    says_lines = _tidy(_FIVE, from_now_on="rule")["says"]
+    From 7b step 2, 7: the rule's lines stay whole, line 1 first, and they name every
+    sender, so there is no count of this run's senders (no 1.36.2 fold line either)."""
+    says_lines = _tidy(_FIVE, target=_RULE_TARGET, from_now_on="rule")["says"]
     assert says_lines == [
         "From now on, without asking: move new mail from 5 senders",
-        "The rule moves it to «Archive by year/…/Client updates»",
+        "The rule moves it to «Archive by year/2026/Client updates»",
         "Rule senders: news@example.com, hr@example.org, it@example.net",
         "More rule senders: newsletter@example.com, billing@example.org",
-        "Move 100 messages to «Archive by year/…/Client updates»",
-        "Which: the oldest 100 of 1,284 in «…/Vendors and partners»",
+        "Move 100 messages to «Archive by year/2026/Client updates»",
+        "Which: the oldest 100 of 1,284 in «Inbox/Vendors and partners»",
         "Received 1 Jan 2026 to 16 Apr 2026",
-        "From newsletter@example.com (31) and 69 from other senders",
     ]
     _fits(says_lines)
 
 
-def test_one_sender_line_names_every_sender_when_they_fit():
+def test_a_rule_plan_has_no_count_of_this_runs_senders():
     counts = [("newsletter@example.com", 60), ("billing@example.org", 40)]
-    says_lines = _tidy(counts, from_now_on="rule")["says"]
+    says_lines = _tidy(counts, target=_RULE_TARGET, from_now_on="rule")["says"]
     assert says_lines[0].startswith(FROM_NOW_ON)
-    assert says_lines[-1] == "From newsletter@example.com (60), billing@example.org (40)"
+    assert "Rule senders: newsletter@example.com, billing@example.org" in says_lines
+    assert not [line for line in says_lines[1:] if line.startswith(("From ", "And "))]
     _fits(says_lines)
 
 
-def test_one_sender_line_passes_over_an_address_too_long_for_it():
-    """As the two-line packing does (review S2): a sender that doesn't fit is counted
-    with the others, and the next one that fits is named."""
-    long = "weekly.digest@announcements.example.com"  # fits a rule line, not this one
+def test_a_rule_sender_too_long_for_one_line_takes_the_next_never_a_cut():
+    """As the two-line packing does (review S2): a sender that doesn't fit beside the
+    others opens the next line whole, and the others follow it."""
+    long = "weekly.digest@announcements.example.com"  # fits a rule line alone
     counts = [(long, 50), ("hr@example.org", 30), ("it@example.net", 20)]
-    plan = _tidy(counts, from_now_on="rule")
+    plan = _tidy(counts, target=_RULE_TARGET, from_now_on="rule")
     assert plan["says"][2:4] == [
         f"Rule senders: {long}",
         "More rule senders: hr@example.org, it@example.net",
     ]
-    assert plan["says"][-1] == "From hr@example.org (30) and 70 from other senders"
+    assert len(plan["says"]) == 7
     _fits(plan["says"])
 
 
-def test_an_override_plan_keeps_its_one_sender_on_one_line():
-    """The override's longest: its 2 lines, a move into a folder inside Deleted Items and
-    its fixed line, one left out for a read receipt, which, received: 7, and the sender."""
+def test_an_override_plan_at_its_longest_is_eight_lines():
+    """The override's longest: its 2 lines and the line for a sender pinned to Focused,
+    a move into a folder inside Deleted Items and its fixed line, one left out for a
+    read receipt, which, received: 8, with no count of senders (its line names the one)."""
     sender = "quarterly.newsletters@members-updates.example.com"
     plan = _tidy(
         [(sender, 99)],
         target={
             "folder_id": "AAMkOldNews",
-            "folder_path": "Deleted Items/Old newsletters/2025/Vendors and partners",
+            "folder_path": "Deleted Items/Old newsletters/2025",
             "well_known": None,
             "within": "deleteditems",
         },
         read_receipts=1,
         from_now_on="other",
+        override_was="focused",
     )
     assert len(plan["says"]) == SAYS_MAX_LINES
     assert plan["says"][0].startswith(FROM_NOW_ON)
-    assert plan["says"][-1] == f"From {sender} (99)"
+    assert plan["says"][1] == f"That sender: {sender}"
+    assert plan["says"][2] == tidy.OVERRIDE_WAS_FOCUSED
+    _fits(plan["says"])
 
 
-def test_a_rule_plan_with_no_line_left_for_its_senders_is_refused():
-    """A rule that deletes, its senders on two lines, and one left out for a read receipt:
-    8 lines before any sender line. The rule's senders are what it keeps doing, so they
-    are never folded: the plan is refused, and fewer senders fit."""
+def test_a_deleting_rule_with_two_sender_lines_and_a_read_receipt_line_fits_eight():
+    """1.36.2 refused this plan: its 8 lines left none for the fold line. With no count
+    of senders it is 8: the rule's 4, the action, read receipts, which, received. It
+    stays review-only (a deleting rule needs a later version), so it never reaches a
+    prompt, but it is held to the same cap and widths."""
     counts = [(address, n - 1 if address == "it@example.net" else n) for address, n in _FIVE]
-    with pytest.raises(ValueError, match="fewer senders") as refused:
-        _tidy(counts, action="delete", target=_DELETED, read_receipts=1, from_now_on="rule")
-    assert str(refused.value) == tidy.NO_ROOM_FOR_SENDERS
-    few = [("newsletter@example.com", 60), ("billing@example.org", 39)]
-    plan = _tidy(few, action="delete", target=_DELETED, read_receipts=1, from_now_on="rule")
-    assert plan["says"][0] == "From now on, without asking, DELETE new mail from 2 senders"
+    plan = _tidy(counts, action="delete", target=_DELETED, read_receipts=1, from_now_on="rule")
+    assert plan["says"][0] == "From now on, without asking, DELETE new mail from 5 senders"
+    assert len(plan["says"]) == SAYS_MAX_LINES
     _fits(plan["says"])
 
 

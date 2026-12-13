@@ -59,7 +59,15 @@ from tests.intent_schedule_fakes import (
 from tests.intent_tidy_fakes import ACCOUNT, ARCHIVE, DELETED, INBOX, NOW, ZONE, message
 
 CARRY_OUT = "outlook_carry_out"
-LOADED = frozenset({"outlook_undo", "outlook_tidy", "outlook_schedule", CARRY_OUT})
+LOADED = frozenset(
+    {
+        "outlook_undo",
+        "outlook_tidy",
+        "outlook_schedule",
+        CARRY_OUT,
+        "outlook_carry_out_far_reaching",
+    }
+)
 CONFIG = Config(timezone=ZONE)
 
 
@@ -1141,3 +1149,308 @@ async def test_a_task_deleted_after_the_plan_is_gone_at_carry_out(box, plan_stor
     assert statuses == {first["id"]: ("done", None), second["id"]: ("gone", "not_found")}
     (delete,) = writes(box)
     assert delete.path == f"/me/todo/lists/{TASK_LIST}/tasks/{first['id']}"
+
+
+# ── 7b step 2: undoing a rule tidy made (§12.12) ──────────────────────────
+
+FAR = "outlook_carry_out_far_reaching"
+RULES_ON = Config(timezone=ZONE, mailbox_settings_write=True)
+RULES_PATH = "/me/mailFolders/inbox/messageRules"
+
+
+def left_rule(env, rule_id: str) -> dict:
+    """The rule's own left-out entry: its receipt's `cannot_undo` line (a rule may already
+    have acted) names the same id."""
+    (left,) = [s for s in env["sections"] if s["name"] == "left_out"]
+    (entry,) = [i for i in left["items"] if i["ref"] == rule_id and i.get("op") == "delete_rule"]
+    return entry
+
+
+async def carry_far(box, plan_store, env, *, config=RULES_ON, deadline=None, tool=FAR):
+    return await act.carry_out(
+        box.graph.graph_client(),
+        tool=tool,
+        summary=env["plan"]["says"],
+        plan_id=env["plan_id"],
+        skip=None,
+        config=config,
+        account=ACCOUNT,
+        now=NOW,
+        plan_store=plan_store,
+        deadline=deadline,
+    )
+
+
+async def ruled(box, plan_store, n=3, **kwargs):
+    """A tidy that archives ``n`` Inbox messages and adds a rule, carried out; its
+    receipt and the rule as Graph holds it."""
+    box.messages = [message(i) for i in range(n)]
+    env = await tidy.plan_tidy(
+        box.graph.graph_client(),
+        action=kwargs.pop("action", "archive"),
+        sender=["news@example.com"],
+        from_now_on="rule",
+        config=RULES_ON,
+        zone=ZONE,
+        signed_in=ACCOUNT,
+        loaded_tools=LOADED | {FAR},
+        now=NOW,
+        plan_store=plan_store,
+        **kwargs,
+    )
+    assert env["outcome"] == "planned"
+    result = await carry_far(box, plan_store, env)
+    assert result["outcome"] == "carried_out"
+    box.graph.seen.clear()
+    (rule,) = box.rules
+    return result["receipt"], rule
+
+
+async def test_a_rule_tidy_made_is_planned_for_deleting_on_the_far_reaching_tool(box, plan_store):
+    receipt, rule = await ruled(box, plan_store)
+    env = await plan(box, plan_store, receipt, config=RULES_ON)
+    assert env["outcome"] == "planned"
+    says = env["plan"]["says"]
+    assert says[:2] == [
+        "Can't be undone: delete your rule from tidy",
+        f"Rule: {rule['displayName']}",
+    ]
+    assert says[2] == "Move 3 messages back to «Inbox»"
+    assert all(display_width(line) <= PROMPT_WIDTH for line in says)
+    assert env["plan"]["route"] == "far_reaching"
+    assert {n["category"] for n in env["plan"]["needs"]} == {"mail_triage", "mail_rules"}
+    assert [s["tool"] for s in env["next"]] == [FAR]
+    items = stored_plan(plan_store, env)["items"]
+    # The rule's delete keeps acting no longer: it comes last, after every reversal.
+    assert [i["op"] for i in items] == ["move_back"] * 3 + ["delete_rule"]
+    assert items[-1]["expect"]["snapshot"]["name"] == rule["displayName"]
+    # The rule is read live, as Graph holds it; not by an Outlook id.
+    (read,) = [s for s in box.graph.operations if s.path == f"{RULES_PATH}/{rule['id']}"]
+    assert read.method == "GET"
+
+    result = await carry_far(box, plan_store, env)
+    assert result["outcome"] == "carried_out"
+    assert [i["status"] for i in result["items"]] == ["done"] * 4
+    assert box.rules == []
+    last = writes(box)[-1]
+    assert (last.method, last.path) == ("DELETE", f"{RULES_PATH}/{rule['id']}")
+    assert "if-match" not in last.headers
+    # A hard delete records nothing: the redo receipt holds the three moves.
+    ops = receipts.expand(receipts.validate_receipt(result["receipt"], account=ACCOUNT))
+    assert [o["op"] for o in ops] == ["moved"] * 3
+
+
+async def test_the_mailbox_tool_refuses_an_undo_that_deletes_a_rule(box, plan_store):
+    receipt, rule = await ruled(box, plan_store)
+    env = await plan(box, plan_store, receipt, config=RULES_ON)
+    with pytest.raises(PlanRefusedError) as refused:
+        await carry_far(box, plan_store, env, tool=CARRY_OUT)
+    assert refused.value.code == "plan_wrong_tool"
+    assert FAR in str(refused.value)
+    assert writes(box) == [] and box.rules == [rule]
+
+
+async def test_without_the_setting_undoing_a_rule_is_review_only(box, plan_store):
+    receipt, _ = await ruled(box, plan_store)
+    env = await plan(box, plan_store, receipt, config=CONFIG)
+    assert env["outcome"] == "blocked" and env["plan_id"] is None
+    assert env["plan"]["blocked"]["needs_setting"] == ["mailbox_settings_write"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda r: r.update(isEnabled=False),
+        lambda r: r.update(displayName="renamed by hand"),
+        lambda r: r.update(exceptions={"subjectContains": ["keep"]}),
+        lambda r: r["conditions"].update(senderContains=["@example.org"]),
+        lambda r: r["actions"].update(stopProcessingRules=True),
+        lambda r: r["actions"].update(markAsRead=True),
+        lambda r: r["actions"].update(moveToFolder="AAMkSomewhereElse"),
+        lambda r: r["conditions"].update(fromAddresses=[]),
+        lambda r: r.update(somethingNew={"x": 1}),
+    ],
+    ids=[
+        "disabled",
+        "renamed",
+        "exception",
+        "condition",
+        "stops",
+        "action",
+        "folder",
+        "emptied",
+        "unknown",
+    ],
+)
+async def test_a_rule_changed_since_is_left_as_the_person_has_it(box, plan_store, change):
+    """Anything but its place in the order that differs from the snapshot, or a rule
+    switched off, is `changed_since`: never deleted from under the person (§12.12)."""
+    receipt, rule = await ruled(box, plan_store)
+    change(rule)
+    env = await plan(box, plan_store, receipt, config=RULES_ON)
+    assert left_rule(env, rule["id"])["reason"] == "changed_since"
+    assert env["plan"]["route"] == "mailbox"
+    assert "Can't be undone: delete your rule from tidy" not in env["plan"]["says"]
+
+
+async def test_a_rule_moved_in_the_order_is_still_deleted(box, plan_store):
+    receipt, rule = await ruled(box, plan_store)
+    rule["sequence"] = 40
+    env = await plan(box, plan_store, receipt, config=RULES_ON)
+    assert env["plan"]["says"][0] == "Can't be undone: delete your rule from tidy"
+
+
+async def test_a_rule_already_gone_is_left_out(box, plan_store):
+    receipt, rule = await ruled(box, plan_store)
+    box.rules.clear()
+    env = await plan(box, plan_store, receipt, config=RULES_ON)
+    assert left_rule(env, rule["id"])["reason"] == "gone"
+    assert env["plan"]["route"] == "mailbox"
+
+
+async def test_a_rule_changed_after_the_plan_is_not_deleted(box, plan_store):
+    receipt, rule = await ruled(box, plan_store)
+    env = await plan(box, plan_store, receipt, config=RULES_ON)
+    rule["isEnabled"] = False
+    result = await carry_far(box, plan_store, env)
+    assert [i["status"] for i in result["items"]] == ["done"] * 3 + ["failed"]
+    assert result["items"][-1]["code"] == "changed_since"
+    assert box.rules == [rule]
+    assert not [s for s in writes(box) if s.method == "DELETE"]
+
+
+async def test_the_rule_waits_until_no_reversal_is_left_unattempted(box, plan_store):
+    receipt, rule = await ruled(box, plan_store)
+    env = await plan(box, plan_store, receipt, config=RULES_ON)
+
+    class NoTime:
+        def may_start(self):
+            return False
+
+        def left(self):
+            return 0.0
+
+    result = await carry_far(box, plan_store, env, deadline=NoTime())
+    assert [i["status"] for i in result["items"]] == ["not_attempted"] * 4
+    assert box.rules == [rule] and writes(box) == []
+
+
+async def test_a_receipt_that_kept_no_snapshot_of_its_rule_is_by_hand(box, plan_store):
+    bare = receipts.created("rule", "AQAAARule9=")
+    run = plans.new_plan_id()
+    receipt = sealed(FAR, [bare], run=run)
+    env = await plan(box, plan_store, receipt, config=RULES_ON)
+    assert env["outcome"] == "nothing_to_do"
+    assert left_rule(env, "AQAAARule9=")["reason"] == "no_version"
+
+
+async def test_an_override_is_still_put_back_by_hand(box, plan_store):
+    """§12.12: the approved plan names a rule only; an override's undo is by hand, its
+    `was` kept in the receipt for a later version."""
+    box.messages = [message(i) for i in range(2)]
+    env = await tidy.plan_tidy(
+        box.graph.graph_client(),
+        action="archive",
+        sender=["news@example.com"],
+        from_now_on="other",
+        config=CONFIG,
+        zone=ZONE,
+        signed_in=ACCOUNT,
+        loaded_tools=LOADED | {FAR},
+        now=NOW,
+        plan_store=plan_store,
+    )
+    result = await carry_far(box, plan_store, env, config=CONFIG)
+    assert result["outcome"] == "carried_out"
+    box.graph.seen.clear()
+    undo_env = await plan(box, plan_store, result["receipt"])
+    (override,) = box.overrides
+    left = by_hand(undo_env)[override["id"]]
+    assert left["reason"] == "keeps_acting"
+    assert "Focused Inbox" in undo_env["understood"]["by_hand"]["keeps_acting"]
+    assert undo_env["plan"]["route"] == "mailbox"
+
+
+# ── Fix round 1: a plan that can be carried out can be undone; 8 lines ───
+
+
+async def test_a_100_message_tidy_with_a_rule_can_be_undone(box, plan_store):
+    """P-UI1's side finding: 100 moves and the rule are 101 changes. Undo takes 100
+    changes and the one rule or override beside them (decided in 7b step 2)."""
+    receipt, rule = await ruled(box, plan_store, n=100)
+    env = await plan(box, plan_store, receipt, config=RULES_ON)
+    assert env["outcome"] == "planned"
+    items = stored_plan(plan_store, env)["items"]
+    assert len(items) == 101 and items[-1]["op"] == "delete_rule"
+    assert len(env["plan"]["says"]) <= 8
+    result = await carry_far(box, plan_store, env)
+    assert result["outcome"] == "carried_out"
+    assert box.rules == []
+
+
+async def test_a_100_message_tidy_with_an_override_can_be_planned(box, plan_store):
+    box.messages = [message(i) for i in range(100)]
+    env = await tidy.plan_tidy(
+        box.graph.graph_client(),
+        action="archive",
+        sender=["news@example.com"],
+        from_now_on="other",
+        config=CONFIG,
+        zone=ZONE,
+        signed_in=ACCOUNT,
+        loaded_tools=LOADED,
+        now=NOW,
+        plan_store=plan_store,
+    )
+    result = await carry_far(box, plan_store, env, config=CONFIG)
+    box.graph.seen.clear()
+    undo_env = await plan(box, plan_store, result["receipt"])
+    assert undo_env["outcome"] == "planned"
+    assert len(stored_plan(plan_store, undo_env)["items"]) == 100
+    assert undo_env["understood"]["left_out"] == {"keeps_acting": 1}
+
+
+def test_undo_takes_at_most_one_rule_or_override_beside_its_100():
+    two = [
+        {"op": "delete_rule", "kind": "rule"},
+        {"op": "restore_override", "kind": "override"},
+    ]
+    assert undo._counted(two) == (0, 2)
+    assert undo._counted([{"op": "move_back", "kind": "message"}] * 3) == (3, 0)
+
+
+async def test_n3_an_undo_that_deletes_a_rule_holds_to_62_columns_as_drawn(box, plan_store):
+    """Review of #317, N3: an undo of a rule is carried out by the far-reaching tool, so
+    every line holds to 62 columns as the prompt draws it (a quote or backslash counts 2)
+    and to 8 lines: the rule's two lines first, and mail going back to a folder whose name
+    is quotes and backslashes."""
+    import json
+
+    def drawn(line: str) -> int:
+        body = json.dumps(line, ensure_ascii=False)[1:-1]
+        return display_width(body.translate({ord('"'): "x", ord("\\"): "x"}))
+
+    receipt, rule = await ruled(box, plan_store)
+    # Renamed after the tidy: a plan that keeps acting shows its source whole, so a name
+    # this long could not have been tidied with a rule; undo reads the folder as it is.
+    box.folders[INBOX]["displayName"] = '"News" \\ ' * 8
+    env = await plan(box, plan_store, receipt, config=RULES_ON)
+    says = env["plan"]["says"]
+    assert says[:2] == [
+        "Can't be undone: delete your rule from tidy",
+        f"Rule: {rule['displayName']}",
+    ]
+    assert says[2].startswith("Move 3 messages back to «") and '"News" \\ ' in says[2]
+    assert len(says) <= tidy.FAR_REACHING_MAX_LINES
+    assert all(display_width(line) <= PROMPT_WIDTH for line in says), says
+    assert all(drawn(line) <= PROMPT_WIDTH for line in says), says
+    assert (await carry_far(box, plan_store, env))["outcome"] == "carried_out"
+    assert box.rules == []
+
+
+async def test_an_undo_that_deletes_a_rule_is_held_to_eight_lines(box, plan_store, monkeypatch):
+    receipt, _ = await ruled(box, plan_store)
+    monkeypatch.setattr(tidy, "FAR_REACHING_MAX_LINES", 2)
+    # Its own words: the cause is the 8-line cap, not the kinds of change (review N-d).
+    with pytest.raises(ValueError, match="lines an approval of removing a rule shows whole"):
+        await plan(box, plan_store, receipt, config=RULES_ON)

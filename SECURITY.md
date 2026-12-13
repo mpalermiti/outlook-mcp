@@ -139,32 +139,49 @@ outlook-mcp is designed with security in mind:
   intent tool that sends (`outlook_send`, not yet in a release) sends only a draft
   `outlook_compose` made in this run of the server, under the summary the user approved,
   recomputed from the draft at the send and compared line for line; it needs `mail_send`, as
-  the classic sends do. Each plan and each send is approved on its own. A summary is at most
-  8 lines of at most 62 columns as the prompt draws them; `outlook_carry_out` refuses a
-  `skip` too long for one row, and both act tools refuse any call whose arguments aren't
-  exactly as its schema types them (an extra argument, a list or a number sent as text),
-  since the prompt draws what was sent while the MCP SDK would act on a rewritten form. So in
-  Claude Code 2.1.346 on an 80x24 terminal (or larger) every plan it carries out had its
-  whole summary on screen (measured 2026-12-11 with the longest plans each type makes,
-  quotes in their slots, and the longest `skip` it takes; other clients and versions are not
-  measured), and so did every draft `outlook_send` sends (measured 2026-12-11 with its
-  longest summary, quotes and backslashes in the subject).
+  the classic sends do. A plan that keeps acting (an inbox rule or a Focused Inbox setting
+  from `outlook_tidy`, or undoing such a rule; not yet in a release) is carried out only by
+  `outlook_carry_out_far_reaching`, under a summary whose first line reads "From now on,
+  without asking: …"; a rule needs `mail_rules` and `mailbox_settings_write`, never
+  forwards, redirects or stops the rules after it, and one that would mark mail read or
+  delete it is refused in this version. Each plan and each send is approved on its own. A
+  summary is at most 8 lines of at most 62 columns as the prompt draws them; both carry-out
+  tools refuse a `skip` too long for one row, and every act tool refuses any call whose
+  arguments aren't exactly as its schema types them (an extra argument, a list or a number
+  sent as text), since the prompt draws what was sent while the MCP SDK would act on a
+  rewritten form. A plan that keeps acting shows every sender it names, the folder it
+  tidies and the folder it files mail into whole and each folder's name as it is, or is refused (never cut), and
+  every message a tidy plan acts on is checked by the server against the plan's selection
+  (folder, sender, received time, read state), not taken on Graph's filter alone. So in Claude Code 2.1.346 on an 80x24
+  terminal (or larger) every plan `outlook_carry_out` carries out had its whole summary on
+  screen (measured 2026-12-11 with the longest plans each type makes, quotes in their
+  slots, and the longest `skip` it takes; other clients and versions are not measured), so
+  did every draft `outlook_send` sends (measured 2026-12-11 with its longest summary,
+  quotes and backslashes in the subject), and so did every plan
+  `outlook_carry_out_far_reaching` carries out (measured 2026-12-12 with a stub server in
+  front of the tool's definition from the build at `a6a57fc`, with its one-row description: a tidy
+  that adds a rule at 8 lines, the longest rule it carries out, an override at 8 lines and
+  an undo of a rule, each with a row or more to spare).
 - **"Don't ask again" ends the per-plan or per-send approval** (intent tools). Claude Code
   2.1.346 offers "Yes, and don't ask again for this tool in this project" at
-  `outlook_carry_out`'s and `outlook_send`'s approval prompts (2.1.340 offered it at
-  `outlook_send`'s, and only Yes and No at `outlook_carry_out`'s). Choosing it lets every
-  later plan, or every later send, in that project go without a prompt, which removes the
-  per-plan or per-send approval this design relies on: leave it unchosen. The server can't
-  take the option away.
-  - To take it back, remove the `mcp__outlook__outlook_carry_out` or
-    `mcp__outlook__outlook_send` rule (`outlook` is the server's name in the README's
-    `claude mcp add outlook`; use yours) with Claude Code's `/permissions` command, or delete
-    it from `.claude/settings.local.json` at the project's root, where Claude Code saves it.
+  `outlook_carry_out`'s, `outlook_carry_out_far_reaching`'s and `outlook_send`'s approval
+  prompts (2.1.340 offered it at `outlook_send`'s, and only Yes and No at
+  `outlook_carry_out`'s). Choosing it lets every later plan, or every later send, in that
+  project go without a prompt, which removes the per-plan or per-send approval this design
+  relies on: leave it unchosen. At `outlook_carry_out_far_reaching`'s prompt it lets every
+  later plan that sets an inbox rule or a Focused Inbox setting, standing changes that act
+  on new mail without asking, run with no prompt showing its "From now on" line. The server
+  can't take the option away.
+  - To take it back, remove the `mcp__outlook__outlook_carry_out`,
+    `mcp__outlook__outlook_carry_out_far_reaching` or `mcp__outlook__outlook_send` rule
+    (`outlook` is the server's name in the README's `claude mcp add outlook`; use yours) with
+    Claude Code's `/permissions` command, or delete it from `.claude/settings.local.json` at
+    the project's root, where Claude Code saves it.
   - To keep the prompt whatever is chosen, add an `ask` rule for each tool to your Claude
     Code settings: `"permissions": {"ask": ["mcp__outlook__outlook_carry_out",
-    "mcp__outlook__outlook_send"]}`. An `ask` rule wins over an `allow` rule for the same
-    tool (Claude Code's documented order; on 2.1.346 the prompt still came up with both set
-    for `outlook_carry_out`).
+    "mcp__outlook__outlook_carry_out_far_reaching", "mcp__outlook__outlook_send"]}`. An
+    `ask` rule wins over an `allow` rule for the same tool (Claude Code's documented order;
+    on 2.1.346 the prompt still came up with both set for `outlook_carry_out`).
 - **Input validation:** All Graph IDs, emails, dates, KQL queries, folder names and event keys are validated before use
 - **Atomic writes:** Config files are written atomically to prevent corruption
 - **Symlink rejection:** Config loader refuses symlinked files

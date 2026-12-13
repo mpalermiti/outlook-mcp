@@ -20,6 +20,7 @@ from outlook_mcp.errors import (
     AccountMismatchError,
     ConfigLoadError,
     PermissionDeniedError,
+    PlanRefusedError,
     ReadOnlyError,
     SendMismatchError,
     UnencryptedTokenCacheError,
@@ -39,6 +40,11 @@ REFUSALS = [
         id="category-for-part-of-a-call",
     ),
     pytest.param(UnencryptedTokenCacheError(), id="plaintext-token-cache"),
+    # 7b step 2: the far-reaching act tool, when a plan's setting was turned off since.
+    pytest.param(
+        PlanRefusedError("plan_needs_setting", setting="mailbox_settings_write"),
+        id="plan-needs-setting",
+    ),
     pytest.param(
         ConfigLoadError(ValueError("read_only_consent: true needs read_only: true"), "/cfg"),
         id="config-load",

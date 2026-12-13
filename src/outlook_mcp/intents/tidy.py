@@ -1,8 +1,10 @@
-"""``outlook_tidy``: plan a cleanup of one folder (contracts §5.4 tidy, §4, §5.9, §12.6).
+"""``outlook_tidy``: plan a cleanup of one folder (contracts §5.4 tidy, §4, §5.9, §12.6,
+§12.12).
 
 A plan tool. It reads, builds a plan, stores it (``store.STORE``) and writes nothing
-to the mailbox. The person approves the plan's ``says`` lines, and
-``outlook_carry_out`` (``act.py``) carries out exactly the stored plan.
+to the mailbox. The person approves the plan's ``says`` lines, and the act tool its
+route names (``act.py``) carries out exactly the stored plan: ``outlook_carry_out``,
+or ``outlook_carry_out_far_reaching`` for a plan that keeps acting.
 
 **What a plan covers.** The **oldest 100** messages of one folder that match a
 selection, received ascending (§4.3, §5.9), each one:
@@ -23,22 +25,28 @@ Only mail received before the plan was made is selected (``as_of``). ``mark_read
 selects unread mail and ``mark_unread`` read mail unless told otherwise, and
 ``unflag`` flagged mail, so the count is what will change.
 
-**From now on.** A rule, or a Focused Inbox override (``from_now_on="other"``), keeps
-acting after the call, so such a plan routes ``far_reaching`` (§5.2), whose act tool a
-later version adds: the plan comes back for review only (``blocked``, "needs a later
-version") and is not stored.
+**From now on** (7b step 2, §12.12). A rule, or a Focused Inbox override
+(``from_now_on="other"``), keeps acting after the call, so such a plan routes
+``far_reaching`` (§5.2) and ``outlook_carry_out_far_reaching`` carries it out: the
+messages first, then the rule or override. Its first line is "From now on, without
+asking: …". A rule names addresses or domains, never both: Outlook runs a rule only on
+mail that meets every condition, so the two in one rule would match nothing. A rule
+that marks mail read or deletes it is still planned in full but comes back for review
+only (``blocked``, "needs a later version", ``plans.RULE_ACTIONS_NOT_BUILT``): it could
+answer read receipts from then on, and the live check that would clear it needs the
+owner's Outlook.com setting.
 
 **What the person reads** (``summarize``): at most 8 lines (``says.SAYS_MAX_LINES``),
-from fixed templates. Every line of a plan that can be carried out holds to 62 columns
-(``says.PROMPT_WIDTH``, as schedule and undo), and a last check refuses one that doesn't.
-P-UI1 on Claude Code 2.1.340 (2026-12-09): a line of 66 to 70 columns wraps onto a
-second row of an 80-column approval prompt, and tidy's longest summary at 70 hid its
-first line on 80×24. On 2.1.346 (2026-12-11) the prompt has two rows more, so 8 lines,
-not 10: a plan that can be carried out has at most 8 already, and one with
-``from_now_on`` folds this run's senders into one line, "From a (31) and 69 from other
-senders" (bulk plans aggregate, §5.1). The rule's own sender lines are what it keeps
-doing, so they never fold: a plan with no line left for this run's senders is refused.
-A rule's widths (far-reaching, blocked until 7b step 2) are that step's.
+from fixed templates. Every line holds to 62 columns (``says.PROMPT_WIDTH``, as schedule
+and undo), a rule's and an override's too, since ``outlook_carry_out_far_reaching``
+carries those out (7b step 2), and a last check refuses a plan that doesn't, naming what
+to leave out. P-UI1 on Claude Code 2.1.340 (2026-12-09): a line of 66 to 70 columns
+wraps onto a second row of an 80-column approval prompt, and tidy's longest summary at
+70 hid its first line on 80×24. On 2.1.346 (2026-12-11) the prompt has two rows more,
+so 8 lines, not 10: a plan without ``from_now_on`` has at most 8 already, and one with
+it has no "From …" count lines, since its rule's or override's lines name every sender
+(``FAR_REACHING_MAX_LINES``). Those sender lines are what the rule keeps doing, so they
+never fold: a rule whose senders don't fit its two lines is refused.
 Folder paths and category names are the user's own words and may be
 right-to-left, so each sits in its line's «…» slot (``says.py``, review R2-2).
 Senders are addresses, which are ASCII. Nothing here is other people's text but the
@@ -56,13 +64,13 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from outlook_mcp.errors import AuthRequiredError, GraphAPIError
+from outlook_mcp.errors import RULE_LIST_DENIED, AuthRequiredError, GraphAPIError
 from outlook_mcp.folder_resolver import (
     _looks_like_graph_id,
     folder_path_part,
     resolve_folder_id,
 )
-from outlook_mcp.intents import budget, plans, shapes
+from outlook_mcp.intents import budget, inbox_rules, plans, shapes
 from outlook_mcp.intents.budget import BudgetExhausted, RequestBudget
 from outlook_mcp.intents.envelope import (
     build_envelope,
@@ -73,12 +81,13 @@ from outlook_mcp.intents.envelope import (
     suggestion,
     utc,
 )
-from outlook_mcp.intents.people import parse_time, sender_of
+from outlook_mcp.intents.people import parse_time, plain_address, row_address, sender_of
 from outlook_mcp.intents.says import (
     FROM_NOW_ON,
     PROMPT_WIDTH,
     SAYS_MAX_LINES,
     SLOT_MAX_WIDTH,
+    cleaned,
     display_width,
     slot,
     slot_line,
@@ -111,7 +120,7 @@ BY_SENDER_MAX = 10
 # Parents read above a folder before the walk must have reached the top. A folder
 # deeper than this is refused, never guessed to be outside a bin (review R2-1).
 FOLDER_DEPTH_MAX = 10
-LIST_SELECT = "id,from,receivedDateTime,subject,isRead,isReadReceiptRequested"
+LIST_SELECT = "id,from,receivedDateTime,subject,isRead,isReadReceiptRequested,flag,parentFolderId"
 CATEGORY_MAX = 255
 # Where an archive and a delete go: Graph's well-known names (§5.4: delete moves mail
 # to Deleted Items; it never hard-deletes).
@@ -150,7 +159,6 @@ _RULE_VERBS = {
     "mark_read": "mark as read",
     "categorize": "categorize",
 }
-_OVERRIDES = "/me/inferenceClassification/overrides"
 
 
 # ── The plan type's fields and strict check (§5.4) ────────────────────────
@@ -292,9 +300,19 @@ def rule_name(plan: Mapping[str, Any]) -> str:
     return f"outlook-mcp tidy {made:%Y-%m-%d} {plan['plan_id'][:6]}"
 
 
+# Outlook runs a rule only on mail that meets every one of its conditions, so a rule
+# with both addresses and domains would match nothing (decided in 7b step 2).
+MIXED_RULE = (
+    "A rule takes addresses or domains, not both: Outlook runs a rule only on mail that "
+    "meets every condition, so one rule with both would match nothing. Make one plan for "
+    "the addresses and one for the domains."
+)
+
+
 def rule_for(plan: Mapping[str, Any]) -> dict:
     """The rule a ``from_now_on="rule"`` plan would create: its senders, and the action
-    it keeps doing to their new mail (§5.4). Refuses an action no rule can take."""
+    it keeps doing to their new mail (§5.4). Refuses an action no rule can take, and
+    addresses and domains in one rule."""
     selection, action, target = plan["selection"], plan["action"], plan["target"]
     conditions: dict[str, Any] = {}
     if selection["from"]:
@@ -303,6 +321,8 @@ def rule_for(plan: Mapping[str, Any]) -> dict:
         conditions["sender_contains"] = list(selection["from_domain"])
     if not conditions:
         raise ValueError("from_now_on needs sender: a rule acts on mail from named senders.")
+    if len(conditions) > 1:
+        raise ValueError(MIXED_RULE)
     if action in ("archive", "move"):
         actions: dict[str, Any] = {"move_to_folder": target["folder_id"]}
     elif action == "delete":
@@ -413,6 +433,12 @@ def check(plan: Mapping[str, Any]) -> None:
     senders = plan["by_sender"]
     if senders != _sorted_senders(senders) or len({s["address"] for s in senders}) != len(senders):
         raise ValueError("by_sender is not sorted, or names a sender twice")
+    if (selection["from"] or selection["from_domain"]) and not all(
+        matches_sender({"from": {"emailAddress": {"address": s["address"]}}}, selection)
+        for s in senders
+    ):
+        # Every message was held to the selection when planned (review of a6a57fc, 1).
+        raise ValueError("by_sender names a sender the selection doesn't")
     if any(s["count"] < 1 for s in senders) or sum(s["count"] for s in senders) > covered:
         raise ValueError("by_sender counts more messages than the plan holds")
     oldest = shapes.check_utc(plan["oldest"]["received"], "oldest")
@@ -450,13 +476,6 @@ _WHERE = {
     ("well_known", "junkemail"): "That folder is Junk Email",
 }
 _READ_RECEIPTS = "Left out: {n} asking for a read receipt the sender could get"
-# P-UI1 on Claude Code 2.1.346: a plan with a rule whose senders take two lines, that also
-# leaves mail out for read receipts, has 8 lines before this run's senders. Folding the
-# rule's senders would hide what it keeps doing, so the plan is refused.
-NO_ROOM_FOR_SENDERS = (
-    "This plan's summary needs more lines than one approval shows, and a summary never "
-    "hides what a plan does. Name fewer senders, so the rule's senders fit on one line."
-)
 
 
 def _room(before: str, after: str = "", width: int = PROMPT_WIDTH) -> int:
@@ -532,6 +551,39 @@ def _path(path: str, before: str, after: str = "", *, width: int = PROMPT_WIDTH)
     return _from_left(parts[-1], room)
 
 
+# A plan that keeps acting shows the folder it files mail into whole (review of a6a57fc,
+# finding 2), and the folder it tidies too: `_path` cuts the middle, and
+# "«Clients/…/Reviews»" can stand for two folders. Refused, as an unshowable sender is,
+# never cut, in whatever room its line leaves at 62; a one-time tidy keeps the cut.
+FOLDER_CUT = (
+    "The folder {what} can't be shown whole on its line of the approval (a path of at most "
+    "{most} columns there, a quote or backslash counting 2), so nothing was planned: a plan "
+    "that keeps acting never shows a folder cut, since two folders that differ in the "
+    "middle would read the same. Pick a folder with a shorter path (nearer the top, or "
+    "renamed), or leave from_now_on out."
+)
+
+
+def _whole_folder(path: str, before: str, *, what: str) -> str:
+    room = _room(before)
+    if display_width(path) > room or slot(path, room) != path:
+        raise ValueError(FOLDER_CUT.format(what=what, most=room))
+    return path
+
+
+def _folder_shown(plan: Mapping[str, Any], path: str, before: str, *, what: str) -> str:
+    """A folder in a line's slot: whole for a plan that keeps acting, the folder it tidies
+    and the one it files into alike, else as ``_path`` fits it (the plan holds the whole
+    path)."""
+    if plan["from_now_on"] is not None:
+        return _whole_folder(path, before, what=what)
+    return _path(path, before)
+
+
+def _target_shown(plan: Mapping[str, Any], before: str, *, what: str) -> str:
+    return _folder_shown(plan, plan["target"]["folder_path"], before, what=what)
+
+
 def _messages(n: int) -> str:
     return f"{n:,} message" + ("" if n == 1 else "s")
 
@@ -546,7 +598,8 @@ def _action_line(plan: Mapping[str, Any]) -> str:
     messages = _messages(n)
     if action in ("archive", "move"):
         before = f"{action.capitalize()} {messages} to "
-        return slot_line(before, _path(target["folder_path"], before), width=PROMPT_WIDTH)
+        shown = _target_shown(plan, before, what="this plan moves mail to")
+        return slot_line(before, shown, width=PROMPT_WIDTH)
     if action == "categorize":
         return slot_line(f"Categorize {messages}: ", target["category"], width=PROMPT_WIDTH)
     return {
@@ -579,7 +632,8 @@ def _which_line(plan: Mapping[str, Any]) -> str:
     else:
         shown = count["total_display"] if count["exact"] else f"{count['total'] or read:,}+"
         before = f"Which: the oldest {read:,} of {shown} in "
-    return slot_line(before, _path(path, before), width=PROMPT_WIDTH)
+    shown_path = _folder_shown(plan, path, before, what="this plan tidies")
+    return slot_line(before, shown_path, width=PROMPT_WIDTH)
 
 
 def _received_line(plan: Mapping[str, Any]) -> str:
@@ -609,38 +663,14 @@ def _packed(openings: tuple[str, ...], parts: list[str]) -> tuple[list[str], lis
     return lines, rest
 
 
-def _one_sender_line(senders: list[Mapping[str, Any]], covered: int) -> str:
-    """This run's senders in one line, for a plan with ``from_now_on`` (P-UI1 on Claude
-    Code 2.1.346): "From a (60), b (40)" when every message's sender fits, else the top
-    ones that do and a count, "From a (31) and 69 from other senders". A sender that
-    doesn't fit is passed over and counted with the others, as ``_packed`` does."""
-
-    def line(parts: list[str], others: int) -> str:
-        count = f" and {others:,} from other senders" if others else ""
-        return "From " + ", ".join(parts) + count
-
-    shown: list[str] = []
-    counted = 0
-    for sender in senders:
-        trial = [*shown, f"{sender['address']} ({sender['count']:,})"]
-        if display_width(line(trial, covered - counted - sender["count"])) <= PROMPT_WIDTH:
-            shown, counted = trial, counted + sender["count"]
-    if not shown:
-        n = len(senders)
-        return f"From {n} sender{'' if n == 1 else 's'} with an address too long to show here"
-    return line(shown, covered - counted)
-
-
 def _sender_lines(plan: Mapping[str, Any], room: int) -> list[str]:
-    """The top senders in at most ``room`` lines (1 to 3): one "From" line, one "Also
-    from" line when there is room, then the messages from senders not shown. With one
-    line (a plan with ``from_now_on``), ``_one_sender_line``."""
+    """The top senders in at most ``room`` lines (2 or 3): one "From" line, one "Also
+    from" line when there is room, then the messages from senders not shown. A plan with
+    ``from_now_on`` has none: its rule's or override's lines name every sender."""
     senders = plan["by_sender"]
     covered = plan["count"]["covered"]
     if not senders:
         return ["From senders with no address Outlook can show"]
-    if room == 1:
-        return [_one_sender_line(senders, covered)]
     parts = [f"{s['address']} ({s['count']:,})" for s in senders]
     openings = ("From ", "Also from ")[: room - 1]
     lines, rest = _packed(openings, parts)
@@ -653,62 +683,165 @@ def _sender_lines(plan: Mapping[str, Any], room: int) -> list[str]:
     return lines
 
 
+# What a rule keeps doing, after "From now on, without asking: " (7b step 2, §12.12):
+# each within 62 columns at "10 senders", the most a rule names (a category's "new" and
+# mark-read's word order are what make them fit). A delete opens its own line.
+_RULE_FIRST = {
+    "archive": "archive new mail from {who}",
+    "move": "move new mail from {who}",
+    "categorize": "categorize mail from {who}",
+    "mark_read": "mark mail from {who} as read",
+}
+# §12.12: the override's first line, reworded to fit 62 (60 columns).
+OVERRIDE_FIRST = f"{FROM_NOW_ON}one sender's mail goes to Other"
+OVERRIDE_WAS_FOCUSED = "That sender is set to always go to Focused now"
+# A plan that keeps acting shows at most 8 lines (P-UI1 on Claude Code 2.1.346, 80×24,
+# 2026-12-11: the approval prompt gained two rows, and a 9th or 10th line pushed line 1,
+# "From now on, without asking: …", off the screen). Such a plan has no "From …" count
+# lines: its rule or override lines already name every sender. The summary checks the
+# cap itself, so it holds whatever `says.SAYS_MAX_LINES` is.
+FAR_REACHING_MAX_LINES = 8
+# A domain rule's sender lines say what Outlook matches: `senderContains` is a
+# substring, so "@t.co" also matches "@t.com" and "@t.co.evil.net" (review of 9c575ca,
+# S1). Said on the lines the person approves, at no extra line.
+_ADDRESS_OPENINGS = ("Rule senders: ", "More rule senders: ")
+_DOMAIN_OPENINGS = ("Senders containing: ", "Also containing: ")
+DOMAIN_RULE_NOTE = (
+    "A domain rule matches any sender whose address contains @ and the domain, such as "
+    "{example}: Outlook has no 'ends with' condition, so the rule is wider than the mail "
+    "this plan moves now. The summary says so ('Senders containing')."
+)
+# The senders a plan that keeps acting names on its own lines are what it keeps acting
+# on, so each is shown whole within 62 columns, or the plan is refused before any
+# request, saying what to leave out; nothing is cut (review of #317, N3: these plans
+# are carried out from 7b step 2, and an 8-line summary has one row to spare).
+_OVERRIDE_SENDER = "That sender: "
+OVERRIDE_SENDER_TOO_LONG = (
+    "That sender's address is longer than the {most} characters its line of the approval "
+    "shows whole, so nothing was planned. Leave from_now_on out: the messages can still be "
+    "tidied, and the sender's Focused Inbox setting changed in Outlook."
+)
+RULE_SENDER_TOO_LONG = (
+    "{n} of the rule's senders {be} longer than one line of the approval shows whole (an "
+    "address of at most {addresses} characters, a domain of at most {domains}), so nothing "
+    "was planned. Leave {them} out of sender, or leave from_now_on out."
+)
+RULE_SENDERS_TOO_MANY = (
+    "The rule's senders don't fit its two lines of the approval, so nothing was planned. "
+    "Name fewer senders, or shorter ones, and make another plan for the rest."
+)
+
+
+def _room_after(opening: str) -> int:
+    return PROMPT_WIDTH - display_width(opening)
+
+
+def _override_line(address: str) -> str:
+    line = _OVERRIDE_SENDER + address
+    if display_width(line) > PROMPT_WIDTH:
+        raise ValueError(OVERRIDE_SENDER_TOO_LONG.format(most=_room_after(_OVERRIDE_SENDER)))
+    return line
+
+
+def _rule_sender_lines(senders: list[str], domains: bool) -> list[str]:
+    """A rule's senders in its two lines, each whole, or a refusal naming what to leave
+    out: senders too long for any line, or too many for two."""
+    openings = _DOMAIN_OPENINGS if domains else _ADDRESS_OPENINGS
+    packed, rest = _packed(openings, senders)
+    if not rest:
+        return packed
+    too_long = [s for s in rest if display_width(openings[0] + s) > PROMPT_WIDTH]
+    if too_long:
+        raise ValueError(
+            RULE_SENDER_TOO_LONG.format(
+                n=len(too_long),
+                be="is" if len(too_long) == 1 else "are",
+                them="it" if len(too_long) == 1 else "them",
+                addresses=_room_after(_ADDRESS_OPENINGS[0]),
+                domains=_room_after(_DOMAIN_OPENINGS[0] + "@"),
+            )
+        )
+    raise ValueError(RULE_SENDERS_TOO_MANY)
+
+
+def check_lasting_senders(selection: Mapping[str, Any], from_now_on: str | None) -> None:
+    """Before any request: refuses a plan that keeps acting whose own lines couldn't show
+    every sender it names whole (the same lines ``summarize`` writes)."""
+    if from_now_on == "other":
+        _override_line(selection["from"][0])
+    elif from_now_on == "rule":
+        domains = ["@" + d for d in selection["from_domain"]]
+        _rule_sender_lines(domains or list(selection["from"]), bool(domains))
+
+
 def _from_now_on_lines(plan: Mapping[str, Any]) -> list[str]:
     later = plan["from_now_on"]
     if later is None:
         return []
     if "override" in later:
-        return [
-            f"{FROM_NOW_ON}new mail from one sender goes to Other",
-            f"That sender: {later['override']['address']}",
-        ]
+        lines = [OVERRIDE_FIRST, _override_line(later["override"]["address"])]
+        if later["override"]["was"] == "focused":
+            # The person once pinned this sender to Focused; this undoes that (review
+            # of 9c575ca, N2). An override's worst case is 8 lines with this one.
+            lines.append(OVERRIDE_WAS_FOCUSED)
+        return lines
     rule, action, target = later["rule"], plan["action"], plan["target"]
-    senders = [*rule["conditions"].get("from_addresses", [])]
-    senders += rule["conditions"].get("sender_contains", [])
-    who = "1 sender" if len(senders) == 1 else f"{len(senders)} senders"
+    domains = ["@" + d for d in rule["conditions"].get("sender_contains", [])]
+    # A rule names addresses or domains, never both (`rule_for`). A domain is shown as
+    # the rule writes it, `@` + the domain, on lines that say it is contained (S1).
+    senders = domains or [*rule["conditions"].get("from_addresses", [])]
+    noun = "domain" if domains else "sender"
+    who = f"1 {noun}" if len(senders) == 1 else f"{len(senders)} {noun}s"
     if action == "delete":
         lines = [f"From now on, without asking, DELETE new mail from {who}"]
         lines.append("The rule moves it to Deleted Items")
     else:
-        lines = [f"{FROM_NOW_ON}{_RULE_VERBS[action]} new mail from {who}"]
+        lines = [FROM_NOW_ON + _RULE_FIRST[action].format(who=who)]
         if action in ("archive", "move"):
             before = "The rule moves it to "
-            lines.append(
-                slot_line(before, _path(target["folder_path"], before), width=PROMPT_WIDTH)
-            )
+            shown = _target_shown(plan, before, what="this rule files new mail into")
+            lines.append(slot_line(before, shown, width=PROMPT_WIDTH))
         elif action == "categorize":
-            # A rule is far-reaching and blocked in 1.36: its lines are 7b step 2's, and
-            # this one keeps the width that shows a 35-column category whole.
-            lines.append(slot_line("The rule adds the category ", target["category"]))
+            # 21 columns before the slot leave room for the 35 a category may have.
+            lines.append(slot_line("The rule's category: ", target["category"], width=PROMPT_WIDTH))
         else:
             lines.append("The rule marks it read")
-    packed, rest = _packed(("Rule senders: ", "More rule senders: "), senders)
-    if rest:
-        raise ValueError(
-            "These senders don't fit in one rule's summary. Make one plan per few senders."
-        )
-    return lines + packed
+    return lines + _rule_sender_lines(senders, bool(domains))
 
 
 def summarize(plan: Mapping[str, Any]) -> list[str]:
     """``says`` for a tidy plan: what keeps acting first, then what this run does, where
-    a moved message lands when that is a bin, what was left out, and from whom."""
+    a moved message lands when that is a bin, what was left out, and from whom.
+
+    A plan that keeps acting holds to ``FAR_REACHING_MAX_LINES`` (8) and has no "From …"
+    count lines: its rule's or override's lines name the senders. Its worst case is 7
+    (the rule's 4, the action, which, received), 8 for a blocked rule with a read-receipt
+    line; an override's is 8 (its 2, a sender pinned to Focused, the action, a bin's line,
+    read receipts, which, received). A plan that would pass 8 is refused, never cut, so
+    line 1 is never the one an approval prompt hides."""
     head = [*_from_now_on_lines(plan), _action_line(plan), *_where_lines(plan)]
     if plan["read_receipts"]:
         head.append(_READ_RECEIPTS.format(n=plan["read_receipts"]))
     head += [_which_line(plan), _received_line(plan)]
-    # Without from_now_on at most 5 lines come before the senders (the action, where,
-    # read receipts, which, received), so 3 remain for them. With it, up to 8 (a rule's
-    # 4, the action, read receipts, which and received; a rule never moves into a bin):
-    # 1 or 2 remain, or none, and then the plan is refused (P-UI1, Claude Code 2.1.346).
-    room = min(3, SAYS_MAX_LINES - len(head))
-    if room < 1:
-        raise ValueError(NO_ROOM_FOR_SENDERS)
-    lines = [*head, *_sender_lines(plan, room)]
-    # The last check (review of #312, N4): a plan that can be carried out never shows a
-    # line its approval prompt would wrap. A template that grows past 62 refuses the plan
+    if plan["from_now_on"] is not None:
+        if len(head) > FAR_REACHING_MAX_LINES:
+            raise ValueError(
+                f"This plan's summary would pass the {FAR_REACHING_MAX_LINES} lines an "
+                "approval of a standing rule shows whole, so nothing was planned."
+            )
+        lines = head
+    else:
+        # At most 5 lines come before the senders here (the action, a bin's line, read
+        # receipts, which and received), so 3 remain for them.
+        room = min(3, SAYS_MAX_LINES - len(head))
+        if room < 2:
+            raise ValueError(f"this plan's summary would pass {SAYS_MAX_LINES} lines")
+        lines = [*head, *_sender_lines(plan, room)]
+    # The last check (review of #312, N4; a rule's and an override's lines too from 7b
+    # step 2): a plan never shows a line its approval prompt would wrap. A line that
+    # grows past 62 (an override's sender too long for its line, say) refuses the plan
     # rather than push line 1 off an 80x24 screen.
-    if plan["from_now_on"] is None and any(display_width(x) > PROMPT_WIDTH for x in lines):
+    if any(display_width(x) > PROMPT_WIDTH for x in lines):
         raise ValueError(
             f"A line of this plan's summary is wider than the {PROMPT_WIDTH} columns an "
             "approval shows, so nothing was planned."
@@ -726,13 +859,10 @@ def by_sender(rows: list[Mapping[str, Any]]) -> list[dict]:
     """The top senders of the planned messages, by count, then address."""
     counts: Counter[str] = Counter()
     for row in rows:
-        address, _ = sender_of(dict(row))
-        if address is None:
-            continue
-        try:
-            counts[validate_email(address.lower())] += 1
-        except ValueError:
-            continue
+        # ASCII and one valid address, as the selection is matched (review of 07e17c3).
+        address = row_address(dict(row))
+        if address is not None:
+            counts[address] += 1
     entries = [{"address": a, "count": c} for a, c in counts.items()]
     return _sorted_senders(entries)[:BY_SENDER_MAX]
 
@@ -861,14 +991,80 @@ def membership_filter(plan: Mapping[str, Any]) -> str:
 
 
 def matches_sender(row: Mapping[str, Any], selection: Mapping[str, Any]) -> bool:
-    """A scan's local sender test: an address named, or one at a domain named (§4.2)."""
-    address, _ = sender_of(dict(row))
+    """The local sender test (§4.2): an address named, or one whose domain, after its
+    one "@", is a domain named, exactly. ASCII only (``people.plain_address``): a
+    non-ASCII or malformed address matches nothing (review of 07e17c3)."""
+    address = row_address(dict(row))
     if address is None:
         return False
-    address = address.lower()
     if address in selection["from"]:
         return True
-    return any(address.endswith("@" + domain) for domain in selection["from_domain"])
+    return address.rpartition("@")[2] in selection["from_domain"]
+
+
+def in_selection(
+    row: Mapping[str, Any],
+    selection: Mapping[str, Any],
+    action: str,
+    as_of: str,
+    folder_id: str,
+    *,
+    membership: bool = False,
+) -> bool | None:
+    """Whether a listed row is one the selection means, checked here on what the row
+    carries, never on Graph's ``$filter`` alone (review of a6a57fc, finding 1): a plan
+    with ``from_now_on`` names its senders only in its rule's or override's lines, so
+    every message it acts on must provably be from them. The same clauses as
+    ``clauses`` and ``plan_filter`` (the membership listing leaves out the action's own
+    effect, as its filter does): a sender named (an address exactly, or one at a domain
+    named, as ``matches_sender``), received in the window up to ``as_of``, the read state
+    and, for unflag, the flag. ``None`` when the row lacks what a clause needs: the
+    stricter reading, never acted on. The row's folder is held too: its
+    ``parentFolderId`` must be ``folder_id``, the folder the plan tidies (review of
+    07e17c3, nit 4)."""
+    parent = row.get("parentFolderId")
+    if not isinstance(parent, str):
+        return None
+    if parent != folder_id:
+        return False
+    if selection["from"] or selection["from_domain"]:
+        if row_address(dict(row)) is None:
+            return None
+        if not matches_sender(row, selection):
+            return False
+    received = parse_time(row.get("receivedDateTime"))
+    if received is None:
+        return None
+    if received < parse_time(selection["newer_than"] or RECEIVED_FLOOR):
+        return False
+    older = selection["older_than"]
+    if older is not None and older <= as_of:
+        if received >= parse_time(older):
+            return False
+    elif received > parse_time(as_of):
+        return False
+    own_effect = membership and action in ("mark_read", "mark_unread", "unflag")
+    if selection["unread"] is not None and not (own_effect and action != "unflag"):
+        if not isinstance(row.get("isRead"), bool):
+            return None
+        if row["isRead"] is selection["unread"]:
+            return False
+    if action == "unflag" and not own_effect:
+        flag = row.get("flag")
+        status = flag.get("flagStatus") if isinstance(flag, Mapping) else None
+        if not isinstance(status, str):
+            return None
+        if status != "flagged":
+            return False
+    return True
+
+
+# What the answer says when a listing held rows the selection doesn't mean (finding 1).
+OUTSIDE_SELECTION = (
+    "Graph listed {n} message{s} that this selection doesn't match, or that couldn't be "
+    "checked against it (sender, received time, read state); left out of the plan and "
+    "never acted on. The count of matching mail is shown as at least what was kept."
+)
 
 
 # ── Arguments ─────────────────────────────────────────────────────────────
@@ -885,17 +1081,24 @@ def parse_senders(sender: list[str] | None) -> tuple[list[str], list[str]]:
     for entry in sender:
         if not isinstance(entry, str) or not entry.strip():
             raise ValueError("sender takes addresses (a@b.com) or domains (b.com).")
-        value = entry.strip().lower()
-        if "@" in value:
-            try:
-                validate_email(value)
-            except ValueError:
-                raise ValueError(f"sender: {value[:60]!r} is not an address.") from None
+        text = entry.strip()
+        # Checked as written, then lowercased (review of eccb77c, finding 1): a KELVIN
+        # SIGN lowercases to "k", so a look-alike sender would plan for the real one.
+        if not text.isascii():
+            raise ValueError(
+                f"sender: {text[:60]!r} has a character outside ASCII; an address or domain "
+                "here is ASCII only, so a look-alike never stands for the sender it imitates."
+            )
+        if "@" in text:
+            value = plain_address(text)
+            if value is None:
+                raise ValueError(f"sender: {text[:60]!r} is not an address (ASCII, with one @).")
             if value not in addresses:
                 addresses.append(value)
         else:
+            value = text.lower()
             if not is_domain(value):
-                raise ValueError(f"sender: {value[:60]!r} is not an address or a domain.")
+                raise ValueError(f"sender: {text[:60]!r} is not an address or a domain.")
             if value not in domains:
                 domains.append(value)
     if len(addresses) > SENDER_ADDRESSES_MAX or len(domains) > SENDER_DOMAINS_MAX:
@@ -952,11 +1155,43 @@ def selection_from(
 # ── Reading (§4.3, §5.4) ──────────────────────────────────────────────────
 
 
+def _plain_name(name: object) -> str:
+    text = "".join(c for c in str(name or "") if unicodedata.category(c) not in shapes.NOT_PLAIN)
+    return " ".join(text.split()) or "(no name)"
+
+
 def _shown_name(name: object) -> str:
     """A folder's display name as one plain line: control, format and separator
     characters taken out. The «…» slot cleans it again for ``says``."""
-    text = "".join(c for c in str(name or "") if unicodedata.category(c) not in shapes.NOT_PLAIN)
-    return folder_path_part(" ".join(text.split()) or "(no name)")
+    return folder_path_part(_plain_name(name))
+
+
+def _name_shown_as_is(name: object) -> bool:
+    """Whether a folder's name reads in a summary exactly as it is: nothing taken out
+    or run together, and not empty. Two folders whose names differ only in what
+    ``_plain_name`` drops read the same (review of 07e17c3, finding 1). A "/" written
+    "//" in a path is notation, not a change, unless it opens or ends the name: then
+    "A/" › "B" and "A" › "/B" both read "A///B" (review of eccb77c, nit 2). What the
+    «…» slot itself would change (``says.cleaned``, NFC) counts too, so such a name
+    gets this reason rather than a length one (nit 3)."""
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and _plain_name(name) == name
+        and not name.startswith("/")
+        and not name.endswith("/")
+        and cleaned(name) == name
+        and unicodedata.normalize("NFC", name) == name
+    )
+
+
+# A plan that keeps acting refuses a folder whose name the summary can't show as it is.
+FOLDER_NAME_HIDDEN = (
+    "The folder {what} has a name the summary can't show as it is (invisible or control "
+    "characters, or spaces run together or at its ends, or no name), so two folders could "
+    "read the same; nothing was planned. Rename the folder in Outlook, or leave "
+    "from_now_on out."
+)
 
 
 async def well_known_ids(graph: IntentGraph) -> dict[str, str]:
@@ -998,10 +1233,19 @@ async def read_folder(graph: IntentGraph, ref: str, known: Mapping[str, str]) ->
     in a name as "//"); ``well_known``, the name of the well-known folder it is, if any;
     and ``within``, the bin it sits below (``deleteditems`` or ``junkemail``), if any.
     The last two come from the folder ids walked, never from a display name."""
+    return (await read_folder_as_named(graph, ref, known))[0]
+
+
+async def read_folder_as_named(
+    graph: IntentGraph, ref: str, known: Mapping[str, str]
+) -> tuple[dict, bool]:
+    """``read_folder``, and whether every name on its path is shown as it is
+    (``_name_shown_as_is``): what a plan that keeps acting needs (review of 07e17c3)."""
     select = {"$select": "id,displayName,parentFolderId"}
     row = await graph.get(f"/me/mailFolders/{quote(ref, safe='')}", select, ids=False)
     folder_id = shapes.check_id(row.get("id"), "folder id")
     names = [_shown_name(row.get("displayName"))]
+    as_is = _name_shown_as_is(row.get("displayName"))
     above_ids: list[str] = []
     parent = row.get("parentFolderId")
     root = known["msgfolderroot"]
@@ -1020,6 +1264,7 @@ async def read_folder(graph: IntentGraph, ref: str, known: Mapping[str, str]) ->
         above_ids.append(parent)
         above = await graph.get(f"/me/mailFolders/{quote(parent, safe='')}", select, ids=False)
         names.insert(0, _shown_name(above.get("displayName")))
+        as_is = as_is and _name_shown_as_is(above.get("displayName"))
         parent = above.get("parentFolderId")
     if not reached:
         shown = "/".join(names)[-80:]
@@ -1029,14 +1274,25 @@ async def read_folder(graph: IntentGraph, ref: str, known: Mapping[str, str]) ->
         (n for n, i in known.items() if i == folder_id and n != "msgfolderroot"), None
     )
     within = next((b for b in BINS if known.get(b) in above_ids), None)
-    return {"folder_id": folder_id, "folder_path": path, "well_known": well_known, "within": within}
+    folder = {
+        "folder_id": folder_id,
+        "folder_path": path,
+        "well_known": well_known,
+        "within": within,
+    }
+    return folder, as_is
 
 
 async def _listing(
     graph: IntentGraph, folder_id: str, selection: Mapping[str, Any], action: str, as_of: str
-) -> tuple[list[dict], int | None, bool, int | None]:
-    """The matching rows, oldest first, with the total, whether it is exact, and how many
-    a scan read."""
+) -> tuple[list[dict], int | None, bool, int | None, int]:
+    """The matching rows, oldest first, with the total, whether it is exact, how many a
+    scan read, and how many listed rows were left out as outside the selection.
+
+    Every row is held to the selection here (``in_selection``), not on Graph's word:
+    one Graph lists that the selection doesn't mean is left out and counted, and the
+    count Graph gave for that listing is then shown as at least what was kept. A scan
+    matches senders itself, so another sender's mail there is not counted."""
     params: dict[str, Any] = {
         "$filter": plan_filter(selection, action, as_of),
         "$orderby": "receivedDateTime asc",
@@ -1047,43 +1303,63 @@ async def _listing(
         params["$top"] = plans.TIDY_MAX_MESSAGES
         params["$count"] = "true"
         body = await graph.get(path, params)
-        rows = [r for r in body.get("value") or [] if isinstance(r, dict)]
+        listed = [r for r in body.get("value") or [] if isinstance(r, dict)]
+        rows = [r for r in listed if in_selection(r, selection, action, as_of, folder_id) is True]
+        outside = len(listed) - len(rows)
+        if outside:
+            return rows, len(rows), False, None, outside
         counted = body.get("@odata.count")
         if isinstance(counted, int) and not isinstance(counted, bool) and counted >= len(rows):
-            return rows, counted, True, None
+            return rows, counted, True, None, 0
         if not body.get("@odata.nextLink"):
-            return rows, len(rows), True, None
-        return rows, len(rows), False, None
+            return rows, len(rows), True, None, 0
+        return rows, len(rows), False, None, 0
     params["$top"] = SCAN_TOP
     body = await graph.get(path, params)
     matched: list[dict] = []
     scanned = 0
+    outside = 0
     for page_number in range(SCAN_PAGES):
         page = [r for r in body.get("value") or [] if isinstance(r, dict)]
         scanned += len(page)
-        matched += [r for r in page if matches_sender(r, selection)]
+        for row in page:
+            if not matches_sender(row, selection):
+                continue
+            if in_selection(row, selection, action, as_of, folder_id) is True:
+                matched.append(row)
+            else:
+                outside += 1
         link = body.get("@odata.nextLink")
         if not link:
-            return matched, len(matched), True, scanned
+            return matched, len(matched), not outside, scanned, outside
         if page_number + 1 < SCAN_PAGES:
             body = await graph.follow(link)
-    return matched, len(matched), False, scanned
+    return matched, len(matched), False, scanned, outside
 
 
 async def _override_was(graph: IntentGraph, address: str) -> str | None:
-    """The sender's Focused Inbox override as it is now, or ``None``: at most 5 pages."""
-    body = await graph.get(_OVERRIDES, ids=False)
-    for page_number in range(5):
-        for row in body.get("value") or []:
-            sender = row.get("senderEmailAddress") if isinstance(row, dict) else None
-            if isinstance(sender, dict) and str(sender.get("address") or "").lower() == address:
-                value = row.get("classifyAs")
-                return value if value in ("focused", "other") else None
-        link = body.get("@odata.nextLink")
-        if not link or page_number == 4:
-            return None
-        body = await graph.follow(link, ids=False)
-    return None
+    """The sender's Focused Inbox override as it is now, or ``None``: at most 5 pages,
+    read as the carry-out reads it (``inbox_rules.read_override``; review N4). Not found
+    in a listing that didn't end refuses: what it is now can't be told."""
+    row, whole = await inbox_rules.read_override(graph, address)
+    if row is None and not whole:
+        raise ValueError(
+            "Focused Inbox holds more sender settings than this server reads (5 pages), so "
+            "this sender's can't be told. Change it in Outlook's settings."
+        )
+    return inbox_rules.classify_as(row)
+
+
+async def _rules_listable(graph: IntentGraph) -> None:
+    """A rule plan reads the inbox rules' first page before it is stored: some personal
+    mailboxes refuse every rules listing, and the plan could never be carried out there
+    (review of 9c575ca, B1). A 403 says why in ``RULE_LIST_DENIED``'s words."""
+    try:
+        await graph.get(inbox_rules.RULES, ids=False)
+    except GraphAPIError as error:
+        if error.status_code == 403:
+            error.action = RULE_LIST_DENIED
+        raise
 
 
 _OUTBOX = (
@@ -1246,10 +1522,13 @@ async def plan_tidy(
     )
     if from_now_on == "rule" and not (selection["from"] or selection["from_domain"]):
         raise ValueError('from_now_on="rule" needs sender: a rule acts on named senders.')
+    if from_now_on == "rule" and selection["from"] and selection["from_domain"]:
+        raise ValueError(MIXED_RULE)
     if from_now_on == "rule" and action not in (*_RULE_VERBS, "delete"):
         raise ValueError(f"A rule can't keep doing {action}. Leave from_now_on out.")
     if from_now_on == "other":
         override_for(selection, None)
+    check_lasting_senders(selection, from_now_on)
     if not signed_in:
         raise AuthRequiredError()
     as_of = utc(moment)
@@ -1259,23 +1538,32 @@ async def plan_tidy(
         sdk = counted(graph_client.sdk_client, spent, graph.limiter)
         try:
             known = await well_known_ids(graph)
-            source = await read_folder(graph, await resolve_folder_id(sdk, folder), known)
+            source, source_as_is = await read_folder_as_named(
+                graph, await resolve_folder_id(sdk, folder), known
+            )
+            if from_now_on is not None and not source_as_is:
+                raise ValueError(FOLDER_NAME_HIDDEN.format(what="this plan tidies"))
             if source["well_known"] == "outbox":
                 raise ValueError(_OUTBOX)
             target: dict | None = None
             if action in MOVES:
                 ref = _WELL_KNOWN_TARGET.get(action) or await resolve_folder_id(sdk, str(to))
-                target = await read_folder(graph, ref, known)
+                target, target_as_is = await read_folder_as_named(graph, ref, known)
+                if from_now_on is not None and not target_as_is:
+                    what = "a rule files new mail into" if from_now_on == "rule" else "it moves to"
+                    raise ValueError(FOLDER_NAME_HIDDEN.format(what=what))
                 check_target(action, to, target, source, from_now_on)
             elif category is not None:
                 target = {"category": category}
-            rows, total, exact, scanned = await _listing(
+            rows, total, exact, scanned, outside = await _listing(
                 graph, source["folder_id"], selection, action, as_of
             )
             rows, withheld = left_out(rows, action, target)
             was = None
             if from_now_on == "other" and rows:
                 was = await _override_was(graph, selection["from"][0])
+            if from_now_on == "rule" and rows:
+                await _rules_listable(graph)
         except BudgetExhausted:
             raise ValueError(
                 f"Planning used up this call's {spent.limit} requests, most likely finding "
@@ -1294,6 +1582,14 @@ async def plan_tidy(
     }
     if withheld:
         understood["read_receipts_left_out"] = withheld
+    if outside:
+        understood["outside_selection_left_out"] = outside
+        understood["outside_selection"] = OUTSIDE_SELECTION.format(
+            n=outside, s="" if outside == 1 else "s"
+        )
+    if from_now_on == "rule" and selection["from_domain"]:
+        example = f"@{selection['from_domain'][0]}.example.net"
+        understood["rule_matches"] = DOMAIN_RULE_NOTE.format(example=example)
     items = _message_items(rows)
     if not rows:
         env = build_envelope(
@@ -1340,8 +1636,13 @@ async def plan_tidy(
     else:
         preview = _preview(plan_store.issue(plan))
         plan_id, outcome = plan["plan_id"], "planned"
-        # A stored plan routes `mailbox` in this version: a far-reaching one is blocked.
-        offers = [suggestion("carry_out", "outlook_carry_out", {"plan_id": plan_id})]
+        # The act tool the plan's route names (§1.7): the far-reaching one for a rule or
+        # an override (7b step 2). Each named as written, so the hint scan reads it.
+        if plan["route"] == plans.FAR_REACHING:
+            offer = suggestion("carry_out", "outlook_carry_out_far_reaching", {"plan_id": plan_id})
+        else:
+            offer = suggestion("carry_out", "outlook_carry_out", {"plan_id": plan_id})
+        offers = [offer]
     env = build_envelope(
         tool=TOOL,
         outcome=outcome,

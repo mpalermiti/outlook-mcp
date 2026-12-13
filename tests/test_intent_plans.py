@@ -19,6 +19,7 @@ from tests.intent_plan_fakes import (
     ACCOUNT,
     MARK,
     NOW,
+    SHIPPED_BUILT,
     ZONE,
     clear_item,
     event_ref,
@@ -646,7 +647,7 @@ def test_a_plan_that_can_be_carried_out_is_not_blocked():
                     "rule": {
                         "name": "outlook-mcp tidy 2026-12-03 abcdef",
                         "conditions": {"from_addresses": ["n@example.com"]},
-                        "actions": {"mark_as_read": True},
+                        "actions": {"move_to_folder": "AAMkArchive"},
                         "deletes": False,
                     }
                 },
@@ -657,9 +658,9 @@ def test_a_plan_that_can_be_carried_out_is_not_blocked():
     ],
     ids=["read-only", "category", "setting"],
 )
-def test_a_blocked_plan_is_for_review_only(config, plan_kwargs, reason, fragment, monkeypatch):
-    # As if the far-reaching act tool were built (7b), so each reason shows on its own.
-    monkeypatch.setattr(plans, "BUILT_ACT_TOOLS", frozenset(plans.ACT_TOOLS.values()))
+def test_a_blocked_plan_is_for_review_only(config, plan_kwargs, reason, fragment):
+    # The stand-ins count every type as built (`register_kinds`), so each reason shows
+    # on its own.
     plan = make(**plan_kwargs)
     blocked = plans.blocked_for(config, plan)
     assert blocked is not None
@@ -737,14 +738,20 @@ def test_markers_and_transaction_ids():
         plans.plan_marker("not-a-plan-id", 0)
 
 
-def test_a_far_reaching_plan_needs_a_later_version_until_its_act_tool_is_built():
-    # 7a registers only outlook_carry_out: a far-reaching plan is for review only, and
-    # that reason comes first, whatever else is withheld.
-    assert plans.BUILT_ACT_TOOLS == frozenset({"outlook_carry_out"})
+def test_a_type_not_built_for_its_route_needs_a_later_version(monkeypatch):
+    # §12.8: `BUILT` names the types each route carries out in this version. A schedule
+    # with people is far-reaching, which 7b-2 builds: for review only, and that reason
+    # comes first, whatever else is withheld.
+    monkeypatch.setattr(plans, "BUILT", SHIPPED_BUILT)
+    assert SHIPPED_BUILT == {
+        "mailbox": frozenset({"tidy", "schedule", "undo"}),
+        "far_reaching": frozenset({"tidy", "undo"}),
+    }
     plan = make("schedule", [schedule_item(attendees=("s@example.com",))])
+    assert plans.is_built(plan) is False
     blocked = plans.blocked_for(Config(read_only=True), plan)
     assert blocked["later_version"] is True and blocked["read_only"] is True
-    assert "outlook_carry_out_far_reaching" in blocked["message"]
+    assert "a schedule plan that reaches other people or keeps acting" in blocked["message"]
     assert "a later version" in blocked["message"]
     preview = plans.review_only(plan, blocked)
     assert (
@@ -753,3 +760,69 @@ def test_a_far_reaching_plan_needs_a_later_version_until_its_act_tool_is_built()
     mailbox = make("schedule", [schedule_item()])
     assert plans.blocked_for(Config(), mailbox) is None
     assert plans.blocked_for(Config(read_only=True), mailbox)["later_version"] is False
+
+
+# ── 7b step 2: what keeps acting is one more unit, and a rule's actions ───
+
+
+_RULE = {
+    "rule": {
+        "name": "outlook-mcp tidy 2026-12-03 abcdef",
+        "conditions": {"from_addresses": ["n@example.com"]},
+        "actions": {"move_to_folder": "AAMkArchive"},
+        "deletes": False,
+    }
+}
+
+
+def test_a_tidy_that_keeps_acting_has_one_unit_more():
+    """§12.12: the rule or override is the plan's last item, number N+1, after the N
+    messages; it names nothing yet (the rule has no id until it is made)."""
+    plan = make("tidy", from_now_on=_RULE)
+    assert plans.item_count(plan) == 4
+    assert plans.item_ref(plan, 2) == "AAMkMessage2"
+    assert plans.item_ref(plan, 3) is None
+    assert plans.skippable(plan) == 3
+    assert plans.skippable(make("tidy")) == 3
+    assert plans.skippable(make("clear_time", [clear_item(), clear_item(n=2)])) == 2
+
+
+def test_skip_never_names_what_keeps_acting():
+    plan = make("tidy", from_now_on=_RULE)
+    assert plans.parse_skip([3], plans.skippable(plan), lasting=True) == frozenset({2})
+    with pytest.raises(ValueError, match="rule or override"):
+        plans.parse_skip([4], plans.skippable(plan), lasting=True)
+    with pytest.raises(ValueError, match="there is no item 5"):
+        plans.parse_skip([5], plans.skippable(plan), lasting=True)
+
+
+@pytest.mark.parametrize(
+    ("actions", "built"),
+    [
+        ({"move_to_folder": "AAMkArchive"}, True),
+        ({"assign_categories": ["Receipts"]}, True),
+        ({"mark_as_read": True}, False),
+        ({"delete": True}, False),
+    ],
+)
+def test_a_rule_that_marks_read_or_deletes_is_not_built(actions, built):
+    """§12.12: until the read-receipt check passes with the owner's setting, a rule that
+    marks mail read or deletes it is not built, whatever `BUILT` says of tidy."""
+    rule = {"rule": {**_RULE["rule"], "actions": actions, "deletes": "delete" in actions}}
+    plan = make("tidy", from_now_on=rule)
+    assert plans.is_built(plan) is built
+    blocked = plans.blocked_for(Config(mailbox_settings_write=True), plan)
+    if built:
+        assert blocked is None
+    else:
+        assert blocked["later_version"] is True
+        assert "marks mail read or deletes it" in blocked["message"]
+
+
+def test_a_type_with_no_summarizer_or_an_unknown_type_is_never_built(monkeypatch):
+    plan = make("clear_time")
+    assert plans.is_built(plan)
+    monkeypatch.delitem(plans.KINDS, "clear_time")
+    assert not plans.is_built(plan)
+    assert not plans.is_built({**plan, "type": "mystery"})
+    assert not plans.is_built({"type": "tidy"})
