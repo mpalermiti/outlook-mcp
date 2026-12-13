@@ -348,7 +348,15 @@ async def test_p_s2_b_two_sends_of_one_deferred_draft(client, config, me, sends,
 
     The pair is watched until ``DEFERRED_GRACE`` past the send time (the find returns
     early only once both copies are in), and Drafts is never purged before then, whatever
-    ends the test: a purge would take a copy that hadn't gone yet."""
+    ends the test: a purge would take a copy that hadn't gone yet.
+
+    What this holds is the double send: never two copies. Live on 2026-12-11 and
+    2026-12-12, no copy came at all: the sends answered `sent` and 403
+    `ErrorAccessDenied`, and 733 s past the send time nothing had reached the pair, A's
+    Sent Items or Outbox, and no delivery report had come back (evals probe p48), while a
+    single deferred send through `outlook_send` that afternoon arrived once after its
+    time. So a deferred draft sent twice at once is not sent (contracts §18); zero copies
+    is recorded, not failed."""
     _reserve(sends, 2)
     marker = _marker("p-s2-b")
     at = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=10)
@@ -366,7 +374,7 @@ async def test_p_s2_b_two_sends_of_one_deferred_draft(client, config, me, sends,
             f"{round((datetime.now(timezone.utc) - at).total_seconds())} s past the send time",
             stacklevel=2,
         )
-        assert 1 <= len(got) <= 2, f"{len(got)} copies reached the pair"
+        assert len(got) <= 1, f"{len(got)} copies reached the pair: Graph sent it twice"
     finally:
         # The purge runs however the wait ends: interrupted (Ctrl-C), the copy still in
         # Drafts is purged before it can go, rather than left to send after the run
