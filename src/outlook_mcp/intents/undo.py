@@ -53,12 +53,13 @@ or a ``$ref``. All of that happens before any request.
 time and again at carry-out, each time found in the inbox rules listing, read once per
 call (never a ``GET`` by its id, which Graph answers 500 for a rule that doesn't exist,
 live 2026-12-13). Absent from a listing that reached its end is ``gone``; a listing that
-failed, or didn't end without it, raises. It is deleted only while it is switched on
-and everything but its place in the order is as the receipt's ``snapshot`` recorded it
-(``inbox_rules.matches_snapshot``); otherwise it is ``changed_since`` and left as the
-person has it. A rule has no etag: the listing's row is the precondition (§5.11). Its
-delete can't be undone, and it changes what keeps acting, so
-the plan routes ``far_reaching`` and needs ``mail_rules`` and ``mailbox_settings_write``;
+failed, wasn't a proper listing, or didn't end without it, raises. It is deleted only
+while it is switched on and everything but its place in the order is as the receipt's
+``snapshot`` recorded it (``inbox_rules.matches_snapshot``); otherwise it is
+``changed_since`` and left as the person has it. A rule has no etag: its listing row,
+read at the start of the carry-out, before the messages' writes, is the precondition
+(§5.11). Its delete can't be undone, and it changes what keeps acting, so the plan
+routes ``far_reaching`` and needs ``mail_rules`` and ``mailbox_settings_write``;
 the other reversals ride with it on ``outlook_carry_out_far_reaching`` (§5.2). It is
 written last, and only when no other item of the run was left unattempted (§12.8).
 Without a rule, an undo plan is ``mailbox``: it reaches no one and leaves nothing acting.
@@ -289,23 +290,33 @@ RULES_UNLISTED = (
     "The inbox holds more rules than this server lists ({pages} pages), so undo can't tell "
     "whether the rule tidy made is still there, and does nothing on a guess. Reverse this "
     "receipt by hand: delete that rule in Outlook's inbox rules if it is still there, and "
-    "move the mail back."
+    "move the mail back. Or remove rules you no longer use, so the list fits, and undo again."
+)
+RULE_LISTED_TWICE = (
+    "Graph's inbox rules listing holds one rule id twice, with different contents, so "
+    "which is the rule as it is now can't be told."
 )
 
 
 async def _rules_by_id(graph: IntentGraph, wanted: list[str]) -> dict[str, dict | None]:
     """Each rule in ``wanted`` as the inbox rules listing holds it, read once however many
-    (``inbox_rules.list_rules``, at most ``RULE_PAGES`` pages), or ``None`` for one a
-    listing that reached its end doesn't hold: gone.
+    (``inbox_rules.list_rules``, strict, at most ``RULE_PAGES`` pages), or ``None`` for one
+    a listing that reached its end doesn't hold: gone.
 
     Never a GET by id. Live, 2026-12-13: Graph answers a GET of a rule that doesn't exist
     (one deleted, or a made-up id) with 500 ``ErrorInternalServerError``, never 404, so
     that read can't tell a rule the person deleted in Outlook from a failure, and every
     undo of such a receipt refused (review S4 asks for ``gone``). A rule found is the live
-    rule, wherever the listing stopped. One not found in a listing that didn't reach its
-    end raises, as a failed listing does: nothing is planned or written on a guess."""
-    rows, whole = await inbox_rules.list_rules(graph)
-    listed = {row["id"]: row for row in rows if isinstance(row.get("id"), str)}
+    rule, wherever the listing stopped. Raised, so nothing is planned or written on a
+    guess: a failed listing; a page that isn't a proper listing (strict: a reply with no
+    list of rules each with its id reads as nothing, never as "gone"; review of 0383c90,
+    M1); one id listed twice with different contents (N2); and a rule not found in a
+    listing that didn't reach its end."""
+    rows, whole = await inbox_rules.list_rules(graph, strict=True)
+    listed: dict[str, dict] = {}
+    for row in rows:
+        if listed.setdefault(row["id"], row) != row:
+            raise inbox_rules.unreadable_rules(RULE_LISTED_TWICE)
     if not whole and any(rule_id not in listed for rule_id in wanted):
         raise ValueError(RULES_UNLISTED.format(pages=inbox_rules.RULE_PAGES))
     return {rule_id: listed.get(rule_id) for rule_id in wanted}
@@ -1287,10 +1298,12 @@ async def _write_single(
         call = lambda: graph.delete(path)  # noqa: E731
         return await act.send_one(claim, index, call, after=lambda reply: [], records=False)
     if op == "delete_rule":
-        # A rule has no etag: the rules listing just read is the precondition (§5.11,
-        # §12.12). What Graph answers a DELETE of a rule removed in the moment since is
-        # unproven (its GET answers 500): a 404 is `gone`, a 5xx `unknown_outcome`, and
-        # neither is sent again.
+        # A rule has no etag: the rules listing read at the start of this carry-out, before
+        # the messages' writes (up to 100, with any throttling waits), is the precondition
+        # (§5.11, §12.12). A change the person makes to the rule in that window isn't seen,
+        # as it wasn't when the rule was read by its id. What Graph answers a DELETE of a
+        # rule removed since is unproven (its GET answers 500): a 404 is `gone`, a 5xx
+        # `unknown_outcome`, and neither is sent again.
         path = inbox_rules.rule_path(item_id)
         call = lambda: graph.delete(path)  # noqa: E731
         return await act.send_one(claim, index, call, after=lambda reply: [], records=False)

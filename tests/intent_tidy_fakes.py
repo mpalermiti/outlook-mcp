@@ -109,8 +109,13 @@ class TidyMailbox:
     rules: list[dict] = field(default_factory=list)
     rules_page: int = 50
     rules_endless: bool = False
-    # Every rules listing answers this (status, body) instead, when set.
-    rules_listing: tuple[int, dict] | None = None
+    # Every rules listing page from `rules_listing_from` (0 is the first) answers this
+    # (status, body) or (status, body, headers) instead, when set: a failure, or a 200
+    # that isn't a listing, on the first page or a later one.
+    rules_listing: tuple | None = None
+    rules_listing_from: int = 0
+    # The next this many rules listing requests answer 429 with `Retry-After: 0`.
+    rules_throttled: int = 0
     # The next rule POST, or override write, answers this (status, body) instead; with
     # `rule_post_made` the rule is made first, as a 5xx that did happen would.
     rule_post: tuple[int, dict] | None = None
@@ -170,9 +175,12 @@ class TidyMailbox:
     # ── Inbox rules and Focused Inbox overrides (7b step 2) ─────────────
 
     def _list_rules(self, seen: Seen, match):
-        if self.rules_listing is not None:
-            return self.rules_listing
+        if self.rules_throttled:
+            self.rules_throttled -= 1
+            return (*error(429, "ApplicationThrottled"), {"Retry-After": "0"})
         start = int(seen.params.get("$skiptoken") or 0)
+        if self.rules_listing is not None and start // self.rules_page >= self.rules_listing_from:
+            return self.rules_listing
         body: dict = {"value": [dict(r) for r in self.rules[start : start + self.rules_page]]}
         if self.rules_endless or start + self.rules_page < len(self.rules):
             body["@odata.nextLink"] = (

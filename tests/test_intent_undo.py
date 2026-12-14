@@ -1401,6 +1401,136 @@ async def test_a_rule_listing_that_fails_refuses_with_nothing_planned_or_written
     assert {m["parentFolderId"] for m in box.messages} == {ARCHIVE}
 
 
+async def carry_out_refused(box, plan_store, receipt, fail) -> Exception:
+    """Planned against a good listing, then ``fail(box)``: the carry-out raises before any
+    write, so no rule is deleted and the messages stay where tidy put them."""
+    env = await plan(box, plan_store, receipt, config=RULES_ON)
+    assert env["outcome"] == "planned"
+    assert env["plan"]["says"][0] == "Can't be undone: delete your rule from tidy"
+    fail(box)
+    box.graph.seen.clear()
+    with pytest.raises((GraphAPIError, ValueError)) as refused:
+        await carry_far(box, plan_store, env)
+    assert writes(box) == []
+    assert {m["parentFolderId"] for m in box.messages} == {ARCHIVE}
+    return refused.value
+
+
+# Review of 0383c90, M1: 200 replies that aren't a rules listing. Read leniently, each was
+# a whole, empty listing, and the rule read as gone on a guess.
+NOT_A_LISTING = {
+    "no-value": {},
+    "value-null": {"value": None},
+    "value-an-object": {"value": {"id": "AQAAARule1="}},
+    "error-body": {"error": {"code": "ErrorInternalServerError", "message": "failed"}},
+    "row-without-id": {"value": [{"displayName": "Mine"}]},
+    "id-not-a-string": {"value": [{"id": 7}]},
+    "row-not-an-object": {"value": ["AQAAARule1="]},
+    "empty-id": {"value": [{"id": ""}]},
+    "next-link-not-a-string": {"value": [], "@odata.nextLink": 7},
+}
+
+
+@pytest.mark.parametrize("body", list(NOT_A_LISTING.values()), ids=list(NOT_A_LISTING))
+async def test_m1_a_200_that_is_not_a_rules_listing_refuses_and_never_reads_as_gone(
+    box, plan_store, body
+):
+    receipt, rule = await ruled(box, plan_store)
+    box.rules_listing = (200, body)
+    held = len(plan_store)
+    with pytest.raises(GraphAPIError) as refused:
+        await plan(box, plan_store, receipt, config=RULES_ON)
+    assert refused.value.error_code == "RulesListingUnreadable"
+    assert len(plan_store) == held
+
+    box.rules_listing = None
+    error = await carry_out_refused(
+        box, plan_store, receipt, lambda b: setattr(b, "rules_listing", (200, body))
+    )
+    assert isinstance(error, GraphAPIError) and error.error_code == "RulesListingUnreadable"
+    assert box.rules == [rule]
+
+
+async def test_s1_a_listing_that_does_not_end_without_the_rule_refuses_at_carry_out(
+    box, plan_store
+):
+    """Deleted by hand after the plan, in a mailbox whose listing then passes 10 pages:
+    whether it is gone can't be told, so nothing is written, the messages included."""
+    receipt, _ = await ruled(box, plan_store)
+
+    def endless_without_the_rule(b):
+        b.rules.clear()
+        b.rules_page, b.rules_endless = 1, True
+
+    error = await carry_out_refused(box, plan_store, receipt, endless_without_the_rule)
+    assert isinstance(error, ValueError)
+    assert "more rules than this server lists" in str(error)
+    assert rule_reads(box) == [RULES_PATH] * inbox_rules.RULE_PAGES
+
+
+async def test_s1_a_throttled_listing_is_waited_on_and_never_read_as_empty(box, plan_store):
+    receipt, rule = await ruled(box, plan_store)
+    box.rules_throttled = 2
+    env = await plan(box, plan_store, receipt, config=RULES_ON)
+    assert env["plan"]["says"][0] == "Can't be undone: delete your rule from tidy"
+    assert rule_reads(box) == [RULES_PATH] * 3  # two 429s waited out, then the listing
+    # Still throttled after the transport's retries: raised, nothing planned.
+    box.rules_throttled = 10
+    held = len(plan_store)
+    with pytest.raises(GraphAPIError) as throttled:
+        await plan(box, plan_store, receipt, config=RULES_ON)
+    assert throttled.value.status_code == 429
+    assert len(plan_store) == held
+    assert box.rules == [rule]
+
+
+OTHER_RULE = {
+    "id": "AQAAAOtherRule=",
+    "displayName": "The person's own",
+    "sequence": 1,
+    "isEnabled": True,
+    "conditions": {"subjectContains": ["invoice"]},
+    "actions": {"markAsRead": True},
+}
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [graph_error(500, "ErrorInternalServerError"), (200, {"value": None})],
+    ids=["5xx", "not-a-listing"],
+)
+async def test_s2_a_later_page_that_fails_or_is_not_a_listing_refuses(box, plan_store, reply):
+    """Page 1 answers, page 2 doesn't, and the rule is on page 2: a listing taken to end at
+    page 1 would read it as gone. Refused at plan time and at carry-out."""
+    receipt, rule = await ruled(box, plan_store)
+    box.rules.insert(0, dict(OTHER_RULE))
+    box.rules_page = 1
+    box.rules_listing, box.rules_listing_from = reply, 1
+    held = len(plan_store)
+    with pytest.raises(GraphAPIError):
+        await plan(box, plan_store, receipt, config=RULES_ON)
+    assert len(plan_store) == held
+    assert rule_reads(box) == [RULES_PATH] * 2
+
+    box.rules_listing = None
+    error = await carry_out_refused(
+        box, plan_store, receipt, lambda b: setattr(b, "rules_listing", reply)
+    )
+    assert isinstance(error, GraphAPIError)
+    assert box.rules == [OTHER_RULE, rule]
+
+
+async def test_n2_one_rule_id_listed_twice_with_different_contents_refuses(box, plan_store):
+    receipt, rule = await ruled(box, plan_store)
+    box.rules.append({**rule, "displayName": "renamed between pages"})
+    with pytest.raises(GraphAPIError, match="twice"):
+        await plan(box, plan_store, receipt, config=RULES_ON)
+    # The same row twice says nothing new: the rule is found.
+    box.rules[-1] = dict(rule)
+    env = await plan(box, plan_store, receipt, config=RULES_ON)
+    assert env["plan"]["says"][0] == "Can't be undone: delete your rule from tidy"
+
+
 async def test_the_rules_listing_is_read_once_however_many_rules(box, plan_store):
     """`read_items` reads the listing once for every rule reversal: present is the row,
     absent from a listing that ended is None. No rule is read by its id."""
