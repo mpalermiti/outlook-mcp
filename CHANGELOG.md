@@ -4,7 +4,7 @@ All notable changes to outlook-graph-mcp are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.37.0] — 2026-12-13
 
 ### Added (preview)
 - `outlook_send` (intents preview, 7b step 1): sends one draft `outlook_compose` made, exactly as its summary reads. It takes only `summary` and `handle`.
@@ -35,6 +35,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - A plan this version can't carry out is refused three times over: shown for review only when planned, never stored, and refused by both act tools before any request.
 - `outlook_tidy` holds every message it lists to the plan's selection itself (the folder tidied, the sender named, the received window, the read state and, for `unflag`, the flag), not on Graph's filter alone, matching a sender on its ASCII address only (a look-alike such as a Kelvin sign for "K" never counts as the sender, and a `sender` argument with a character outside ASCII is refused before any request) and a domain exactly as what follows its one "@", and the carry-out does the same with its membership listing. A message Graph lists that the selection doesn't match, or that can't be checked, is left out of the plan, and the answer says how many (`understood.outside_selection_left_out`); one met at the carry-out is left as it is (`outside_selection`), or not attempted when it can't be checked. Applies to every tidy plan, not only those that keep acting.
 - The live tiers' `leftovers` and `clean` now list and remove the inbox rules and Focused Inbox overrides the live tests make, and nothing else: a rule only when it carries tidy's own name and matches mail from the tests' made-up sender alone.
+
+### Changed
+- The README, the ClawHub page and the registry description now open with what outlook-mcp does for you, how you stay in control and a quick start; the reference follows (#322).
 
 ### Fixed (preview)
 - `outlook_undo` no longer refuses a tidy's receipt when you have already deleted its inbox rule in Outlook. Graph answers a read of a rule that no longer exists with a server error, never "not found", so undo now looks for the rule in the inbox's list of rules: one that isn't there is left out as gone, and the messages still go back.
