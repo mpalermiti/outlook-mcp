@@ -411,22 +411,19 @@ RULES_UNREADABLE = (
     "Graph's answer to the inbox rules listing wasn't a list of rules, each with its id, "
     "so which rules are there can't be told."
 )
-RULES_UNREADABLE_ACTION = "Try again in a moment. Nothing was planned or changed."
+RULES_UNREADABLE_ACTION = "Try again in a moment. Nothing was done on the strength of this answer."
 
 
 def unreadable_rules(why: str = RULES_UNREADABLE) -> GraphAPIError:
-    """A rules listing Graph answered (HTTP 200) with something undo can't read as one."""
+    """A rules listing Graph answered (HTTP 200) with something that can't be read as one."""
     return GraphAPIError(200, "RulesListingUnreadable", why, action=RULES_UNREADABLE_ACTION)
 
 
-def _page_rows(body: Mapping[str, Any], *, strict: bool) -> list[dict]:
-    """One page's rules. ``strict``: the page must be a listing, its ``value`` a list of
-    objects each with a non-empty string ``id`` and its next link, if any, a non-empty
-    string; anything else raises (``unreadable_rules``). Otherwise a row that isn't an
-    object is skipped, and a page without ``value`` reads as empty."""
+def _page_rows(body: Mapping[str, Any]) -> list[dict]:
+    """One page's rules. The page must be a listing: its ``value`` a list of objects each
+    with a non-empty string ``id``, and its next link, if any, a non-empty string.
+    Anything else raises (``unreadable_rules``)."""
     value = body.get("value")
-    if not strict:
-        return [r for r in value or [] if isinstance(r, dict)]
     link = body.get("@odata.nextLink")
     if not (
         isinstance(value, list)
@@ -437,18 +434,20 @@ def _page_rows(body: Mapping[str, Any], *, strict: bool) -> list[dict]:
     return list(value)
 
 
-async def list_rules(graph: IntentGraph, *, strict: bool = False) -> tuple[list[dict], bool]:
+async def list_rules(graph: IntentGraph) -> tuple[list[dict], bool]:
     """The inbox rules, at most ``RULE_PAGES`` pages, and whether the listing reached its
     end. Rule ids are not Outlook item ids, so no reply speaks for the id family.
 
-    ``strict`` is for a caller that takes a rule's absence as meaning it is gone (undo):
-    a page that isn't a proper listing (no ``value`` list, a row with no string id, an
-    error body on a 200) raises ``GraphAPIError`` rather than reading as an empty, whole
-    listing (review of 0383c90, M1)."""
+    Read strictly (review of 0383c90, M1, and its follow-up): a page that isn't a proper
+    listing (no ``value`` list, a row that isn't an object or has no string id, an error
+    body on a 200) raises ``GraphAPIError`` ``RulesListingUnreadable``, never reading as
+    an empty, whole listing. Its callers take a rule's absence to mean something: undo
+    that the rule is gone, tidy's writer that it may write one, its look after an unknown
+    outcome that the rule wasn't made."""
     body = await graph.get(RULES, ids=False)
     rows: list[dict] = []
     for page_number in range(RULE_PAGES):
-        rows += _page_rows(body, strict=strict)
+        rows += _page_rows(body)
         link = body.get("@odata.nextLink")
         if not link:
             return rows, True

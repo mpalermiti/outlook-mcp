@@ -883,6 +883,86 @@ async def test_s2_a_rule_not_found_stays_unknown_and_names_itself(box, plan_stor
     assert len(rule_posts(box)) == 1
 
 
+# A 200 that isn't a rules listing (review of 0383c90, M1, and its follow-up): read
+# strictly, it is `rules_unreadable`, never a whole, empty listing.
+GARBLED_LISTINGS = {
+    "no-value": lambda box: {},
+    "value-null": lambda box: {"value": None},
+    # The rule Graph made, listed without its id: read leniently, it was "found" and
+    # recorded as done with nothing in the receipt for undo to delete.
+    "made-rule-without-id": lambda box: {
+        "value": [{k: v for k, v in box.rules[0].items() if k != "id"}]
+    },
+}
+
+
+@pytest.mark.parametrize("garbled", list(GARBLED_LISTINGS.values()), ids=list(GARBLED_LISTINGS))
+async def test_a_garbled_listing_before_the_post_leaves_the_rule_unwritten(
+    box, plan_store, garbled
+):
+    box.rules = [{"id": "AQAAAOld1=", "displayName": "x", "sequence": 1, "actions": {}}]
+    env = await make_plan(box, plan_store)
+    box.rules_listing = (200, garbled(box))
+    result = await run(box, plan_store, env)
+    assert [i["status"] for i in result["items"]] == ["done"] * 3 + ["failed"]
+    assert result["items"][3]["code"] == "rules_unreadable"
+    assert "couldn't list the inbox rules" in result["items"][3]["message"]
+    assert rule_posts(box) == []
+    assert result["outcome"] == "partly_carried_out"
+
+
+@pytest.mark.parametrize("garbled", list(GARBLED_LISTINGS.values()), ids=list(GARBLED_LISTINGS))
+async def test_an_unreadable_post_reply_then_a_garbled_listing_stays_unknown(
+    box, plan_store, garbled
+):
+    """Graph makes the rule but answers the POST with something that isn't a JSON object,
+    and then the listing that looks for it is garbled. The carry-out says it couldn't
+    confirm (`unknown_outcome`, naming the rule; never sent again), never that the rule
+    is missing or found. The receipt holds the three moves and nothing for the rule: no id
+    was confirmed, so undo can't reach it, and the item says where to look."""
+    env = await make_plan(box, plan_store)
+    box.rule_post, box.rule_post_made = (201, []), True
+
+    def garble_the_listing(b):
+        b.rules_listing = (200, garbled(b))
+
+    box.after_rule_post = garble_the_listing
+    result = await run(box, plan_store, env)
+    item = result["items"][3]
+    assert [i["status"] for i in result["items"][:3]] == ["done"] * 3
+    assert (item["status"], item["code"]) == ("unknown_outcome", "UnreadableResponse")
+    name = stored(plan_store, env)["from_now_on"]["rule"]["name"]
+    assert item["message"] == (
+        f"Graph didn't say whether the rule «{name}» was made. Look for it in Outlook's "
+        "inbox rules; it was not sent again."
+    )
+    assert len(rule_posts(box)) == 1 and len(box.rules) == 1  # made, sent once
+    # Not all confirmed done, and finished: a rerun only replays, never posts again.
+    assert result["outcome"] == "partly_carried_out"
+    assert plan_store.state_of(env["plan_id"]) == "finished"
+    ops = receipts.expand(receipts.validate_receipt(result["receipt"], account=ACCOUNT))
+    assert [(o["op"], o["kind"]) for o in ops] == [("moved", "message")] * 3
+    assert result["receipt"]["cannot_undo"] == []
+
+
+async def test_an_unreadable_post_reply_with_a_readable_listing_finds_the_rule(box, plan_store):
+    """The control: the same unreadable POST reply, and a listing that reads: the rule is
+    found by its name and contents and recorded, so undo can delete it."""
+    env = await make_plan(box, plan_store)
+    box.rule_post, box.rule_post_made = (201, []), True
+    result = await run(box, plan_store, env)
+    assert (result["items"][3]["status"], result["items"][3]["code"]) == (
+        "done",
+        "found_after_unknown_outcome",
+    )
+    ops = receipts.expand(receipts.validate_receipt(result["receipt"], account=ACCOUNT))
+    assert (ops[-1]["op"], ops[-1]["kind"], ops[-1]["id"]) == (
+        "created",
+        "rule",
+        box.rules[0]["id"],
+    )
+
+
 async def test_s2_a_rerun_looks_for_a_rule_left_in_flight(box, plan_store):
     """A run cut short with the rule in flight and a message still to do: the rerun moves
     the message, finds the rule by its name and contents, and records it, sending no

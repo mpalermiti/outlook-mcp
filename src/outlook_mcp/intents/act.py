@@ -481,7 +481,12 @@ async def _rules_readable(graph: IntentGraph) -> None:
 
 async def _rules_listed(graph: IntentGraph) -> tuple[list[dict], bool, str | None]:
     """The rules listing after a write: never raises (§5.10 step 7). The rows, whether the
-    listing reached its end, and, when it failed, a code saying why."""
+    listing reached its end, and, when it failed, a code saying why.
+
+    ``list_rules`` reads strictly: a 200 that isn't a rules listing raises its
+    ``GraphAPIError`` (``RulesListingUnreadable``, status 200), caught here as
+    ``rules_unreadable``, so it never reads as a whole, empty listing: not as room to
+    write the rule, nor, after an unknown outcome, as the rule not being there."""
     try:
         rows, whole = await inbox_rules.list_rules(graph)
     except GraphAPIError as error:

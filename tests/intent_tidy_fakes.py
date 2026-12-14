@@ -11,6 +11,7 @@ guards' job (``test_live_intent_tidy.py``).
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -116,6 +117,9 @@ class TidyMailbox:
     rules_listing_from: int = 0
     # The next this many rules listing requests answer 429 with `Retry-After: 0`.
     rules_throttled: int = 0
+    # Called with the mailbox after each rule POST is answered (made or not): a listing
+    # that goes wrong only after the write, say.
+    after_rule_post: Callable[[TidyMailbox], None] | None = None
     # The next rule POST, or override write, answers this (status, body) instead; with
     # `rule_post_made` the rule is made first, as a 5xx that did happen would.
     rule_post: tuple[int, dict] | None = None
@@ -194,6 +198,12 @@ class TidyMailbox:
 
     def _post_rule(self, seen: Seen, match):
         self.writes.append(seen)
+        answer = self._make_rule(seen)
+        if self.after_rule_post is not None:
+            self.after_rule_post(self)
+        return answer
+
+    def _make_rule(self, seen: Seen):
         forced = None
         if self.rule_post is not None:
             forced, self.rule_post = self.rule_post, None

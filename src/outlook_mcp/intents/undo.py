@@ -300,7 +300,7 @@ RULE_LISTED_TWICE = (
 
 async def _rules_by_id(graph: IntentGraph, wanted: list[str]) -> dict[str, dict | None]:
     """Each rule in ``wanted`` as the inbox rules listing holds it, read once however many
-    (``inbox_rules.list_rules``, strict, at most ``RULE_PAGES`` pages), or ``None`` for one
+    (``inbox_rules.list_rules``, read strictly, at most ``RULE_PAGES`` pages), or ``None`` for one
     a listing that reached its end doesn't hold: gone.
 
     Never a GET by id. Live, 2026-12-13: Graph answers a GET of a rule that doesn't exist
@@ -308,11 +308,11 @@ async def _rules_by_id(graph: IntentGraph, wanted: list[str]) -> dict[str, dict 
     that read can't tell a rule the person deleted in Outlook from a failure, and every
     undo of such a receipt refused (review S4 asks for ``gone``). A rule found is the live
     rule, wherever the listing stopped. Raised, so nothing is planned or written on a
-    guess: a failed listing; a page that isn't a proper listing (strict: a reply with no
+    guess: a failed listing; a page that isn't a proper listing (a reply with no
     list of rules each with its id reads as nothing, never as "gone"; review of 0383c90,
     M1); one id listed twice with different contents (N2); and a rule not found in a
     listing that didn't reach its end."""
-    rows, whole = await inbox_rules.list_rules(graph, strict=True)
+    rows, whole = await inbox_rules.list_rules(graph)
     listed: dict[str, dict] = {}
     for row in rows:
         if listed.setdefault(row["id"], row) != row:
