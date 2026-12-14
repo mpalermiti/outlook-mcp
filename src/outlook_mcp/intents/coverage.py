@@ -115,6 +115,12 @@ _UNDERSTOOD_WORDS = {
     "flags_beyond_first_page": "flags past the first page were not read",
     "senders_not_checked": "the sender was not checked on {n} shown messages",
 }
+# find's message items carry `bulk_sender` from the same header read as the sender check
+# (1.37.1), so a row left unread has neither: said, or an agent sorting out newsletters
+# takes an unmarked row for personal mail (review of 1.37.1, S2).
+_FIND_WORDS = {
+    "senders_not_checked": "{n} shown messages had no sender or bulk_sender check",
+}
 
 
 @dataclass
@@ -131,6 +137,8 @@ class Facts:
     - ``cut``: the step when the read was cut short (set only when it was).
     - ``proven``: the tool records every read that may have stopped early. Without
       it the line never says "Complete".
+    - ``words``: this tool's own words for an ``understood`` key, over
+      ``_UNDERSTOOD_WORDS``.
     """
 
     reads: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
@@ -146,6 +154,7 @@ class Facts:
     after: str = ""
     proven: bool = False
     whole: str = "Complete: no other tool needs to check this."
+    words: dict[str, str] = field(default_factory=dict)
 
 
 def with_coverage(env: dict, line: str) -> dict:
@@ -234,6 +243,7 @@ def _gaps(env: dict, facts: Facts) -> dict[str, list[str]]:
     for key, words in _UNDERSTOOD_WORDS.items():
         n = _count(u.get(key))
         if n:
+            words = facts.words.get(key, words)
             gaps["partial"].append(f"{words.format(n=n)} ({_route(facts, key)})")
     gaps["partial"] += facts.bounds
     for s in env["sections"]:
@@ -678,7 +688,9 @@ def find(
     u = env["understood"]
     kind = u.get("kind")
     narrow = _FIND_NARROW.get(kind, "add words")
-    facts = Facts(lead="Searched", retry="call again, or " + narrow, proven=True)
+    facts = Facts(
+        lead="Searched", retry="call again, or " + narrow, proven=True, words=dict(_FIND_WORDS)
+    )
     filters = u.get("filters") or {}
     sender_unresolved = (
         kind in _MAIL_KINDS

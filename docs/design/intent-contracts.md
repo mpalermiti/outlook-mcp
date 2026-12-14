@@ -2051,7 +2051,7 @@ Every page uses the same conventions:
 - `outcome`: `exact`, `single`, `candidates` or `nothing_found`; a listing `answered` (below).
 - One section, `matches`, of Candidates (2.4).
 - `understood`: kind, words, the resolved filters, and the queries sent.
-- As built (1.37.1, the 12-12 eval's B023): a message item carries `bulk_sender` and `auto_generated` (§4.3's rule, `resolver.header_read`, which catch_up's header reads share) from the headers its sender check already reads, so no request is added; never on mail the owner sent or a row whose headers weren't read, and neither blocks. 22 characters an item; the cap's worst page below trims by up to three when every message also carries both.
+- As built (1.37.1, the 12-12 eval's B023): a message item carries `bulk_sender` and `auto_generated` (§4.3's rule, `resolver.header_read`, which catch_up's header reads share) from the headers its sender check already reads, so no request is added; never on mail the owner sent or a row whose headers weren't read or came back null, and neither blocks. Thread and file items carry neither. `bulk_sender` adds 22 characters to an item, both up to 49; the cap's worst page below then trims by three, not one (`test_the_worst_page_trims_by_one_or_by_three_with_both_marks`).
 
 **next:** for up to 3 matches with no blocking warning: `open` (message), `open_thread` (thread) or `brief_person` (person).
 
@@ -2105,7 +2105,7 @@ Maximum **23**, under a ceiling of 30. As built since step 7a step 0, a mail sea
   - Empty: "Complete: nothing is there." With any filter, "… that fits"; for rules, "there are no Inbox rules".
   - Rules: "Complete: every Inbox rule is listed, by name only", with "(outlook_list_rules shows what each does)" when it is loaded. A rule item is its name, state and place, not what it does (review N4).
   - Unfinished: "call again".
-  - `senders_not_checked` counts shown messages whose sender check was due and missing (Partial).
+  - `senders_not_checked` counts shown messages whose sender check was due and missing (Partial). As built (1.37.1), find's line says "N shown messages had no sender or bulk_sender check": the same header read gives both.
   - Built from fixed words and the server's own UTC time.
 - **Rules:** a rules reply with a nextLink is not claimed whole ("only the first page of rules was read"), with words or without.
 - **Counted requests, worst case:** a folder path (2), a sender's name (the light path, 6), the list (1), and header reads where a list lacks headers (5): 14. A folder by name is typically 3: the folder lookup, then the list and the sent table in one batch.

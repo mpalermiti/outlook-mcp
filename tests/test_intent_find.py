@@ -1029,6 +1029,7 @@ async def test_a_trim_inside_one_second_moves_past_it_and_a_trim_to_nothing_name
 # with the helper catch_up and open_loops use (`resolver.header_read`).
 
 LIST_UNSUBSCRIBE = {"name": "List-Unsubscribe", "value": "<mailto:leave@news.example.com>"}
+AUTO_SUBMITTED = {"name": "Auto-Submitted", "value": "auto-generated"}
 
 
 def codes(item: dict) -> set[str]:
@@ -1107,6 +1108,25 @@ async def test_headers_that_never_came_back_mark_nothing(fake):
         assert "bulk_sender" not in codes(items[unread])
         assert items[unread]["from"]["sender_auth"]["result"] == "not_checked"
     assert env["understood"]["senders_not_checked"] == 2
+    # The line says both checks are missing on them, not only the sender's (review S2).
+    assert "Partial: 2 shown messages had no sender or bulk_sender check" in env["coverage"]
+
+
+async def test_null_headers_are_not_read_as_no_list_headers(fake):
+    """Review of 1.37.1, N1: `internetMessageHeaders: null` is not a reading of the
+    headers, so the message is not checked, as when the key is missing, rather than
+    checked and found not to be list mail."""
+    from outlook_mcp.intents import resolver
+
+    assert resolver.header_read({"id": "x", "internetMessageHeaders": None}) is None
+    box = with_header(listing_box(2), "r0", LIST_UNSUBSCRIBE)
+    next(r for r in box.received if r["id"] == "r1")["internetMessageHeaders"] = None
+    env = await run(fake, box, kind="message", words=None, folder="Receipts")
+    items = by_id(env)
+    assert items["r1"]["from"]["sender_auth"]["result"] == "not_checked"
+    assert not {"bulk_sender", "auto_generated"} & codes(items["r1"])
+    assert "bulk_sender" in codes(items["r0"])
+    assert env["understood"]["senders_not_checked"] == 1
 
 
 async def test_a_header_read_that_failed_marks_nothing(fake):
@@ -1170,6 +1190,54 @@ async def test_bulk_sender_reaches_the_agent_through_lighten_and_wire(fake):
     items = {i["id"]: i for i in sent["sections"][0]["items"]}
     assert {"code": "bulk_sender"} in items["r1"]["warnings"]
     assert "bulk_sender" not in codes(items["r2"])
+
+
+def worst_page(extra: list[dict]) -> Mailbox:
+    """The page `envelope.LIST_MAX` is measured against: 26 messages with every
+    free-text field at its cap and Outlook.com-length ids, each flagged, high
+    importance, with files and a failed sender check, and ``extra`` headers on each."""
+    box = Mailbox(sent=[letter(["someone@example.com"])])
+    box.received = [
+        received(
+            f"AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0AYsYbrFErFkOvoxDE1_POXwAAAAF{k:03d}A",
+            f"a.rather.long.sender.address.{k}@subdomain.example.com",
+            "S" * 300,
+            name="N" * 100,
+            conversation="AQQkADAwATNiZmYAZS1iZjNkLTliMzAtMDACLTAwCgAQAL57qFQswzpHofODn9k_bw"
+            + f"{k:03d}=",
+            when=f"2026-11-{1 + k:02d}T09:00:00Z",
+            attachments=True,
+            headers=auth_header("fail", "subdomain.example.com") + extra,
+        )
+        for k in range(26)
+    ]
+    due = {"dateTime": "2026-11-30T09:00:00.0000000", "timeZone": "UTC"}
+    for row in box.received:
+        row["bodyPreview"] = "P" * 255
+        row["importance"] = "high"
+        row["flag"] = {"flagStatus": "flagged", "startDateTime": due, "dueDateTime": due}
+    return box
+
+
+@pytest.mark.parametrize(
+    ("extra", "kept"), [([], 24), ([LIST_UNSUBSCRIBE, AUTO_SUBMITTED], 22)], ids=["plain", "marked"]
+)
+async def test_the_worst_page_trims_by_one_or_by_three_with_both_marks(fake, extra, kept):
+    """`envelope.LIST_MAX`'s note and contracts §12.1 (review of 1.37.1, S1), at the real
+    cap: the worst page keeps 24 of its 25, and 22 when every message also carries both
+    marks (49 characters more each). The `before` it names starts a second after the
+    newest message left out, so the next page lists that one again and skips none."""
+    env = await run(fake, worst_page(extra), kind="message", words=None, folder="inbox", limit=25)
+    items = env["sections"][0]["items"]
+    assert len(items) == kept
+    assert env["trimmed"] is True and env["partial"] is True
+    assert envelope.size_of(env) <= envelope.SIZE_CAP
+    if extra:
+        assert all({"bulk_sender", "auto_generated"} <= codes(i) for i in items)
+    # Newest first, a day apart from 2026-11-26: the newest left out is day 26 - kept.
+    first_dropped = f"2026-11-{26 - kept:02d}T09:00:01Z"
+    assert env["understood"]["next_before"] == first_dropped
+    assert f"before={first_dropped}" in env["coverage"]
 
 
 def test_find_and_the_read_tools_read_list_mail_with_one_helper():

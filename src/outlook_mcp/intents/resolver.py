@@ -630,10 +630,11 @@ def _bulk_and_auto(headers: list[tuple[str, str]]) -> tuple[bool, bool]:
 
 def header_read(row: dict) -> HeaderRead | None:
     """The headers on ``row``, read, or ``None`` when its reply carried none: then
-    neither the sender check nor the bulk check is made, and nothing is guessed. One
-    function for find's rows and the read tools' single-message reads, so a message is
-    list mail to both or to neither."""
-    if "internetMessageHeaders" not in row:
+    neither the sender check nor the bulk check is made, and nothing is guessed. A
+    value that is not a list (null) counts as none: it is not a reading of "no list
+    headers" (review of 1.37.1, N1). One function for find's rows and the read tools'
+    single-message reads, so a message is list mail to both or to neither."""
+    if not isinstance(row.get("internetMessageHeaders"), list):
         return None
     headers = _headers_of(row)
     address, _ = sender_of(row)
