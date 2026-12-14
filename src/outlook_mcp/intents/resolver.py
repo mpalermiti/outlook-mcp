@@ -595,44 +595,88 @@ def _headers_of(row: dict) -> list[tuple[str, str]]:
     return found
 
 
-async def _verdicts(
+@dataclass
+class HeaderRead:
+    """One message's headers, read: Microsoft's verdict on its From domain, and whether
+    it is mailing-list or machine mail (§4.3)."""
+
+    verdict: dict
+    bulk: bool
+    auto: bool
+
+
+def _bulk_and_auto(headers: list[tuple[str, str]]) -> tuple[bool, bool]:
+    """``bulk_sender``: ``List-Unsubscribe``, ``List-Id`` or ``Precedence: bulk|list``.
+    ``auto_generated``: ``Auto-Submitted`` other than ``no``, ``Precedence:
+    auto_reply|junk``, an ``X-Autoreply``/``X-Autorespond`` header (out-of-office
+    replies), or a ``multipart/report`` body (a bounce). Names in any case."""
+    bulk = auto = False
+    for name, value in headers:
+        key, said = name.strip().lower(), value.strip().lower()
+        if key in ("list-unsubscribe", "list-id"):
+            bulk = True
+        elif key == "precedence" and said in ("bulk", "list"):
+            bulk = True
+        elif key == "precedence" and said in ("auto_reply", "junk"):
+            auto = True
+        elif key == "auto-submitted" and said != "no":
+            auto = True
+        elif key in ("x-autoreply", "x-autorespond"):
+            auto = True
+        elif key == "content-type" and said.startswith("multipart/report"):
+            auto = True
+    return bulk, auto
+
+
+def header_read(row: dict) -> HeaderRead | None:
+    """The headers on ``row``, read, or ``None`` when its reply carried none: then
+    neither the sender check nor the bulk check is made, and nothing is guessed. One
+    function for find's rows and the read tools' single-message reads, so a message is
+    list mail to both or to neither."""
+    if "internetMessageHeaders" not in row:
+        return None
+    headers = _headers_of(row)
+    address, _ = sender_of(row)
+    bulk, auto = _bulk_and_auto(headers)
+    verdict = sender_auth.sender_authentication(headers, address or "")
+    return HeaderRead(verdict=verdict, bulk=bulk, auto=auto)
+
+
+async def _header_reads(
     lookup: Lookup, rows: list[dict], *, read_missing: bool = True
-) -> dict[str, dict]:
-    """Microsoft's verdict on each message's From domain, by message id.
+) -> dict[str, HeaderRead]:
+    """Each message's headers, read (``header_read``), by message id.
 
     P-F5, settled live: ``internetMessageHeaders`` comes back on lists, ``$search``
-    and delta replies, so the verdict is read off the row. A row without the key is
-    read on its own, the documented single-message read, at most ``HEADER_READS`` of
-    them; live, only a message with no headers at all (a draft) lacks the key, and its
-    own read lacks it too, so that row stays unchecked.
+    and delta replies, so they are read off the row. A row without the key is read on
+    its own, the documented single-message read, at most ``HEADER_READS`` of them;
+    live, only a message with no headers at all (a draft) lacks the key, and its own
+    read lacks it too, so that row stays unchecked. A row whose headers never came
+    back is left out, so it reads as not checked.
     """
-    verdicts: dict[str, dict] = {}
+    reads: dict[str, HeaderRead] = {}
     missing: list[str] = []
     for row in rows:
         message_id = row.get("id")
         if not isinstance(message_id, str):
             continue
-        if "internetMessageHeaders" in row:
-            address, _ = sender_of(row)
-            verdicts[message_id] = sender_auth.sender_authentication(
-                _headers_of(row), address or ""
-            )
+        read = header_read(row)
+        if read is not None:
+            reads[message_id] = read
         else:
             missing.append(message_id)
     wanted = missing[:HEADER_READS] if read_missing else []
     if not wanted:
-        return verdicts
+        return reads
     replies = await lookup.graph.batch(
         [f"/me/messages/{quote(m, safe='')}?$select={HEADER_SELECT}" for m in wanted]
     )
     for message_id, reply in zip(wanted, replies, strict=True):
         body = reply.get("body") if isinstance(reply.get("body"), dict) else {}
-        if 200 <= (reply.get("status") or 0) < 300 and "internetMessageHeaders" in body:
-            address, _ = sender_of(body)
-            verdicts[message_id] = sender_auth.sender_authentication(
-                _headers_of(body), address or ""
-            )
-    return verdicts
+        read = header_read(body) if 200 <= (reply.get("status") or 0) < 300 else None
+        if read is not None:
+            reads[message_id] = read
+    return reads
 
 
 async def _immutable(lookup: Lookup, rows: list[dict]) -> list[dict]:
@@ -977,9 +1021,10 @@ async def _enrich(lookup: Lookup, chosen: list[_Person], words: str) -> None:
                             p.trusted_name = True
                             p.sent_name = p.sent_name or name
     if needs_read:
-        verdicts = await _verdicts(lookup, [{"id": m} for m, _ in needs_read])
+        reads = await _header_reads(lookup, [{"id": m} for m, _ in needs_read])
         for message_id, p in needs_read:
-            p.verdict = verdicts.get(message_id)
+            read = reads.get(message_id)
+            p.verdict = read.verdict if read is not None else None
             p.check_failed = p.verdict is None
 
     # Q5: the first message ever received from them.
@@ -1121,9 +1166,9 @@ async def _mail(
                 )
             if kind == "message":
                 table = await lookup.sent_table()
-                verdicts = await _verdicts(lookup, _others([row], table), read_missing=False)
+                reads = await _header_reads(lookup, _others([row], table), read_missing=False)
                 return _Found(
-                    ranked=[_mail_candidate(row, table, verdicts, words, None, search=False)],
+                    ranked=[_mail_candidate(row, table, reads, words, None, search=False)],
                     exact=True,
                     sources=["mail"],
                 )
@@ -1146,10 +1191,8 @@ async def _mail(
             if rows:
                 table = await lookup.sent_table()
                 count = None if body.get("@odata.nextLink") else len(rows)
-                verdicts = await _verdicts(lookup, _others(rows, table), read_missing=False)
-                candidate = _thread_candidate(
-                    rows, table, verdicts, words, search=False, count=count
-                )
+                reads = await _header_reads(lookup, _others(rows, table), read_missing=False)
+                candidate = _thread_candidate(rows, table, reads, words, search=False, count=count)
                 return _Found(ranked=[candidate], exact=True, sources=["mail"])
     if kind == "message" and words.startswith("<") and words.endswith(">") and "@" in words:
         # The shape of `mail_read.resolve_message_id` (reuse of its query), read here so
@@ -1161,8 +1204,8 @@ async def _mail(
         )
         table = await lookup.sent_table()
         rows = body.get("value") or []
-        verdicts = await _verdicts(lookup, _others(rows, table), read_missing=False)
-        ranked = [_mail_candidate(r, table, verdicts, words, None, search=False) for r in rows]
+        reads = await _header_reads(lookup, _others(rows, table), read_missing=False)
+        ranked = [_mail_candidate(r, table, reads, words, None, search=False) for r in rows]
         return _Found(ranked=ranked, exact=len(rows) == 1, sources=["mail"])
 
     senders = await _sender_addresses(lookup, filters, purpose, limit)
@@ -1223,12 +1266,12 @@ async def _mail(
             max(group, key=lambda r: r.get("receivedDateTime") or "") for group in threads.values()
         ]
         latest.sort(key=lambda r: _mail_sort(r, words, table))
-        verdicts = await _verdicts(lookup, _others(latest, table))
+        reads = await _header_reads(lookup, _others(latest, table))
         ranked = [
             _thread_candidate(
                 threads[str(r.get("conversationId") or r.get("id"))],
                 table,
-                verdicts,
+                reads,
                 words,
                 search=True,
             )
@@ -1260,12 +1303,12 @@ async def _mail(
         if unread:
             not_searched.append(f"the files of {unread} matching messages whose list failed")
         file_rows = list({r["id"]: r for r, _ in found_files}.values())
-        verdicts = await _verdicts(lookup, _others(file_rows, table))
-        ranked = [_file_candidate(r, a, table, verdicts, words) for r, a in found_files]
+        reads = await _header_reads(lookup, _others(file_rows, table))
+        ranked = [_file_candidate(r, a, table, reads, words) for r, a in found_files]
         return _Found(ranked=ranked, sources=sources, notes=notes, not_searched=not_searched)
 
-    verdicts = await _verdicts(lookup, _others(rows, table))
-    ranked = [_mail_candidate(r, table, verdicts, words, filters.folder) for r in rows]
+    reads = await _header_reads(lookup, _others(rows, table))
+    ranked = [_mail_candidate(r, table, reads, words, filters.folder) for r in rows]
     return _Found(ranked=ranked, sources=sources, notes=notes, not_searched=not_searched)
 
 
@@ -1367,10 +1410,10 @@ async def _listed_mail(lookup: Lookup, filters: Filters, limit: int) -> _Found:
         if count > len(shown) or (count == len(shown) and not more):
             total, exact = count, True
     table = await lookup.sent_table()
-    verdicts = await _verdicts(lookup, _others(shown, table))
+    reads = await _header_reads(lookup, _others(shown, table))
     ranked = []
     for at, row in enumerate(shown):
-        candidate = _mail_candidate(row, table, verdicts, "", filters.folder, search=False)
+        candidate = _mail_candidate(row, table, reads, "", filters.folder, search=False)
         candidate.sort_key = (at,)  # Graph's order: newest first
         ranked.append(candidate)
     notes: dict = {
@@ -1433,15 +1476,30 @@ def _mail_sort(row: dict, words: str, table: SentTable) -> tuple:
     return (-score, _time_sort(parse_time(row.get("receivedDateTime"))), str(row.get("id")))
 
 
+def _list_mail_warnings(read: HeaderRead) -> list[dict]:
+    """``bulk_sender`` and ``auto_generated``, from headers that were read. Not blocking:
+    a newsletter is still something to open, archive or tidy."""
+    found = [warn("bulk_sender")] if read.bulk else []
+    return found + ([warn("auto_generated")] if read.auto else [])
+
+
 def _from(
-    row: dict, table: SentTable, verdicts: dict[str, dict]
+    row: dict, table: SentTable, reads: dict[str, HeaderRead], *, list_mail: bool = False
 ) -> tuple[dict, dict, list[dict], bool]:
     """``from`` for an item, the text for ``others_wrote``, warnings, and whether the
-    sender check that was due is missing (it failed, or was never made)."""
+    sender check that was due is missing (it failed, or was never made).
+
+    ``list_mail``: the warnings also say whether the headers mark mailing-list or
+    machine mail (a message item's, 1.37.1: the B023 eval's agent, listing an Inbox
+    with no words, had only subjects to tell a newsletter by). Only from headers that
+    were read: mail the owner sent, and a row whose headers never came back, get
+    neither, as they get no sender check.
+    """
     address, name = sender_of(row)
     valid = _address(address)
     owner = _from_owner(row, table)
-    verdict = None if owner else verdicts.get(str(row.get("id")))
+    read = None if owner else reads.get(str(row.get("id")))
+    verdict = read.verdict if read is not None else None
     auth = sender_auth_result(verdict)
     shown = {"address": valid, "known": _known_sender(row, table), "sender_auth": auth}
     wrote: dict = {"name": name}
@@ -1451,6 +1509,8 @@ def _from(
     if address and not valid:
         wrote["address_text"] = address
         warnings.append(warn("invalid_address"))
+    if list_mail and read is not None:
+        warnings += _list_mail_warnings(read)
     return shown, wrote, warnings, not owner and verdict is None
 
 
@@ -1482,13 +1542,13 @@ def _flag(row: dict) -> dict | None:
 def _mail_candidate(
     row: dict,
     table: SentTable,
-    verdicts: dict[str, dict],
+    reads: dict[str, HeaderRead],
     words: str,
     folder: str | None,
     *,
     search: bool = True,
 ) -> Candidate:
-    shown, wrote, warnings, unchecked = _from(row, table, verdicts)
+    shown, wrote, warnings, unchecked = _from(row, table, reads, list_mail=True)
     received_at = parse_time(row.get("receivedDateTime"))
     score = label_score(words, row.get("subject")) + (10 if search else 0)
     score += 15 if shown["known"] else 0
@@ -1538,14 +1598,14 @@ def _mail_candidate(
 def _thread_candidate(
     rows: list[dict],
     table: SentTable,
-    verdicts: dict[str, dict],
+    reads: dict[str, HeaderRead],
     words: str,
     *,
     search: bool,
     count: int | None = None,
 ) -> Candidate:
     last = max(rows, key=lambda r: r.get("receivedDateTime") or "")
-    shown, wrote, warnings, unchecked = _from(last, table, verdicts)
+    shown, wrote, warnings, unchecked = _from(last, table, reads)
     last_at = parse_time(last.get("receivedDateTime"))
     # The owner's messages in the thread are the ones in Sent Items, not the ones whose
     # From names them (review B1).
@@ -1592,9 +1652,9 @@ def _thread_candidate(
 
 
 def _file_candidate(
-    row: dict, attachment: dict, table: SentTable, verdicts: dict[str, dict], words: str
+    row: dict, attachment: dict, table: SentTable, reads: dict[str, HeaderRead], words: str
 ) -> Candidate:
-    shown, wrote, warnings, unchecked = _from(row, table, verdicts)
+    shown, wrote, warnings, unchecked = _from(row, table, reads)
     received_at = parse_time(row.get("receivedDateTime"))
     score = label_score(words, attachment.get("name")) + 10 + (15 if shown["known"] else 0)
     content_type = str(attachment.get("contentType") or "").strip().lower()

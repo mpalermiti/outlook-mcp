@@ -2051,6 +2051,7 @@ Every page uses the same conventions:
 - `outcome`: `exact`, `single`, `candidates` or `nothing_found`; a listing `answered` (below).
 - One section, `matches`, of Candidates (2.4).
 - `understood`: kind, words, the resolved filters, and the queries sent.
+- As built (1.37.1, the 12-12 eval's B023): a message item carries `bulk_sender` and `auto_generated` (§4.3's rule, `resolver.header_read`, which catch_up's header reads share) from the headers its sender check already reads, so no request is added; never on mail the owner sent or a row whose headers weren't read, and neither blocks. 22 characters an item; the cap's worst page below trims by up to three when every message also carries both.
 
 **next:** for up to 3 matches with no blocking warning: `open` (message), `open_thread` (thread) or `brief_person` (person).
 

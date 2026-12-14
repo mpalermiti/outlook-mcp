@@ -4,6 +4,11 @@ All notable changes to outlook-graph-mcp are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed (preview)
+- `outlook_find` now marks mail from a mailing list. Each message it returns carries a `bulk_sender` warning when its headers say it came through a list (`List-Unsubscribe`, `List-Id`, or `Precedence: bulk` or `list`), and `auto_generated` when a machine sent it (an automatic reply, a bounce, a notification). It reads the headers it already fetches for the sender check, with the same rule `outlook_catch_up` uses, so it costs no extra request. Since 1.36.1, asked to archive this week's newsletters, an agent listed the Inbox with no search words and had only the subjects to judge by, so it missed a newsletter whose subject read like a sale. Neither warning blocks anything: a newsletter can still be opened, archived or tidied. Mail you sent, and a message whose headers weren't read, carry neither: they are never guessed.
+
 ## [1.37.0] — 2026-12-13
 
 ### Added (preview)

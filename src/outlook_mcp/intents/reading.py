@@ -17,13 +17,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable
-from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from outlook_mcp import sender_auth
 from outlook_mcp.errors import GraphAPIError
 from outlook_mcp.intents.envelope import others_wrote, sender_auth_result, utc, warn, why
 from outlook_mcp.intents.people import (
@@ -36,16 +34,17 @@ from outlook_mcp.intents.people import (
 from outlook_mcp.intents.resolver import (
     _RESPONSES,
     _SHOW_AS,
+    HeaderRead,
     Lookup,
     _address,
     _due,
     _enum,
     _flag,
     _graph_time,
-    _headers_of,
     _list_name,
     _sender_warnings,
     _verdict_warnings,
+    header_read,
 )
 from outlook_mcp.tools.todo import fetch_all_task_lists
 from outlook_mcp.validation import CONFIG_REMEDY_TEXT, _first_instant_of_local_day, resolve_timezone
@@ -470,43 +469,11 @@ def as_str(value: Any) -> str | None:
 HEADER_SELECT = "id,from,internetMessageHeaders"
 
 
-@dataclass
-class HeaderRead:
-    """One message's headers, read: Microsoft's verdict on its From domain, and whether
-    it is mailing-list or machine mail (§4.3)."""
-
-    verdict: dict
-    bulk: bool
-    auto: bool
-
-
-def _bulk_and_auto(headers: list[tuple[str, str]]) -> tuple[bool, bool]:
-    """``bulk_sender``: ``List-Unsubscribe``, ``List-Id`` or ``Precedence: bulk|list``.
-    ``auto_generated``: ``Auto-Submitted`` other than ``no``, ``Precedence:
-    auto_reply|junk``, an ``X-Autoreply``/``X-Autorespond`` header (out-of-office
-    replies), or a ``multipart/report`` body (a bounce). Names in any case."""
-    bulk = auto = False
-    for name, value in headers:
-        key, said = name.strip().lower(), value.strip().lower()
-        if key in ("list-unsubscribe", "list-id"):
-            bulk = True
-        elif key == "precedence" and said in ("bulk", "list"):
-            bulk = True
-        elif key == "precedence" and said in ("auto_reply", "junk"):
-            auto = True
-        elif key == "auto-submitted" and said != "no":
-            auto = True
-        elif key in ("x-autoreply", "x-autorespond"):
-            auto = True
-        elif key == "content-type" and said.startswith("multipart/report"):
-            auto = True
-    return bulk, auto
-
-
 async def header_reads(lookup: Lookup, message_ids: list[str]) -> dict[str, HeaderRead]:
     """Each message's headers, by id: one batch of single-message reads, which select
     headers as documented (contracts F5). A read that failed is left out, so it reads
-    as not checked."""
+    as not checked. The headers are read as find reads them (``resolver.header_read``),
+    so a message is list or machine mail to both or to neither."""
     wanted = [m for m in message_ids if isinstance(m, str)]
     if not wanted:
         return {}
@@ -516,12 +483,9 @@ async def header_reads(lookup: Lookup, message_ids: list[str]) -> dict[str, Head
     found: dict[str, HeaderRead] = {}
     for message_id, reply in zip(wanted, replies, strict=True):
         body = reply.get("body") if isinstance(reply.get("body"), dict) else {}
-        if 200 <= (reply.get("status") or 0) < 300 and "internetMessageHeaders" in body:
-            headers = _headers_of(body)
-            address, _ = sender_of(body)
-            bulk, auto = _bulk_and_auto(headers)
-            verdict = sender_auth.sender_authentication(headers, address or "")
-            found[message_id] = HeaderRead(verdict=verdict, bulk=bulk, auto=auto)
+        read = header_read(body) if 200 <= (reply.get("status") or 0) < 300 else None
+        if read is not None:
+            found[message_id] = read
     return found
 
 
