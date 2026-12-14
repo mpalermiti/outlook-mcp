@@ -722,6 +722,12 @@ def test_act_ceilings():
     assert plans.act_ceiling(make("undo", two_folders)) == 12 + 5 + 2 * 11
     no_moves = [reverse_op("restore_read_state")] * 3
     assert plans.act_ceiling(make("undo", no_moves)) == 16
+    # A rule's delete finds the rule in the inbox rules listing, read once, at most 10
+    # pages (live, 2026-12-13: a GET of a missing rule answers 500, never 404).
+    rule = reverse_op("delete_rule", "rule", id="AQAAAJ5")
+    with_rule = make("undo", [reverse_op()] * 3 + [rule])
+    assert plans.act_ceiling(with_rule) == 20 + plans.TIDY_TARGET_READS + 10
+    assert plans.act_ceiling(make("undo", [rule])) == 8 + 10
 
 
 # ── §5.12 markers ─────────────────────────────────────────────────────────

@@ -28,6 +28,8 @@ JUNK = "junk-id"
 OUTBOX = "outbox-id"
 HEBREW_FOLDER = "rtl-id"
 HEBREW = "תיקייה 3"
+# Graph's words for a GET of an inbox rule that doesn't exist (live, 2026-12-13).
+RULE_READ_MISSING = "An internal server error occurred. The operation failed."
 
 
 def stamp(days_ago: float) -> str:
@@ -107,6 +109,8 @@ class TidyMailbox:
     rules: list[dict] = field(default_factory=list)
     rules_page: int = 50
     rules_endless: bool = False
+    # Every rules listing answers this (status, body) instead, when set.
+    rules_listing: tuple[int, dict] | None = None
     # The next rule POST, or override write, answers this (status, body) instead; with
     # `rule_post_made` the rule is made first, as a 5xx that did happen would.
     rule_post: tuple[int, dict] | None = None
@@ -165,7 +169,9 @@ class TidyMailbox:
 
     # ── Inbox rules and Focused Inbox overrides (7b step 2) ─────────────
 
-    def _list_rules(self, seen: Seen, match) -> dict:
+    def _list_rules(self, seen: Seen, match):
+        if self.rules_listing is not None:
+            return self.rules_listing
         start = int(seen.params.get("$skiptoken") or 0)
         body: dict = {"value": [dict(r) for r in self.rules[start : start + self.rules_page]]}
         if self.rules_endless or start + self.rules_page < len(self.rules):
@@ -199,8 +205,13 @@ class TidyMailbox:
         return next((r for r in self.rules if r.get("id") == rule_id), None)
 
     def _get_rule(self, seen: Seen, match):
+        # Live, 2026-12-13: Graph answers a GET of a rule that doesn't exist (one deleted,
+        # or a made-up id) with 500 ErrorInternalServerError, never 404. Only the listing
+        # tells a rule that is gone.
         row = self.rule(match.group(1))
-        return dict(row) if row else error(404, "ErrorItemNotFound")
+        if row is None:
+            return error(500, "ErrorInternalServerError", RULE_READ_MISSING)
+        return dict(row)
 
     def _delete_rule(self, seen: Seen, match):
         self.writes.append(seen)
