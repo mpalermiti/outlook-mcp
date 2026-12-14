@@ -2333,7 +2333,7 @@ async def outlook_find(
     mail newest first (limit up to 25) or every rule. `single` only for an exact
     reference or someone you wrote to. tab: the Inbox's focused or other mail; window
     (today, +7d, A/B): events, tasks. `coverage` says if it is whole; follow up only
-    where it says. bulk_sender: list mail (newsletters, promos).
+    where it says. bulk_sender: list mail (newsletters, promos, some receipts).
     """
     return await intent_find.find_items(
         _get_graph_client(ctx),
