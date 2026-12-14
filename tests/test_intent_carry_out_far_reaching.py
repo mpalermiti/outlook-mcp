@@ -880,6 +880,8 @@ async def test_s2_a_rule_not_found_stays_unknown_and_names_itself(box, plan_stor
     assert item["status"] == "unknown_outcome"
     name = stored(plan_store, env)["from_now_on"]["rule"]["name"]
     assert f"«{name}»" in item["message"] and "not sent again" in item["message"]
+    assert "outlook_undo can't remove it" in item["message"]
+    assert "outlook_undo can't remove it" in result["understood"]["rule_unconfirmed"]
     assert len(rule_posts(box)) == 1
 
 
@@ -902,13 +904,36 @@ async def test_a_garbled_listing_before_the_post_leaves_the_rule_unwritten(
 ):
     box.rules = [{"id": "AQAAAOld1=", "displayName": "x", "sequence": 1, "actions": {}}]
     env = await make_plan(box, plan_store)
-    box.rules_listing = (200, garbled(box))
+    _rules_answer_after(box, 1, (200, garbled(box)))  # the first page before any write reads
     result = await run(box, plan_store, env)
     assert [i["status"] for i in result["items"]] == ["done"] * 3 + ["failed"]
     assert result["items"][3]["code"] == "rules_unreadable"
     assert "couldn't list the inbox rules" in result["items"][3]["message"]
     assert rule_posts(box) == []
     assert result["outcome"] == "partly_carried_out"
+
+
+@pytest.mark.parametrize("garbled", list(GARBLED_LISTINGS.values()), ids=list(GARBLED_LISTINGS))
+async def test_n5_a_garbled_first_page_refuses_before_any_message_moves(box, plan_store, garbled):
+    """Review of 3eedbc1, N5: the first page read before any write is strict too, so a
+    reply that isn't a listing refuses the carry-out as a failed listing does, nothing
+    written, and refuses a rule plan before it is stored."""
+    box.rules = [{"id": "AQAAAOld1=", "displayName": "x", "sequence": 1, "actions": {}}]
+    env = await make_plan(box, plan_store)
+    _rules_answer_after(box, 0, (200, garbled(box)))
+    with pytest.raises(GraphAPIError) as refused:
+        await run(box, plan_store, env)
+    assert refused.value.error_code == "RulesListingUnreadable"
+    assert str(refused.value).startswith(inbox_rules.RULES_UNREADABLE)
+    assert writes(box) == []
+    assert {m["parentFolderId"] for m in box.messages} == {INBOX}
+    assert plan_store.state_of(env["plan_id"]) == "issued"
+
+    held = len(plan_store)
+    with pytest.raises(GraphAPIError) as not_planned:
+        await make_plan(box, plan_store)
+    assert not_planned.value.error_code == "RulesListingUnreadable"
+    assert len(plan_store) == held
 
 
 @pytest.mark.parametrize("garbled", list(GARBLED_LISTINGS.values()), ids=list(GARBLED_LISTINGS))
@@ -933,8 +958,15 @@ async def test_an_unreadable_post_reply_then_a_garbled_listing_stays_unknown(
     assert (item["status"], item["code"]) == ("unknown_outcome", "UnreadableResponse")
     name = stored(plan_store, env)["from_now_on"]["rule"]["name"]
     assert item["message"] == (
-        f"Graph didn't say whether the rule «{name}» was made. Look for it in Outlook's "
-        "inbox rules; it was not sent again."
+        f"Graph didn't say whether the rule «{name}» was made. It was not sent again, and "
+        "outlook_undo can't remove it: look for it in Outlook's inbox rules and delete it "
+        "if it's there."
+    )
+    # Said for the run too (review of 3eedbc1, S3): the receipt can't hold the rule.
+    assert result["understood"]["rule_unconfirmed"] == (
+        f"The rule «{name}» may have been made, but Graph didn't confirm it, so this run's "
+        "receipt doesn't hold it and outlook_undo can't remove it. If it is in Outlook's "
+        "inbox rules, the person deletes it there."
     )
     assert len(rule_posts(box)) == 1 and len(box.rules) == 1  # made, sent once
     # Not all confirmed done, and finished: a rerun only replays, never posts again.
@@ -961,6 +993,7 @@ async def test_an_unreadable_post_reply_with_a_readable_listing_finds_the_rule(b
         "rule",
         box.rules[0]["id"],
     )
+    assert "rule_unconfirmed" not in result["understood"]
 
 
 async def test_s2_a_rerun_looks_for_a_rule_left_in_flight(box, plan_store):

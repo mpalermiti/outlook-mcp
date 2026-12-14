@@ -419,10 +419,12 @@ def unreadable_rules(why: str = RULES_UNREADABLE) -> GraphAPIError:
     return GraphAPIError(200, "RulesListingUnreadable", why, action=RULES_UNREADABLE_ACTION)
 
 
-def _page_rows(body: Mapping[str, Any]) -> list[dict]:
-    """One page's rules. The page must be a listing: its ``value`` a list of objects each
-    with a non-empty string ``id``, and its next link, if any, a non-empty string.
-    Anything else raises (``unreadable_rules``)."""
+def listing_rows(body: Mapping[str, Any]) -> list[dict]:
+    """One page of the rules listing, read strictly: its ``value`` must be a list of
+    objects each with a non-empty string ``id``, and its next link, if any, a non-empty
+    string. Anything else raises (``unreadable_rules``): never an empty page on a guess.
+    Every read of the listing goes through it (``list_rules``, ``read_first_page``, the
+    resolver's rule matches)."""
     value = body.get("value")
     link = body.get("@odata.nextLink")
     if not (
@@ -447,13 +449,21 @@ async def list_rules(graph: IntentGraph) -> tuple[list[dict], bool]:
     body = await graph.get(RULES, ids=False)
     rows: list[dict] = []
     for page_number in range(RULE_PAGES):
-        rows += _page_rows(body)
+        rows += listing_rows(body)
         link = body.get("@odata.nextLink")
         if not link:
             return rows, True
         if page_number + 1 < RULE_PAGES:
             body = await graph.follow(link, ids=False)
     return rows, False
+
+
+async def read_first_page(graph: IntentGraph) -> list[dict]:
+    """The rules listing's first page, read strictly (``listing_rows``): what tidy reads
+    before it stores a rule plan and again before a carry-out's first write (review of
+    9c575ca, B1). A refusal (a 403 on some personal mailboxes) or a reply that isn't a
+    listing raises, so nothing is planned or written on it (review of 3eedbc1, N5)."""
+    return listing_rows(await graph.get(RULES, ids=False))
 
 
 def rule_path(rule_id: str) -> str:
