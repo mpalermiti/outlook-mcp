@@ -913,6 +913,21 @@ async def test_a_listing_that_did_not_finish_is_incomplete_and_says_call_again(f
     assert env["coverage"] == "Incomplete (matches did not finish): call again."
 
 
+@pytest.mark.parametrize(
+    "body",
+    [{}, {"value": None}, {"value": [{"displayName": "No id"}]}, {"value": ["rule-1"]}],
+    ids=["no-value", "value-null", "row-without-id", "row-not-an-object"],
+)
+async def test_a_rules_reply_that_is_not_a_listing_is_never_no_rules(fake, body):
+    """Read strictly (review of 3eedbc1): a 200 that isn't a rules listing fails the
+    search, never reading as "no rules" with complete coverage."""
+    box = mailbox()
+    box.rules = (200, body)
+    with pytest.raises(GraphAPIError) as failed:
+        await run(fake, box, kind="rule", words=None)
+    assert failed.value.error_code == "RulesListingUnreadable"
+
+
 async def test_rules_past_the_first_page_are_not_claimed(fake):
     box = mailbox()
     box.install(fake)

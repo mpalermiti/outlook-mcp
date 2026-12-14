@@ -904,6 +904,10 @@ SCHEDULE_ACT_REQUESTS = 6
 # before any write, its write, and 5 more to look for it: 11.
 RULE_ACT_REQUESTS = 22
 OVERRIDE_ACT_REQUESTS = 11
+# An undo that deletes a rule finds it in the inbox rules listing, read once, at most 10
+# pages (`inbox_rules.RULE_PAGES`): Graph answers a GET of a rule that doesn't exist with
+# 500, never 404 (live, 2026-12-13). The rule's item keeps its 4, which cover the DELETE.
+UNDO_RULE_LISTING_READS = 10
 
 
 def act_ceiling(plan: Mapping[str, Any]) -> int:
@@ -912,7 +916,8 @@ def act_ceiling(plan: Mapping[str, Any]) -> int:
     schedule 6; undo 4 per item + 4 (a read, a read again alone if its batch reply
     doesn't confirm the id family, an event's calendar, a write; plus the default
     calendar), and when mail moves, the well-known folders' ids and each folder mail
-    goes back to with its parents (review of #299, R1); the others 2 per item + 2."""
+    goes back to with its parents (review of #299, R1), and when a rule is deleted, the
+    inbox rules listing (``UNDO_RULE_LISTING_READS``); the others 2 per item + 2."""
     count = item_count(plan)
     if plan["type"] == "tidy":
         reads = TIDY_TARGET_READS if plan.get("action") in _TIDY_MOVES else 0
@@ -927,5 +932,7 @@ def act_ceiling(plan: Mapping[str, Any]) -> int:
         folders = {item.get("to_folder") for item in items if item.get("op") == "move_back"}
         moves = folders or any(item.get("op") == "draft_to_deleted_items" for item in items)
         reads = WELL_KNOWN_READS + FOLDER_READS * len(folders) if moves else 0
+        if any(item.get("op") == "delete_rule" for item in items):
+            reads += UNDO_RULE_LISTING_READS
         return 4 + 4 * count + reads
     return 2 + 2 * count

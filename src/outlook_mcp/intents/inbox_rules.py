@@ -35,6 +35,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+from outlook_mcp.errors import GraphAPIError
 from outlook_mcp.intents import shapes
 from outlook_mcp.intents.envelope import is_domain
 from outlook_mcp.intents.people import plain_address
@@ -406,19 +407,63 @@ def stored_unlike(parts: list[str]) -> str:
     )
 
 
+RULES_UNREADABLE = (
+    "Graph's answer to the inbox rules listing wasn't a list of rules, each with its id, "
+    "so which rules are there can't be told."
+)
+RULES_UNREADABLE_ACTION = "Try again in a moment. Nothing was done on the strength of this answer."
+
+
+def unreadable_rules(why: str = RULES_UNREADABLE) -> GraphAPIError:
+    """A rules listing Graph answered (HTTP 200) with something that can't be read as one."""
+    return GraphAPIError(200, "RulesListingUnreadable", why, action=RULES_UNREADABLE_ACTION)
+
+
+def listing_rows(body: Mapping[str, Any]) -> list[dict]:
+    """One page of the rules listing, read strictly: its ``value`` must be a list of
+    objects each with a non-empty string ``id``, and its next link, if any, a non-empty
+    string. Anything else raises (``unreadable_rules``): never an empty page on a guess.
+    Every read of the listing goes through it (``list_rules``, ``read_first_page``, the
+    resolver's rule matches)."""
+    value = body.get("value")
+    link = body.get("@odata.nextLink")
+    if not (
+        isinstance(value, list)
+        and all(isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"] for r in value)
+        and (link is None or (isinstance(link, str) and link))
+    ):
+        raise unreadable_rules()
+    return list(value)
+
+
 async def list_rules(graph: IntentGraph) -> tuple[list[dict], bool]:
     """The inbox rules, at most ``RULE_PAGES`` pages, and whether the listing reached its
-    end. Rule ids are not Outlook item ids, so no reply speaks for the id family."""
+    end. Rule ids are not Outlook item ids, so no reply speaks for the id family.
+
+    Read strictly (review of 0383c90, M1, and its follow-up): a page that isn't a proper
+    listing (no ``value`` list, a row that isn't an object or has no string id, an error
+    body on a 200) raises ``GraphAPIError`` ``RulesListingUnreadable``, never reading as
+    an empty, whole listing. Its callers take a rule's absence to mean something: undo
+    that the rule is gone, tidy's writer that it may write one, its look after an unknown
+    outcome that the rule wasn't made."""
     body = await graph.get(RULES, ids=False)
     rows: list[dict] = []
     for page_number in range(RULE_PAGES):
-        rows += [r for r in body.get("value") or [] if isinstance(r, dict)]
+        rows += listing_rows(body)
         link = body.get("@odata.nextLink")
         if not link:
             return rows, True
         if page_number + 1 < RULE_PAGES:
             body = await graph.follow(link, ids=False)
     return rows, False
+
+
+async def read_first_page(graph: IntentGraph) -> list[dict]:
+    """The rules listing's first page, read strictly (``listing_rows``): what tidy reads
+    before it stores a rule plan and again before a carry-out's first write (review of
+    9c575ca, B1). A refusal (a 403 on some personal mailboxes) or a reply that isn't a
+    listing raises, so nothing is planned or written on it (review of 3eedbc1, N5)."""
+    return listing_rows(await graph.get(RULES, ids=False))
 
 
 def rule_path(rule_id: str) -> str:

@@ -448,10 +448,18 @@ _OVERRIDE_CHANGED = "the Focused Inbox override for this sender changed since th
 # out without one; the id Graph gives replaces this one after.
 _PROBE_ID = "AQAAAProbe="
 # What an item whose outcome stays unknown says, naming the rule by the server's own
-# name so the person can find it (review of 9c575ca, S2).
+# name so the person can find it (review of 9c575ca, S2), and that undo can't reach it:
+# no id was confirmed, so the receipt doesn't hold it (review of 3eedbc1, S3).
 _RULE_UNKNOWN = (
-    "Graph didn't say whether the rule «{name}» was made. Look for it in Outlook's inbox "
-    "rules; it was not sent again."
+    "Graph didn't say whether the rule «{name}» was made. It was not sent again, and "
+    "outlook_undo can't remove it: look for it in Outlook's inbox rules and delete it "
+    "if it's there."
+)
+# The same for the run, in `understood.rule_unconfirmed`.
+RULE_UNCONFIRMED_NOTE = (
+    "The rule «{name}» may have been made, but Graph didn't confirm it, so this run's "
+    "receipt doesn't hold it and outlook_undo can't remove it. If it is in Outlook's inbox "
+    "rules, the person deletes it there."
 )
 _OVERRIDE_UNKNOWN = (
     "Graph didn't say whether this sender's Focused Inbox setting was changed; it was not "
@@ -470,9 +478,11 @@ async def _rules_readable(graph: IntentGraph) -> None:
     """The inbox rules' first page, read before any write (review of 9c575ca, B1): some
     personal mailboxes refuse every rules listing (``errors.RULE_LIST_DENIED``), and the
     rule can't be placed after the others without it. A refusal here raises with nothing
-    written; a 403 says why in ``RULE_LIST_DENIED``'s words."""
+    written; a 403 says why in ``RULE_LIST_DENIED``'s words. Read strictly, as every
+    rules read is: a page that isn't a listing raises ``RulesListingUnreadable`` before
+    any message moves (review of 3eedbc1, N5)."""
     try:
-        await graph.get(inbox_rules.RULES, ids=False)
+        await inbox_rules.read_first_page(graph)
     except GraphAPIError as error:
         if error.status_code == 403:
             error.action = RULE_LIST_DENIED
@@ -481,7 +491,12 @@ async def _rules_readable(graph: IntentGraph) -> None:
 
 async def _rules_listed(graph: IntentGraph) -> tuple[list[dict], bool, str | None]:
     """The rules listing after a write: never raises (§5.10 step 7). The rows, whether the
-    listing reached its end, and, when it failed, a code saying why."""
+    listing reached its end, and, when it failed, a code saying why.
+
+    ``list_rules`` reads strictly: a 200 that isn't a rules listing raises its
+    ``GraphAPIError`` (``RulesListingUnreadable``, status 200), caught here as
+    ``rules_unreadable``, so it never reads as a whole, empty listing: not as room to
+    write the rule, nor, after an unknown outcome, as the rule not being there."""
     try:
         rows, whole = await inbox_rules.list_rules(graph)
     except GraphAPIError as error:
@@ -654,7 +669,9 @@ async def _look_for_rule(
     """A rule whose POST outcome is unknown, looked for by the server's own name and the
     same contents (§12.12; review of 9c575ca, S2). Found: recorded as made, with its
     snapshot and ``cannot_undo`` entry, so undo can delete it. Not found, or the listing
-    unreadable: still ``unknown_outcome``, in flight, never sent again, naming the rule."""
+    unreadable: still ``unknown_outcome``, in flight, never sent again, naming the rule
+    and saying that undo can't remove it, in the item and in ``understood.rule_unconfirmed``
+    (review of 3eedbc1, S3)."""
     index = len(claim.plan["ids"])
     rows, _, _ = await _rules_listed(graph)
     for row in rows:
@@ -662,6 +679,7 @@ async def _look_for_rule(
             claim.done(index, _rule_ops(rule, row), _rule_cannot(row))
             return item_result_for(claim, index, "done", "found_after_unknown_outcome")
     message = _RULE_UNKNOWN.format(name=rule["name"])
+    claim.notes["rule_unconfirmed"] = RULE_UNCONFIRMED_NOTE.format(name=rule["name"])
     return item_result_for(claim, index, "unknown_outcome", code or "no_answer", message)
 
 

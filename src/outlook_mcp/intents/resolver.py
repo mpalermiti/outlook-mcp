@@ -44,6 +44,7 @@ from outlook_mcp.folder_resolver import (
     resolve_folder_id,
     walk_folder_tree,
 )
+from outlook_mcp.intents import inbox_rules
 from outlook_mcp.intents.budget import NotSupported, RequestBudget
 from outlook_mcp.intents.envelope import (
     LIST_MAX,
@@ -1975,14 +1976,15 @@ def _task_candidate(
 async def _rules(lookup: Lookup, words: str | None) -> _Found:
     """Inbox rules, matched on their names, or every one in rule order when there are
     no words. Some personal mailboxes refuse rules (403): that is reported as not
-    supported, not as a failure."""
+    supported, not as a failure. The page is read strictly (``inbox_rules.listing_rows``):
+    a reply that isn't a rules listing fails the section, never reading as no rules."""
     try:
-        body = await lookup.graph.get("/me/mailFolders/inbox/messageRules", ids=False)
+        body = await lookup.graph.get(inbox_rules.RULES, ids=False)
     except GraphAPIError as error:
         if error.status_code == 403:
             raise NotSupported(error) from None
         raise
-    rows = [r for r in body.get("value") or [] if isinstance(r.get("id"), str)]
+    rows = inbox_rules.listing_rows(body)
     # Graph has not been seen to page rules; if it does, the rest is not claimed.
     unread = ["rules after the first page"] if body.get("@odata.nextLink") else []
     if words is None:

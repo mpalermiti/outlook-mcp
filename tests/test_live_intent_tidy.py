@@ -17,7 +17,8 @@ the tools *send*. These assert what Graph *does* with it:
   messages are unsent items, and every request is held to ``NeverSends``. Everything
   carries the live-write markers and is removed in a ``finally``, messages first,
   then the folders.
-- 7b step 2 (§12.12), written and not yet run: ``live`` reads the inbox rules in the
+- 7b step 2 (§12.12; the rule test's undo check changed after its run of 2026-12-13,
+  where a GET of the deleted rule answered 500, not 404): ``live`` reads the inbox rules in the
   plan's terms, a listing row and the same rule read by its id; ``live_write`` carries
   out, with ``outlook_carry_out_far_reaching``, a tidy that adds a rule and one that sets
   a Focused Inbox override (posted, then changed in place), both for
@@ -165,7 +166,8 @@ class TestTidyQueries:
     async def test_the_inbox_rules_read_in_the_plans_terms(self, real_graph_client):
         """7b step 2: the rules listing (at most 10 pages) reaches its end, and a rule read
         by its id gives what its listing row gives, as `inbox_rules.view` reads them:
-        undo compares a rule read by id with the snapshot of a POST's reply. Rows a tidy
+        undo compares a rule's listing row with the snapshot of a POST's reply (it read
+        the rule by id until a missing rule's GET answered 500, live 2026-12-13). Rows a tidy
         rule never matches (`view` is None) are counted, not shown: their names are the
         account owner's."""
         async with IntentGraph(real_graph_client.credential, RequestBudget(12)) as graph:
@@ -447,11 +449,14 @@ async def _sweep_test_rules(client, *ids: str) -> None:
     """Delete this test's rules: each id given, and every rule `live_mailbox` counts as a
     live test's (tidy's name, and mail from `RULE_SENDER` its only condition), so a rule
     an earlier run left, or one renamed by Graph but found by id, goes too (review S4).
-    Never any other rule. A listing that doesn't end, or is refused, fails the test."""
+    Never any other rule. A listing that doesn't end, or is refused, fails the test.
+    Only a rule the whole listing holds is deleted: an id it doesn't hold is gone already
+    (undo deleted it), and what Graph answers a DELETE of a missing rule is unproven (its
+    GET answers 500, live 2026-12-13)."""
     async with IntentGraph(client.credential, RequestBudget(40)) as graph:
         rows, whole = await inbox_rules.list_rules(graph)
         assert whole, "the inbox rules listing didn't end: test rules may be left behind"
-        doomed = {r["id"] for r in rows if live_mailbox.is_test_rule(r)} | set(ids)
+        doomed = {r.get("id") for r in rows if live_mailbox.is_test_rule(r) or r.get("id") in ids}
         for rule_id in sorted(i for i in doomed if isinstance(i, str)):
             try:
                 await graph.delete(inbox_rules.rule_path(rule_id))
@@ -502,8 +507,17 @@ async def test_a_rule_is_carried_out_far_reaching_read_back_and_undone(real_grap
     made-up sender. The mailbox tool refuses it; the far-reaching tool moves the messages,
     then writes the rule, asked to go after every existing one. The rule, read by its id
     and in the listing, is what the receipt's snapshot says (the shape undo relies on).
-    Undo then deletes it, and puts the messages back; the deleted rule's read is "not
-    found" as undo understands it. About 21 writes on the main account; nothing is sent."""
+    Undo then deletes it, and puts the messages back; the deleted rule is absent from a
+    whole rules listing, and undo reads its reversal as gone (review S4's path), both
+    reading the rule straight after and planning the receipt's undo again. About 21
+    writes on the main account; nothing is sent.
+
+    Observed live on 2026-12-13, not asserted: Graph answers a GET of an inbox rule that
+    doesn't exist, ``/me/mailFolders/inbox/messageRules/{id}``, with 500
+    ``ErrorInternalServerError`` ("An internal server error occurred. The operation
+    failed.", no innerError), never 404: for the rule undo had just deleted and for
+    made-up ids, each read twice. The listing answers as usual. This test's last check
+    expected a 404 there and failed on it; undo now finds a rule in the listing."""
     sdk = real_graph_client.sdk_client
     me = await sdk.me.get()
     account = (me.user_principal_name or me.mail or "").lower()
@@ -591,11 +605,32 @@ async def test_a_rule_is_carried_out_far_reaching_read_back_and_undone(real_grap
             made.messages += [o["id"] for o in redo if o["id"] not in made.messages]
             assert [i["status"] for i in undone["items"]] == ["done"] * 4, undone["items"]
             # A rule deleted since reads as undo's "gone", or every undo of a receipt whose
-            # rule was removed by hand would refuse (review S4).
-            async with IntentGraph(real_graph_client.credential, RequestBudget(3)) as graph:
-                with pytest.raises(GraphAPIError) as missing:
-                    await graph.get(inbox_rules.rule_path(created["id"]), ids=False)
-            assert not_found(missing.value), missing.value.status_code
+            # rule was removed by hand would refuse (review S4). Undo finds a rule in the
+            # inbox rules listing, never by its id (a GET of it answers 500: docstring).
+            verified = receipts.validate_receipt(result["receipt"], account=account)
+            (rule_rev,) = [r for r in receipts.reverse_ops(verified) if r["op"] == "delete_rule"]
+            async with IntentGraph(real_graph_client.credential, RequestBudget(20)) as graph:
+                rows, whole = await inbox_rules.list_rules(graph)
+                (gone,) = await undo.read_items(graph, [rule_rev])
+            assert whole, "the inbox rules listing didn't end within 10 pages"
+            assert created["id"] not in {r.get("id") for r in rows}, "the rule is still listed"
+            assert gone.body is None, "undo doesn't read the deleted rule as gone"
+            # And through the tool: undoing the receipt again plans nothing, and says the
+            # rule is gone (reads only).
+            again = await undo.plan_undo(
+                real_graph_client,
+                receipt=result["receipt"],
+                config=config,
+                signed_in=account,
+                plan_store=plan_store,
+            )
+            (left,) = [s for s in again["sections"] if s["name"] == "left_out"]
+            (entry,) = [
+                i
+                for i in left["items"]
+                if i["ref"] == created["id"] and i.get("op") == "delete_rule"
+            ]
+            assert entry["reason"] == "gone", entry
             assert [(await _state(sdk, o["id"])).parent_folder_id for o in redo] == [source] * 3
             assert len(ids) == 3
         finally:
