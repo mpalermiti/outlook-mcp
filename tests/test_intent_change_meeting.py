@@ -720,6 +720,23 @@ async def test_a_stranger_can_be_answered_without_telling_them(box, plan_store):
     assert box.told == []
 
 
+@pytest.mark.parametrize("told", [{}, {"tell_organizer": False}], ids=["told", "untold"])
+async def test_an_organizer_whose_address_cannot_be_read_is_never_answered(box, plan_store, told):
+    """Nothing can say who they are, so nothing is planned."""
+    box.invitation(1, host="Host <host@example.com>")
+    with pytest.raises(ValueError, match="no address this server can read"):
+        await plan(box, plan_store, "accept", **told)
+    assert len(plan_store._entries) == 0
+
+
+async def test_what_an_undo_receipt_cannot_hold_is_refused_before_anyone_approves(box, plan_store):
+    make(box, "own")
+    box.events[ONE]["location"] = {"displayName": "Room " + "🏢" * 16_000}
+    with pytest.raises(ValueError, match="couldn't be undone"):
+        await plan(box, plan_store, "update", place="Cafe")
+    assert len(plan_store._entries) == 0
+
+
 async def test_proposals_off_never_tells_a_stranger_by_declining(box, plan_store):
     box.invitation(1, host="stranger@example.net")
     box.events[ONE]["allowNewTimeProposals"] = False
@@ -808,6 +825,27 @@ async def test_without_mail_send_what_emails_is_blocked_and_not_stored(box, plan
 @pytest.mark.parametrize("case", [c for c in CASES if CASES[c][3]])
 async def test_the_gates_refuse_before_any_request(box, plan_store, case, config, refusal):
     """Every action that emails, planned while it was allowed."""
+    kind, call, *_ = CASES[case]
+    make(box, kind)
+    env = await plan(box, plan_store, **call)
+    before = len(box.graph.seen)
+    with pytest.raises(refusal):
+        await carry(box, plan_store, env, config=config)
+    assert len(box.graph.seen) == before
+    assert plan_store.state_of(env["plan_id"]) == store.ISSUED
+
+
+@pytest.mark.parametrize(
+    ("config", "refusal"),
+    [
+        (Config(timezone=ZONE, allow_categories=[CATEGORY_MAIL_SEND]), PermissionDeniedError),
+        (Config(timezone=ZONE, read_only=True), ReadOnlyError),
+    ],
+    ids=["no-calendar-write", "read-only"],
+)
+@pytest.mark.parametrize("case", CASES)
+async def test_calendar_write_is_gated_before_any_request(box, plan_store, case, config, refusal):
+    """On either route, what emails nobody included."""
     kind, call, *_ = CASES[case]
     make(box, kind)
     env = await plan(box, plan_store, **call)
@@ -1129,6 +1167,22 @@ async def test_ending_a_series_drops_something_or_there_is_nothing_to_do(
     make(box, "series")
     env = await plan(box, plan_store, "end_series", end_after=end_after)
     assert env["outcome"] == outcome and (env["plan_id"] is None) is (outcome != "planned")
+
+
+async def test_a_series_with_an_end_date_is_ended_earlier(box, plan_store):
+    """Most series have one: the plan keeps the date it replaces."""
+    make(box, "series")
+    box.events[ONE]["recurrence"]["range"].update(type="endDate", endDate="2026-12-24")
+    env = await plan(box, plan_store, "end_series", end_after="2026-12-11")
+    assert the_item(env)["before"] == {"recurrence_end": "2026-12-24"}
+    await carry(box, plan_store, env)
+    ((method, path, body),) = sent_writes(box)
+    assert (method, path) == ("PATCH", EVENT)
+    assert body["recurrence"]["range"] == {
+        "type": "endDate",
+        "startDate": "2026-12-03",
+        "endDate": "2026-12-11",
+    }
 
 
 async def test_ending_before_the_next_occurrence_is_a_cancellation(box, plan_store):
@@ -1470,6 +1524,21 @@ async def test_past_the_deadline_nothing_is_written_and_the_plan_can_run_again(
     assert result_of(await carry(box, plan_store, env))["status"] == "done"
 
 
+@pytest.mark.parametrize("case", ["update_own", "delete", "skip_own"])
+async def test_the_live_route_is_a_second_net(box, plan_store, monkeypatch, case):
+    """Someone is on the event now, so a mailbox plan would email them. ``settle`` refuses
+    it first; without it the route, derived again from the live event, still does."""
+    kind, call, *_ = CASES[case]
+    make(box, kind)
+    env = await plan(box, plan_store, **call)
+    assert env["plan"]["route"] == plans.MAILBOX
+    attendee_added(box, box.events[the_item(env)["event"]["id"]])
+    monkeypatch.setattr(change_meeting, "settle", lambda *_: None)
+    with pytest.raises(PlanRefusedError) as refused:
+        await carry(box, plan_store, env)
+    assert refused.value.code == "plan_changed" and writes(box) == [] == box.told
+
+
 async def test_proposals_turned_off_since_refuses_a_proposal(box, plan_store):
     make(box, "invited")
     env = await plan(box, plan_store, "propose_time", **MOVE)
@@ -1556,6 +1625,23 @@ async def test_a_series_ended_since_is_already_so(box, plan_store):
     row["@odata.etag"] = box.etag()
     done = await carry(box, plan_store, env)
     assert result_of(done)["status"] == "already_so" and writes(box) == []
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["update", "end_series"])
+async def test_already_as_asked_but_cancelled_is_not_already_so(box, plan_store, ended):
+    """The result would say the meeting is as the person wants it: it isn't happening."""
+    make(box, "series" if ended else "meeting")
+    row = box.events[ONE]
+    if ended:
+        env = await plan(box, plan_store, "end_series", end_after="2026-12-11")
+        row["recurrence"]["range"].update(type="endDate", endDate="2026-12-11")
+    else:
+        env = await plan(box, plan_store, "update", title="Supper")
+        row["subject"] = "Supper"
+    edit(isCancelled=True)(box, row)
+    with pytest.raises(PlanRefusedError, match="it was cancelled"):
+        await carry(box, plan_store, env)
+    assert writes(box) == [] == box.told
 
 
 async def test_an_answer_given_since_is_already_so_and_sends_nothing(box, plan_store):
