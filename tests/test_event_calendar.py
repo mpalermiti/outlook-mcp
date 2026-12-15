@@ -281,7 +281,10 @@ async def test_a_series_occurrence_is_asked_for_within_graphs_limit(box, reads):
     box.series(1)
     await where(box, reads)
     (asked,) = [s.params for s in box.graph.operations if s.path.endswith("/instances")]
-    start, end = (datetime.fromisoformat(asked[k]) for k in ("startDateTime", "endDateTime"))
+    # Python 3.10's fromisoformat doesn't take a "Z".
+    start, end = (
+        datetime.fromisoformat(asked[k].removesuffix("Z")) for k in ("startDateTime", "endDateTime")
+    )
     assert timedelta(days=1_700) < end - start <= timedelta(days=1_825)
     assert asked["$top"] == "1"
 
