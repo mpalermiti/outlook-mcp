@@ -13,7 +13,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `outlook_update_event` and `outlook_attach_to_event` now find out which calendar an event is really on. Since 1.31.3 both are meant to need `mail_send` when the event is on a calendar someone else owns. To tell, they asked Microsoft Graph for the event's calendar, and Outlook.com names your default calendar even when the event is on another one. The default calendar is yours, so under a policy that allows `calendar_write` and withholds `mail_send`, the check had nothing to refuse.
   - They now look for the event in your calendars themselves, around its time. On one you own, the write goes ahead. On none of those, or when Graph won't say, it counts as someone else's and needs `mail_send`.
   - What is proven: the wrong answer, on a personal account's own second calendar (2026-12-15). What Graph answers for an event on a calendar another person shared hasn't been measured. If it is the same, such a write went through without `mail_send`.
-  - The lookup still happens only under such a policy. It takes two reads for an event on your default calendar, where it took one, and two or more further reads for any other.
+  - The lookup still happens only under such a policy. It takes two reads for an event on your default calendar, where it took one (three for a repeating series), and at least one more for any other.
   - Not affected: `outlook_create_event` with a `calendar`, which reads the owner from the list of your calendars.
 
 ### Added (preview)

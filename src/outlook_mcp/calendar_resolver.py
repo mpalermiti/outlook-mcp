@@ -286,15 +286,15 @@ async def still_on(
     """For each ``(event, calendar)``, whether the calendar ``event_calendars`` found it on
     (its id, ``None`` for the default one) still lists it and is still the user's own: what
     a carry-out checks of its plan. No other calendar is looked at, so an event moved since
-    is ``False``, as is one on someone else's calendar."""
+    is ``False``, as is one on someone else's calendar, which is never read."""
     sought = await _sought(reads, [event for event, _ in placed])
     calendars = [calendar for _, calendar in placed]
-    listed = await _listed(reads, list(zip(sought, calendars, strict=True)))
     own = await _own_calendars(reads) if any(calendars) else []
-    return [
-        _sure(on) and (calendar is None or calendar in own)
-        for on, calendar in zip(listed, calendars, strict=True)
+    looked = [
+        event if calendar is None or calendar in own else None
+        for event, calendar in zip(sought, calendars, strict=True)
     ]
+    return [_sure(on) for on in await _listed(reads, list(zip(looked, calendars, strict=True)))]
 
 
 def _sure(answer: bool | Exception) -> bool:
@@ -403,7 +403,8 @@ async def _next_page(reads: Any, page: Mapping[str, Any], **how: Any) -> Any:
 
 async def _own_calendars(reads: Any) -> list[str]:
     """The ids of the user's own calendars besides the default one. None of them when Graph
-    won't list them (403, 404)."""
+    won't list them (403, 404), or marks more than one as the default: then whose address
+    to compare with can't be told."""
     query = {"$select": "id,isDefaultCalendar,owner", "$top": _TOP}
     (page,) = await reads.get_many([("/me/calendars", query)], ids=False)
     calendars: list[Mapping[str, Any]] = []
@@ -412,7 +413,8 @@ async def _own_calendars(reads: Any) -> list[str]:
         page = await _next_page(reads, page, ids=False)
     if page is not None and not _untold(page):
         raise page
-    default = next((cal for cal in calendars if cal.get("isDefaultCalendar") is True), None)
+    defaults = [cal for cal in calendars if cal.get("isDefaultCalendar") is True]
+    default = defaults[0] if len(defaults) == 1 else None
     return [
         cal["id"]
         for cal in calendars

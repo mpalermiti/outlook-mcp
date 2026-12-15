@@ -133,6 +133,18 @@ async def test_two_owners_nobody_names_are_not_the_same_one(box, reads):
     assert await where(box, reads) == NOT_YOURS
 
 
+async def test_two_default_calendars_leave_no_other_one_the_users(box, reads):
+    """Not seen from Outlook.com. If someone else's default calendar were listed ahead of the
+    user's, their other calendars must not become the user's."""
+    boss = {"name": "Boss", "address": "boss@example.com"}
+    box.calendars[SHARED].update(isDefaultCalendar=True, owner=boss)
+    box.calendars[KIDS]["owner"] = boss
+    mine = box.calendars.pop(PRIMARY)
+    box.calendars[PRIMARY] = mine  # listed last
+    box.event(1, cal=KIDS)
+    assert await where(box, reads) == NOT_YOURS
+
+
 async def test_several_events_are_told_apart_with_one_listing(box, reads):
     box.calendars[WORK] = calendar(WORK, "Work")
     places = [SHARED, WORK, PRIMARY, KIDS]
@@ -310,7 +322,7 @@ async def test_still_on_looks_only_where_the_plan_found_it(box, reads, cal, seri
     row = box.series(1, cal=cal) if series else box.event(1, cal=cal)
     placed = (box._shown(row), None if cal == PRIMARY else cal)
     assert await still_on(reads, [placed]) == [True]
-    views = [VIEW] if cal == PRIMARY else [KIDS_VIEW, "/me/calendars"]
+    views = [VIEW] if cal == PRIMARY else ["/me/calendars", KIDS_VIEW]
     assert paths(box) == [f"/me/events/{ONE}/instances"] * series + views
     box.onto(row, KIDS if cal == PRIMARY else PRIMARY)  # still the user's, but moved
     assert await still_on(reads, [placed]) == [False]
@@ -320,6 +332,14 @@ async def test_still_on_is_no_once_the_calendar_changed_hands(box, reads):
     row = box.event(1, cal=KIDS)
     box.calendars[KIDS]["owner"] = {"name": "Boss", "address": "boss@example.com"}
     assert await still_on(reads, [(box._shown(row), KIDS)]) == [False]
+
+
+async def test_still_on_never_reads_someone_elses_calendar(box, reads):
+    """The answer is no whatever its view says, so a failure there can't get in the way."""
+    row = box._shown(box.event(1, cal=SHARED))
+    fail(box, f"/me/calendars/{SHARED}/calendarView", 400)
+    assert await still_on(reads, [(row, SHARED)]) == [False]
+    assert paths(box) == ["/me/calendars"]
 
 
 @pytest.mark.parametrize("path", [KIDS_VIEW, "/me/calendars"])

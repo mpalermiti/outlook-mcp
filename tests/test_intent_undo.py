@@ -316,7 +316,7 @@ async def test_an_event_on_another_of_your_calendars_is_undone_there(box, plan_s
     result = await carry(box, plan_store, env)
     assert result["outcome"] == "carried_out" and box.events == {}
     reads = [s.path for s in box.graph.operations if s.method == "GET"]
-    assert reads[1:] == [f"/me/calendars/{KIDS}/calendarView", "/me/calendars"]
+    assert reads[1:] == ["/me/calendars", f"/me/calendars/{KIDS}/calendarView"]
 
 
 @pytest.mark.parametrize("unsure", ["someone_elses", "unreadable"])
