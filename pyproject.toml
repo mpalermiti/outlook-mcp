@@ -1,6 +1,6 @@
 [project]
 name = "outlook-graph-mcp"
-version = "1.37.0"
+version = "1.37.1"
 description = "Let your AI assistant work in a personal Outlook.com, Hotmail or Live account: mail, calendar, contacts and To Do through Microsoft Graph, within limits you set"
 readme = "README.md"
 license = "MIT"

@@ -228,6 +228,8 @@ More in [Intent tools](#intent-tools-early-preview--opt-in).
 
 ## What's new
 
+**1.37.1** (intent tools, still an opt-in preview): `outlook_find` marks mail that came through a mailing list, so your agent can tell a promotion from personal mail. In our tests, "Delete promotional email older than 30 days" now gets done in 11 of 12 runs, up from 1 of 6. It still shows you the plan first.
+
 **1.37.0** (intent tools, still an opt-in preview):
 
 - **Send, once you approve.** `outlook_send` sends a draft `outlook_compose` wrote, after you approve a summary that names every recipient by address and shows the files and the start of the text. A draft changed since is refused.
