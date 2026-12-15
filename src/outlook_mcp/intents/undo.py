@@ -1356,7 +1356,11 @@ async def run_undo(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
         if any(r["op"] in ("move_back", "draft_to_deleted_items") for r in revs):
             known = await tidy.well_known_ids(graph)
         reads = await read_items(graph, revs, carrying=True)
-        facts: dict[int, Any] = {}
+        # ``None``: nothing will be written to it. An event an earlier call put back, or
+        # one left out, isn't read again, and must not refuse the rest.
+        facts: dict[int, Any] = dict.fromkeys(
+            i for i, item in enumerate(items) if item["kind"] == "event"
+        )
         for rev, live in zip(revs, reads, strict=True):
             if rev["kind"] == "event":
                 facts[rev["index"]] = (

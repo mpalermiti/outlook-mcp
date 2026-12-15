@@ -369,7 +369,7 @@ def _digest(live: Live) -> str:
 
 def _as_read_first(item: Mapping[str, Any], first: str | None, again: Live) -> Mapping[str, Any]:
     """``item`` with its event's version now, when only the version moved since this plan
-    first read it (``first``, its digest then): Outlook gives a series' occurrences a new
+    first read it (``first``, its digest then): Outlook may give a series' occurrences a new
     one when another of them is moved, which this plan did. Anything else in it that moved
     keeps the old version, which refuses the change; so does one never read as planned."""
     version = private.etag((again.body or {}).get("@odata.etag"))
@@ -473,7 +473,10 @@ async def run(
             # The writes before this one took time: hold it to what was approved again.
             try:
                 (again,) = await _read_now(graph, [item])
-            except (GraphAPIError, httpx.HTTPError, BudgetExhausted):
+            except BudgetExhausted:
+                results[index] = act.out_of_requests(claim, index)
+                continue
+            except (GraphAPIError, httpx.HTTPError):
                 again = None
             if again is None:
                 result(index, "not_attempted", "not_read", NOT_READ)

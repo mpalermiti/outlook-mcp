@@ -561,8 +561,9 @@ class Claim:
         """Record the run's ``ItemResult``s and receipts; return the outcome.
 
         ``finished`` unless an item failed or wasn't tried, which leaves ``partly``
-        for a rerun. A finished plan's outcome and receipts are kept until it
-        expires, for a repeat call with the same summary.
+        for a rerun, or the plan as it was when nothing in it has been done, or may have
+        been: a later refusal never says part of it was. A finished plan's outcome and
+        receipts are kept until it expires, for a repeat call with the same summary.
         """
         with self._store._lock:
             self._holding()
@@ -577,7 +578,11 @@ class Claim:
             unfinished = any(r["status"] in _UNFINISHED for r in results)
             self._keep_skips()
             entry = self._entry
-            entry.state = PARTLY if unfinished else FINISHED
+            untouched = not {DONE, IN_FLIGHT} & set(entry.units)
+            if unfinished and untouched:
+                entry.state = self._prior
+            else:
+                entry.state = PARTLY if unfinished else FINISHED
             entry.outcome = outcome
             entry.results = json.loads(json.dumps(results))
             entry.receipts = json.loads(json.dumps(made)) if made else None
@@ -598,7 +603,8 @@ class Claim:
                 self._entry.state = PARTLY if self._wrote else self._prior
 
     def _keep_skips(self) -> None:
-        """This run did something: its skips become final for every later run."""
+        """This run did something, or said what it left out: its skips become final for
+        every later run."""
         for index in self.skip:
             if self._entry.units[index] == PENDING:
                 self._entry.units[index] = SKIPPED

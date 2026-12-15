@@ -503,6 +503,8 @@ async def _rules_listed(graph: IntentGraph) -> tuple[list[dict], bool, str | Non
         rows, whole = await inbox_rules.list_rules(graph)
     except GraphAPIError as error:
         return [], False, "rules_unreadable_403" if error.status_code == 403 else "rules_unreadable"
+    except BudgetExhausted:
+        return [], False, OUT_OF_REQUESTS
     except (httpx.HTTPError, ValueError):
         return [], False, "rules_unreadable"
     return rows, whole, None
@@ -626,6 +628,8 @@ async def _write_rule(graph: IntentGraph, claim: Claim, rule: Mapping[str, Any])
     except ValueError:
         return item_result_for(claim, index, "failed", "unrecordable")
     rows, whole, failure = await _rules_listed(graph)
+    if failure == OUT_OF_REQUESTS:
+        return out_of_requests(claim, index)
     if failure is not None:
         why = "refused to list" if failure.endswith("403") else "couldn't list"
         message = f"Graph {why} the inbox rules, so the rule was not written."
@@ -696,7 +700,7 @@ async def _look_for_override(
     index = len(claim.plan["ids"])
     try:
         row, _ = await inbox_rules.read_override(graph, override["address"])
-    except (GraphAPIError, httpx.HTTPError, ValueError):
+    except (GraphAPIError, httpx.HTTPError, BudgetExhausted, ValueError):
         row = None
     made = _id_of(row) if isinstance(row, Mapping) else None
     if made is not None and inbox_rules.classify_as(row) == override["classify_as"]:
@@ -712,6 +716,20 @@ async def _look_for_lasting(graph: IntentGraph, claim: Claim, lasting: Mapping[s
     if "rule" in lasting:
         return await _look_for_rule(graph, claim, lasting["rule"], None)
     return await _look_for_override(graph, claim, lasting["override"])
+
+
+# The call reached its request ceiling (``plans.act_ceiling``). A request is counted before
+# it leaves, so one the ceiling refused was never sent, and the item stays to do.
+OUT_OF_REQUESTS = "out_of_requests"
+NOT_SENT_YET = (
+    "This call had made every request it may before this one's turn, so nothing was sent for "
+    "it. Call again with the same summary to go on. If that gets no further, plan fewer at "
+    "once, or use Outlook."
+)
+
+
+def out_of_requests(claim: Claim, index: int) -> dict:
+    return item_result_for(claim, index, "not_attempted", OUT_OF_REQUESTS, NOT_SENT_YET)
 
 
 @dataclass(frozen=True)
@@ -798,6 +816,12 @@ async def send_batches(
                 on_reply=on_reply,
                 on_resend=on_resend,
             )
+        except BudgetExhausted:
+            # The writes are counted before the envelope leaves: none of them was sent.
+            for write in chunk:
+                claim.failed(write.index)
+                result(write.index, "not_attempted", OUT_OF_REQUESTS, NOT_SENT_YET)
+            continue
         except GraphAPIError as error:
             # The whole envelope failed. A 4xx ran nothing; anything else may have.
             definite = 400 <= error.status_code < 500
@@ -863,13 +887,17 @@ async def send_one(
       ``changed_since``; any other 4xx is ``failed``, and a 401 or 403 stops the run;
     - a 5xx, no answer, or a 4xx in ``unsure`` (one that can follow a write Graph made)
       is ``unknown_outcome``: it may have happened, so it stays in flight and no rerun
-      sends it again.
+      sends it again;
+    - a write the request ceiling refused never left: ``not_attempted``, for the next call.
 
     Returns the ``ItemResult`` and whether the run should stop.
     """
     claim.start(index)
     try:
         reply = await call()
+    except BudgetExhausted:
+        claim.failed(index)
+        return out_of_requests(claim, index), False
     except GraphAPIError as error:
         status = error.status_code
         if status == 404:
@@ -954,6 +982,31 @@ def _envelope(
     return env
 
 
+MAY_BE_DONE = (
+    "Graph didn't say whether this was done, so it may have been, with any emails it sends. "
+    "It was not sent again: look in Outlook before planning it again."
+)
+
+
+def _cut_short(claim: Claim, before: Mapping[int, str]) -> list[dict]:
+    """Every item's result when the ceiling was reached while a plan was being checked:
+    what is done, by this call or one before it (``before``, as ``Claim.earlier``), and the
+    rest, which nothing was sent for."""
+    now, results = claim.earlier(), []
+    for index in range(plans.item_count(claim.plan)):
+        status = before.get(index) or now.get(index)
+        if index not in before and status == "already_done":
+            status = "done"
+        if status is None and index in claim.skip:
+            status = "skipped_by_request"
+        if status is None:
+            results.append(out_of_requests(claim, index))
+        else:
+            message = MAY_BE_DONE if status == "unknown_outcome" else None
+            results.append(item_result_for(claim, index, status, message=message))
+    return results
+
+
 async def carry_out(
     graph_client: Any,
     *,
@@ -999,11 +1052,14 @@ async def carry_out(
             if runner is None:
                 raise PlanRefusedError("plan_not_built", what=plans.not_built_what(claim.plan))
             spent = RequestBudget(plans.act_ceiling(claim.plan))
+            before = claim.earlier()
             async with IntentGraph(graph_client.credential, spent) as graph:
                 try:
                     items = await runner(graph, claim, deadline or plans.ActDeadline())
-                except BudgetExhausted:  # pragma: no cover - the ceiling covers every request
-                    raise ValueError("The plan used up its request ceiling.") from None
+                except BudgetExhausted:
+                    # While checking the plan: a write that meets the ceiling is an item's
+                    # result (`send_one`, `send_batches`), and never raises.
+                    items = _cut_short(claim, before)
         except PlanRefusedError as refusal:
             # A refusal of a plan an earlier call carried out in part never says nothing
             # was done (§11.1; review of 9c575ca, N8): reruns are routine for far-reaching

@@ -913,7 +913,9 @@ CHANGE_MEETING_ACT_REQUESTS = 6
 # it, with the rest (each again alone when the batch doesn't confirm the id family: 4), and
 # both again just before its own write, then writes it: 7 an event. A series is looked for
 # by one of its occurrences, read each time too: 3 more. Measured for 20: 138, and 197 for
-# series. The 4 over are for a view that takes a second page.
+# series. A view takes one more request for each 100 events past the first 100 within a day
+# of the event, which no ceiling here counts: a call that runs out reports what it did, and
+# the next one goes on (``act.OUT_OF_REQUESTS``).
 MANY_EVENTS = frozenset({"answer_invites", "clear_time"})
 MANY_EVENTS_EACH = 7
 MANY_EVENTS_SERIES = 3
@@ -942,7 +944,10 @@ def act_ceiling(plan: Mapping[str, Any]) -> int:
     and each folder mail goes back to with its parents (review of #299, R1), and when a
     rule is deleted, the inbox rules listing (``UNDO_RULE_LISTING_READS``); a plan over
     many events 7 per event + 4, 3 more per series, and a move's window again; the others 2
-    per item + 2."""
+    per item + 2.
+
+    A ceiling allows one page for each look at a calendar. On a fuller one a run can reach
+    it: what wasn't written is then ``out_of_requests`` (``act``), for the next call."""
     count = item_count(plan)
     if plan["type"] == "tidy":
         reads = TIDY_TARGET_READS if plan.get("action") in _TIDY_MOVES else 0
