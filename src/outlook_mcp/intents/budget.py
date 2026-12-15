@@ -44,13 +44,16 @@ CEILINGS = {
     # or a change to an event people are on, the sent table (3 pages) and five searches
     # of older sent mail too (7b-2 step 3): 18.
     "outlook_schedule": 18,
-    # change_meeting reads the event and its series master, its calendar and the default
-    # one, the calendar view for a new time, the sent table (3 pages), five searches of
-    # older sent mail, and a series' occurrences round its new last date (2): 25 (§1.8).
+    # change_meeting reads the event and its series master, which calendar lists it (one
+    # occurrence of a series, the default calendar's view, the calendar listing, and a view
+    # of each other calendar of the user's own), the calendar view for a new time, the sent
+    # table (3 pages), five searches of older sent mail, and a series' occurrences round its
+    # new last date (2): 25 (§1.8). Measured: 15 with one other calendar.
     "outlook_change_meeting": 25,
     # undo reads each item a receipt names once, in `$batch`es (a sub-response that
-    # doesn't confirm its id family is read again alone), an event's calendar, the
-    # well-known folders and each folder a message goes back to, walked to the top:
+    # doesn't confirm its id family is read again alone), which calendar lists an event
+    # (as change_meeting does, for the one a receipt names), the well-known folders and
+    # each folder a message goes back to, walked to the top:
     # 40 + 2 per reversal, at most 100 reversals. A rule tidy made is found in the inbox
     # rules listing instead, read once, at most 10 pages (live, 2026-12-13: a GET of a
     # missing rule answers 500): 10 more. A call uses only its own share.

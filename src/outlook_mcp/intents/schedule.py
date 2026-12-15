@@ -81,7 +81,9 @@ from outlook_mcp._windows_zones import WINDOWS_TO_IANA
 from outlook_mcp.calendar_resolver import (
     fetch_all_calendars,
     named_calendar,
+    owns,
     pick_calendar_for_write,
+    still_on,
 )
 from outlook_mcp.errors import GraphAPIError, PlanRefusedError
 from outlook_mcp.intents import (
@@ -363,41 +365,25 @@ def event_ref_of(row: Mapping[str, Any], *, own_calendar: bool, account: str) ->
     )
 
 
-def owns(calendar: Mapping[str, Any], default: Mapping[str, Any] | None) -> bool:
-    """Whether a calendar (Graph JSON) is the user's own: ``calendar_resolver``'s rule. The
-    default calendar is; any other is when its owner's address is the default calendar's.
-    Anything that can't be compared counts as someone else's."""
-    if calendar.get("isDefaultCalendar") is True:
-        return True
-
-    def owner(cal: Mapping[str, Any] | None) -> str | None:
-        address = ((cal or {}).get("owner") or {}).get("address")
-        return address.lower() if isinstance(address, str) and address else None
-
-    theirs, mine = owner(calendar), owner(default)
-    return theirs is not None and mine is not None and theirs == mine
+# What a plan is told when ``still_on`` says no: the event moved, or the calendar changed hands.
+LEFT_YOUR_CALENDAR = "it isn't on that calendar of yours now"
 
 
-async def calendar_of(graph: IntentGraph, path: str) -> tuple[bool, str | None]:
-    """Read a calendar (``/me/calendars/{id}``, or ``/me/events/{id}/calendar``): whether
-    it is the user's own, and its id, ``None`` for the default one. A 403 on either read
-    counts as someone else's; any other failure is raised, so nothing is written on a
-    guess."""
+async def calendar_is_own(graph: IntentGraph, calendar_id: str) -> bool:
+    """Whether a calendar, named by its id, is the user's own (``calendar_resolver.owns``). A
+    403 on either read counts as someone else's; any other failure is raised, so nothing
+    is written on a guess. Whose an event's calendar is is ``still_on``'s to say."""
     try:
+        path = f"/me/calendars/{quote(calendar_id, safe='')}"
         calendar = await graph.get(path, {"$select": CALENDAR_SELECT}, ids=False)
         if calendar.get("isDefaultCalendar") is True:
-            return True, None
+            return True
         default = await graph.get("/me/calendar", {"$select": "owner"}, ids=False)
     except GraphAPIError as error:
         if error.status_code == 403:
-            return False, None
+            return False
         raise
-    return owns(calendar, default), calendar.get("id")
-
-
-async def calendar_is_own(graph: IntentGraph, path: str) -> bool:
-    """Whether the calendar at ``path`` is the user's own (``calendar_of``)."""
-    return (await calendar_of(graph, path))[0]
+    return owns(calendar, default)
 
 
 # ── The plan type (§5.4) ──────────────────────────────────────────────────
@@ -1359,9 +1345,15 @@ def _cannot_undo(item: Mapping[str, Any], event_id: object) -> list[dict]:
 
 def _refuse_other_owner(item: Mapping[str, Any], own: bool, ref: str) -> None:
     """The summary says whose calendar it is, so any change of owner refuses the plan."""
-    if own is not item["own_calendar"]:
-        whose = "your own" if own else "someone else's"
-        raise PlanRefusedError("plan_changed", changes=f"{ref}: the calendar is {whose} now")
+    if own is item["own_calendar"]:
+        return
+    if own:
+        what = "the calendar is your own now"
+    elif item["op"] == "create":
+        what = "the calendar is someone else's now"
+    else:
+        what = LEFT_YOUR_CALENDAR
+    raise PlanRefusedError("plan_changed", changes=f"{ref}: {what}")
 
 
 # 4xx answers that don't say nothing went out: a 408 can follow a write Graph made, and
@@ -1405,7 +1397,7 @@ async def _create(
 ) -> dict:
     own = True
     if item["calendar_id"] is not None:
-        own = await calendar_is_own(graph, f"/me/calendars/{quote(item['calendar_id'], safe='')}")
+        own = await calendar_is_own(graph, item["calendar_id"])
     claim.check_live_route({0: {"own_calendar": own, "attendees": [], "is_organizer": True}})
     _refuse_other_owner(item, own, str(item["calendar_id"]))
     found = await _marker_event(graph, item)
@@ -1454,7 +1446,7 @@ async def _update(
     wanted = preconditions.attendee_set([*existing["attendees"], *_invited(item)])
     if preconditions.attendee_set(attendees) == wanted and _already_so(live, item):
         return act.item_result_for(claim, 0, "already_so")
-    own = await calendar_is_own(graph, f"{path}/calendar")
+    (own,) = await still_on(graph, [(live, item["calendar_id"])])
     claim.check_live_route(
         {0: {"own_calendar": own, "attendees": attendees, "is_organizer": live.get("isOrganizer")}}
     )

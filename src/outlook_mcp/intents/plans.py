@@ -900,11 +900,12 @@ TIDY_TARGET_READS = WELL_KNOWN_READS + FOLDER_READS
 _TIDY_MOVES = frozenset({"archive", "move", "delete"})
 
 
-# A schedule carry-out reads at most 3 (the event or the plan's marker, the calendar,
-# the default calendar) and writes once (7a step 4).
+# A schedule carry-out reads at most 4 (the plan's marker, the calendar and the default
+# calendar; or the event, one occurrence of a series, the view of its calendar and, off the
+# default one, the calendar listing) and writes once (7a step 4).
 SCHEDULE_ACT_REQUESTS = 6
-# A meeting change reads the event (a series' master is the event its plan names), its
-# calendar and the default calendar, and writes once: 4, with the same room (§12.9).
+# A meeting change reads the event (a series' master is the event its plan names) and its
+# calendar as schedule does, and writes once: 5, with the same room (§12.9).
 CHANGE_MEETING_ACT_REQUESTS = 6
 
 
@@ -924,10 +925,11 @@ def act_ceiling(plan: Mapping[str, Any]) -> int:
     """Counted Graph requests a carry-out may make (§1.8): tidy 2 + messages + 2, plus
     the target folder's reads for a move, plus a rule's 11 or an override's 6 (§12.8);
     schedule and change_meeting 6; undo 4 per item + 4 (a read, a read again alone if its
-    batch reply doesn't confirm the id family, an event's calendar, a write; plus the
-    default calendar), and when mail moves, the well-known folders' ids and each folder mail
-    goes back to with its parents (review of #299, R1), and when a rule is deleted, the
-    inbox rules listing (``UNDO_RULE_LISTING_READS``); the others 2 per item + 2."""
+    batch reply doesn't confirm the id family, and a write; the one event a receipt names
+    is read as change_meeting reads it), and when mail moves, the well-known folders' ids
+    and each folder mail goes back to with its parents (review of #299, R1), and when a
+    rule is deleted, the inbox rules listing (``UNDO_RULE_LISTING_READS``); the others 2
+    per item + 2."""
     count = item_count(plan)
     if plan["type"] == "tidy":
         reads = TIDY_TARGET_READS if plan.get("action") in _TIDY_MOVES else 0

@@ -617,11 +617,13 @@ async def test_a_proposed_time_says_what_it_overlaps(box, plan_store):
     assert env["plan"]["says"][-1] == "Overlaps 1 other event"
 
 
-async def test_a_plan_without_a_new_time_reads_no_calendar_and_claims_no_overlap(box, plan_store):
+async def test_a_plan_without_a_new_time_looks_for_no_overlap_and_claims_none(box, plan_store):
     make(box, "meeting")
     env = await plan(box, plan_store, "cancel")
     assert env["sections"] == []
-    assert not [s for s in box.graph.operations if s.path.endswith("calendarView")]
+    # The one view read is where the event itself is looked for.
+    (view,) = [s for s in box.graph.operations if s.path.endswith("calendarView")]
+    assert view.params["$select"] == "id,seriesMasterId"
 
 
 # ── Answering, and telling nobody ─────────────────────────────────────────
@@ -974,7 +976,7 @@ async def test_an_event_on_someone_elses_calendar_is_refused(box, plan_store, ki
 
 async def test_a_calendar_that_cannot_be_read_is_someone_elses(box, plan_store):
     make(box, "meeting")
-    box.graph.on(r"/me/events/([^/]+)/calendar", lambda s, m: error(403, "ErrorAccessDenied"))
+    box.graph.on(r"/me/calendarView", lambda s, m: error(403, "ErrorAccessDenied"))
     with pytest.raises(ValueError, match="Change it in Outlook"):
         await plan(box, plan_store, "cancel")
 
@@ -1137,7 +1139,13 @@ async def test_a_series_read_without_its_edits_is_refused(box, plan_store):
         (lambda box: box.events[ONE].update(type="singleInstance"), "other than the series"),
         (lambda box: box.fail.update({("GET", f"{EVENT}/instances"): reply(500)}), "lost"),
         (
-            lambda box: box.graph.on(f"{EVENT}/instances", lambda s, m: page([{"id": "x"}])),
+            # All but the one occurrence the series' calendar is found by.
+            lambda box: box.graph.on(
+                f"{EVENT}/instances",
+                lambda s, m: page(
+                    [dict(box.events[OCC]) if s.params["$top"] == "1" else {"id": "x"}]
+                ),
+            ),
             "without its time",
         ),
     ],
@@ -1605,7 +1613,7 @@ CHANGES = {
     "all_day": edit(isAllDay=True),
     "new_host": edit(organizer={"emailAddress": {"address": "else@example.com"}}),
     "role": lambda box, row: row.update(isOrganizer=not row["isOrganizer"]),
-    "other_calendar": lambda box, row: row.update(_calendar=SHARED),
+    "other_calendar": lambda box, row: box.onto(row, SHARED),
     "kind": lambda box, row: (
         row.update(type="seriesMaster")
         if row["type"] != "seriesMaster"
@@ -1673,7 +1681,7 @@ async def test_material_changes_per_row(box, plan_store, case, change):
         ("attendee_added", "the attendees changed"),
         ("all_day", "it lasts all day now"),
         ("role", "who organizes it changed"),
-        ("other_calendar", "the calendar is someone else's now"),
+        ("other_calendar", "it isn't on that calendar of yours now"),
         ("kind", "it repeats differently now"),
     ],
 )
@@ -1876,15 +1884,47 @@ async def test_if_match_is_on_every_patch_and_on_nothing_else(box, plan_store, c
     assert write.headers.get("if-match") == (etag if write.method == "PATCH" else None)
 
 
+@pytest.mark.parametrize("since", ["moved", "handed_over", "unreadable"])
+@pytest.mark.parametrize("case", CASES)
+async def test_a_plan_holds_only_while_the_event_is_on_the_calendar_it_found(
+    box, plan_store, case, since
+):
+    """The plan keeps the calendar; the carry-out looks at that one alone. Moved to another
+    of the user's own refuses too: the plan can be made again."""
+    kind, call, *_ = CASES[case]
+    make(box, kind)
+    box.onto(box.events[ONE], KIDS)
+    env = await plan(box, plan_store, **call)
+    assert the_item(env)["calendar_id"] == KIDS
+    if since == "moved":
+        box.onto(box.events[ONE], PRIMARY)
+    elif since == "handed_over":
+        box.calendars[KIDS]["owner"] = {"name": "Boss", "address": "boss@example.com"}
+    else:
+        box.graph.on(
+            f"/me/calendars/{KIDS}/calendarView", lambda s, m: error(403, "ErrorAccessDenied")
+        )
+    with pytest.raises(PlanRefusedError) as refused:
+        await carry(box, plan_store, env)
+    assert refused.value.code == "plan_changed"
+    assert writes(box) == [] and box.told == []
+
+
+async def test_a_plan_on_the_default_calendar_names_none(box, plan_store):
+    make(box, "meeting")
+    assert "calendar_id" not in the_item(await plan(box, plan_store, "cancel"))
+
+
 async def test_a_change_between_the_read_and_the_patch_is_held_by_if_match(box, plan_store):
     make(box, "meeting")
     env = await plan(box, plan_store, "update", title="Supper")
 
     def edited_just_after_the_read(seen, match):
+        # Its calendar's view is read after the event and before the PATCH.
         edit(subject="Edited")(box, box.events[ONE])
-        return dict(box.calendars[PRIMARY])
+        return page([{"id": ONE}])
 
-    box.graph.on(r"/me/events/([^/]+)/calendar", edited_just_after_the_read)
+    box.graph.on(r"/me/calendarView", edited_just_after_the_read)
     done = await carry(box, plan_store, env)
     assert (result_of(done)["status"], result_of(done)["code"]) == ("failed", "changed_since")
     assert box.events[ONE]["subject"] == "Edited" and box.told == []
@@ -2031,6 +2071,19 @@ async def test_undo_puts_an_unemailed_change_back(box, plan_store):
     row = box.events[ONE]
     assert (row["subject"], row["location"]["displayName"]) == ("Dinner", "Home")
     assert row["start"] == {"dateTime": "2026-12-03T11:00:00", "timeZone": ZONE}
+
+
+@pytest.mark.parametrize("kind", ["own", "own_series"])
+async def test_undo_follows_a_change_on_another_of_your_calendars(box, plan_store, kind):
+    make(box, kind)
+    box.onto(box.events[ONE], KIDS)
+    scope = {"scope": "series"} if kind == "own_series" else {}
+    env = await plan(box, plan_store, "update", title="Supper", **scope)
+    done = await carry(box, plan_store, env)
+    back = await undo(box, plan_store, done)
+    assert back["outcome"] == "planned"
+    undone = await carry(box, plan_store, back)
+    assert undone["outcome"] == "carried_out" and box.events[ONE]["subject"] == "Dinner"
 
 
 async def test_undo_leaves_an_emailed_change_out(box, plan_store):
@@ -2205,19 +2258,27 @@ async def test_the_check_refuses_a_plan_that_disagrees_with_itself(box, plan_sto
 
 
 @pytest.mark.parametrize("case", CASES)
-async def test_a_carry_out_is_three_reads_and_a_write(box, plan_store, case):
+@pytest.mark.parametrize("cal", [PRIMARY, KIDS], ids=["default", "another"])
+async def test_a_carry_out_is_at_most_four_reads_and_a_write(box, plan_store, case, cal):
+    """The event, one occurrence of a series, its calendar's view, and off the default
+    calendar whose that one is."""
     kind, call, *_ = CASES[case]
     make(box, kind)
+    box.onto(box.events[ONE], cal)
     env = await plan(box, plan_store, **call)
+    event = box.events[the_item(env)["event"]["id"]]
+    reads = 2 + (event["type"] == "seriesMaster") + (cal != PRIMARY)
     box.graph.seen.clear()
     done = await carry(box, plan_store, env)
-    assert done["graph_requests"] == box.graph.counted <= 4
+    assert result_of(done)["status"] == "done"
+    assert done["graph_requests"] == box.graph.counted == reads + 1
     assert done["graph_requests"] <= plans.act_ceiling(env["plan"]) == 6
 
 
 async def test_the_longest_planning_fits_its_ceiling(box, plan_store):
     """Every read one plan can make: an occurrence and its master on another calendar of
-    the user's, the sent table (refused with the eventMessage cast, then three pages) and
+    the user's (found by an occurrence, the default calendar's view, the listing, its own
+    view), the sent table (refused with the eventMessage cast, then three pages) and
     five searches."""
     full = [letter(["sam@example.com"], sender=ACCOUNT)] * 100
 
@@ -2238,7 +2299,7 @@ async def test_the_longest_planning_fits_its_ceiling(box, plan_store):
     moved = await plan(box, plan_store, "update", meeting=OCC, add=people, **MOVE)
     assert moved["outcome"] == "planned"
     most = max(series["graph_requests"], moved["graph_requests"])
-    assert most == 13 <= budget.CEILINGS[TOOL] == 25
+    assert most == 15 <= budget.CEILINGS[TOOL] == 25
 
 
 async def test_every_combination_of_changes_is_said_in_full_or_refused(box, plan_store):

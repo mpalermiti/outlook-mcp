@@ -4,10 +4,11 @@ Graph-shaped JSON over ``FakeGraph``, added to the tidy mailbox's routes, so one
 answers everything an undo can touch: messages and folders (``TidyMailbox``), events
 on the user's calendars, contacts and To Do tasks. The fake answers what the tools
 send: the calendar listing (the SDK's, for ``calendar_resolver``), the key and marker
-``$filter`` on a calendar's events, the calendar view, an event's calendar, a create,
+``$filter`` on a calendar's events, the calendar view (paged), a create,
 a PATCH and a DELETE honouring ``If-Match``, a message by id, and Sent Items, listed or
 searched, for who the person has written to. Every change to an item gives it a new
-etag, as Graph's change key does. ``MeetingBox`` adds invitations, series, and the
+etag, as Graph's change key does. An event's calendar is answered as Outlook.com does:
+the default one, whichever it is on (probe p60). ``MeetingBox`` adds invitations, series, and the
 calls that answer or cancel a meeting. It proves logic; what Graph does with the queries
 is the live guards' job (``test_live_intent_schedule_undo.py``, and for meetings the
 ``live_send`` files ``test_live_intent_change_meeting*.py``).
@@ -19,10 +20,11 @@ import itertools
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from outlook_mcp.intents.schedule import zone_of
-from tests.intent_fakes import FakeGraph, error, kql_matches, page
+from tests.intent_fakes import GRAPH, FakeGraph, error, kql_matches, page
 from tests.intent_tidy_fakes import ACCOUNT, NOW, TidyMailbox
 
 PRIMARY = "AAMkCalPrimary"
@@ -82,6 +84,9 @@ class OwnBox(TidyMailbox):
     fail: dict[tuple[str, str], tuple | BaseException] = field(default_factory=dict)
     # As `fail`, but the write is made first: its answer is what gets lost.
     lost: dict[tuple[str, str], tuple | BaseException] = field(default_factory=dict)
+    # An all-day event is a floating date, read as that date's UTC midnight: how many hours
+    # after it the calendar view has it start (8: midnight in Los Angeles).
+    midnight: float = 8
     _counter: itertools.count = field(default_factory=lambda: itertools.count(1))
 
     # ── Building ────────────────────────────────────────────────────────
@@ -134,6 +139,13 @@ class OwnBox(TidyMailbox):
         }
         self.events[row["id"]] = row
         return row
+
+    def onto(self, row: dict, cal: str) -> None:
+        """Move an event, its whole series with it, to another calendar."""
+        series = {row["id"], row["seriesMasterId"]} - {None}
+        for event in self.events.values():
+            if event["id"] in series or event["seriesMasterId"] in series:
+                event["_calendar"] = cal
 
     def contact(self, n: int, *, name: str = "Ann Lee", **fields) -> dict:
         row = {
@@ -276,18 +288,27 @@ class OwnBox(TidyMailbox):
         """The calendar view, with events that only touch the window too: Graph gave one
         ending exactly at the window's start (7a eval, B032). The end is taken the same
         way, which only leaves the plan more to filter."""
+        if failed := self._failing(seen):
+            return failed
         cal = self._on(match)
+        if cal not in self.calendars:
+            return error(404, "ErrorItemNotFound")
         start = _parse(seen.params["startDateTime"])
         end = _parse(seen.params["endDateTime"])
-        rows = [
-            e
-            for e in self.events.values()
-            if e["_calendar"] == cal
-            and _parse(e["start"]["dateTime"]) <= end
-            and _parse(e["end"]["dateTime"]) >= start
-        ]
-        top = int(seen.params.get("$top") or 10)
-        return page([self._shown(e) for e in rows[:top]])
+        rows = []
+        # A series is in the view as its occurrences, never as its master.
+        for e in [e for e in self.events.values() if e["type"] != "seriesMaster"]:
+            floats = timedelta(hours=self.midnight if e["isAllDay"] else 0)
+            first, last = (_parse(e[key]["dateTime"]) + floats for key in ("start", "end"))
+            if e["_calendar"] == cal and first <= end and last >= start:
+                rows.append(e)
+        rows.sort(key=lambda e: e["start"]["dateTime"])
+        top, skip = (int(seen.params.get(k) or d) for k, d in (("$top", 10), ("$skip", 0)))
+        link = None
+        if len(rows) > skip + top:
+            query = {**seen.params, "$skip": skip + top}
+            link = f"{GRAPH}{seen.path}?{urlencode(query)}"
+        return page([self._shown(e) for e in rows[skip : skip + top]], link)
 
     def _create(self, seen, match):
         self.posted.append(seen)
@@ -315,10 +336,10 @@ class OwnBox(TidyMailbox):
         return self._shown(row) if row else error(404, "ErrorItemNotFound")
 
     def _event_calendar(self, seen, match):
-        row = self.events.get(match.group(1))
-        if row is None:
+        """The default calendar, whichever the event is on: what Outlook.com answers (p60)."""
+        if match.group(1) not in self.events:
             return error(404, "ErrorItemNotFound")
-        return dict(self.calendars[row["_calendar"]])
+        return dict(self._default())
 
     def _stale(self, seen, row) -> bool:
         wanted = seen.headers.get("if-match")
@@ -635,11 +656,6 @@ class MeetingBox(OutlookComBox):
         if failed := self._failing(seen):
             return failed
         return super()._get_event(seen, match)
-
-    def _view(self, seen, match):
-        """A series is in the calendar view as its occurrences, never as its master."""
-        found = super()._view(seen, match)
-        return page([row for row in found["value"] if row["type"] != "seriesMaster"])
 
     def _instances(self, seen, match):
         """With what only touches the window too, as ``_view``."""

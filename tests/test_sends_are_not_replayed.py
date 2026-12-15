@@ -493,21 +493,30 @@ async def test_a_draft_tool_keeps_its_check_drafts_hint(path, write, tmp_path, m
 
 async def test_an_event_attachment_goes_up_once_and_only_after_the_ownership_lookups(tmp_path):
     """Under a policy that withholds `mail_send`, whose calendar the event is on and
-    whether it has attendees are settled before the file is sent: both ownership
-    lookups and the attendee read reach Graph first, then the one POST, not repeated
-    after its 503."""
+    whether it has attendees are settled before the file is sent: every lookup and the
+    attendee read reach Graph first, then the one POST, not repeated after its 503."""
     (tmp_path / "ticket.txt").write_bytes(b"synthetic")
-    me = {"address": "me@contoso.com"}
+    me, start = {"address": "me@contoso.com"}, "2026-12-03T16:00:00.0000000"
     graph = _Graph(
         {
-            # Not the default calendar, so its owner is compared with the default's:
-            # the same address, so the calendar is the user's own.
-            "/me/events/E1/calendar": [
-                (200, {}, {"id": "C2", "isDefaultCalendar": False, "owner": me})
-            ],
-            "/me/calendar": [(200, {}, {"owner": me})],
             # The event has no attendees, so the policy lets the file through.
-            "/me/events/E1": [(200, {}, {"id": "E1"})],
+            "/me/events/E1": [(200, {}, {"id": "E1", "start": {"dateTime": start}})],
+            # Not on the default calendar but on C2, whose owner is the default's: the
+            # same address, so the calendar is the user's own.
+            "/me/calendarView": [(200, {}, {"value": []})],
+            "/me/calendars": [
+                (
+                    200,
+                    {},
+                    {
+                        "value": [
+                            {"id": "C1", "isDefaultCalendar": True, "owner": me},
+                            {"id": "C2", "isDefaultCalendar": False, "owner": me},
+                        ]
+                    },
+                )
+            ],
+            "/me/calendars/C2/calendarView": [(200, {}, {"value": [{"id": "E1"}]})],
             "/me/events/E1/attachments": [_server_error(503)],
         }
     )
@@ -525,8 +534,10 @@ async def test_an_event_attachment_goes_up_once_and_only_after_the_ownership_loo
         for r in graph.sent
     ]
     assert on_the_wire == [
-        ("GET", "/me/events/E1/calendar", "id,isDefaultCalendar,owner"),
-        ("GET", "/me/calendar", "owner"),
+        ("GET", "/me/events/E1", "id,start,type"),
+        ("GET", "/me/calendarView", "id,seriesMasterId"),
+        ("GET", "/me/calendars", "id,isDefaultCalendar,owner"),
+        ("GET", "/me/calendars/C2/calendarView", "id,seriesMasterId"),
         ("GET", "/me/events/E1", None),
         ("POST", "/me/events/E1/attachments", None),
     ]

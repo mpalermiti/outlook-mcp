@@ -713,6 +713,7 @@ LIVE_FIELDS = {
     "last_modified": Field(check_utc),
     "is_organizer": Field(check_bool),
     "calendar_owner_is_user": Field(check_bool),
+    "calendar_id": Field(_id_or_none),
     "attendees": _ADDRESSES,
 }
 SCHEDULE_FIELDS = {

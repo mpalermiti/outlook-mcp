@@ -40,8 +40,8 @@ from outlook_mcp.intents.people import build_sent_table
 from outlook_mcp.intents.says import PROMPT_WIDTH, SAYS_MAX_LINES, display_width
 from outlook_mcp.intents.undo import plan_undo
 from outlook_mcp.permissions import CATEGORY_CALENDAR_WRITE, CATEGORY_MAIL_SEND
-from tests.intent_fakes import error, letter
-from tests.intent_schedule_fakes import KIDS, SHARED, OwnBox, utc
+from tests.intent_fakes import error, letter, page
+from tests.intent_schedule_fakes import KIDS, PRIMARY, SHARED, OwnBox, utc
 from tests.intent_tidy_fakes import ACCOUNT, NOW, ZONE
 
 CARRY_OUT = "outlook_carry_out"
@@ -776,7 +776,17 @@ async def test_a_place_that_stays_the_same_is_left_out_of_a_meetings_patch(box, 
 
 @pytest.mark.parametrize(
     "change",
-    ["edited", "added", "removed", "deleted", "not_yours", "cancelled", "unreadable", "owner"],
+    [
+        "edited",
+        "added",
+        "removed",
+        "deleted",
+        "not_yours",
+        "cancelled",
+        "unreadable",
+        "owner",
+        "moved",
+    ],
 )
 async def test_a_meeting_changed_since_the_plan_is_never_patched(box, plan_store, change):
     row = box.event(1, start=24 * 60, key="bk:9", attendees=("sam@example.com",), cal=KIDS)
@@ -795,6 +805,8 @@ async def test_a_meeting_changed_since_the_plan_is_never_patched(box, plan_store
         row["isCancelled"] = True
     elif change == "unreadable":
         row["attendees"] = None
+    elif change == "moved":
+        box.onto(row, PRIMARY)
     else:
         box.calendars[KIDS]["owner"] = {"name": "Boss", "address": "boss@example.com"}
     with pytest.raises(PlanRefusedError) as refused:
@@ -820,11 +832,11 @@ async def test_a_change_made_between_the_read_and_the_write_is_held_by_if_match(
     env = await plan(box, plan_store, key="bk:9")
 
     def edited_just_after_the_read(seen, match):
-        # The calendar is read after the event and before the PATCH.
+        # Its calendar's view is read after the event and before the PATCH.
         row["subject"], row["@odata.etag"] = "Edited", box.etag()
-        return dict(box.calendars[row["_calendar"]])
+        return page([{"id": row["id"]}])
 
-    box.graph.on(r"/me/events/([^/]+)/calendar", edited_just_after_the_read)
+    box.graph.on(r"/me/calendarView", edited_just_after_the_read)
     result = await carry(box, plan_store, env)
     assert result["items"][0]["status"] == "failed"
     assert result["items"][0]["code"] == "changed_since"
