@@ -26,7 +26,8 @@ can pin them offline; ``tests/conftest.py`` wires them in:
    checked on the request itself before it leaves, and each send is counted
    against the run's budget. A draft's send names no one, so its recipients (and
    Reply-To) are read first, from the draft (``draft_send_target``), and held to
-   the same rule. Both writing tiers refuse an event write inside a ``$batch``
+   the same rule; so is the organizer an answer to an invitation goes to
+   (``answer_target``). Both writing tiers refuse an event write inside a ``$batch``
    (``batched_event_write``): no look reaches inside one. Every tier refuses a
    ``$batch`` it cannot read for certain (``unreadable_batch``).
 """
@@ -358,8 +359,8 @@ def classify(
     or ones the guard looked up before letting a change through. Changing or
     deleting one sends them an update or a cancellation. ``drafts`` are the
     recipients and Reply-To of drafts the guard read just before this request
-    sends one (``draft_send_target``); a draft's send is otherwise to recipients
-    the request does not name.
+    sends one (``draft_send_target``), or the organizer of an invitation it answers
+    (``answer_target``); either is otherwise to recipients the request does not name.
     """
     method = method.upper()
     meetings = meetings or {}
@@ -418,6 +419,9 @@ def classify(
         draft = draft_send_target(method, url)
         if draft is not None and draft in drafts:
             return Send(_SENDING_ACTIONS[last], drafts[draft])
+        answered = answer_target(method, url)
+        if answered is not None and answered in drafts:
+            return Send(_SENDING_ACTIONS[last], drafts[answered])
         if last == "cancel" and event_id in meetings:
             return Send(_SENDING_ACTIONS[last], meetings[event_id])
         return Send(_SENDING_ACTIONS[last], None)
@@ -445,6 +449,18 @@ def draft_send_target(method: str, url: str) -> str | None:
     if method.upper() != "POST" or len(parts) < 3:
         return None
     if parts[-1].lower() != "send" or parts[-3].lower() != "messages":
+        return None
+    return parts[-2]
+
+
+def answer_target(method: str, url: str) -> str | None:
+    """The invitation a request answers: the id in a POST to ``…/events/{id}/accept``,
+    ``/decline`` or ``/tentativelyAccept``, else None. Its response goes to the event's
+    organizer, whom the request does not name (7b-2 step 3b)."""
+    parts = _segments(url)
+    if method.upper() != "POST" or len(parts) < 3:
+        return None
+    if parts[-1].lower() not in _RESPONSES or parts[-3].lower() != "events":
         return None
     return parts[-2]
 
@@ -477,10 +493,27 @@ def _as_graph_gets_it(url: str) -> str:
 
 
 def draft_recipients_url(url: str) -> str:
-    """Where to read the recipients of the draft ``url`` sends: the draft itself."""
+    """Where to read whom ``url`` mails: the draft it sends, for its recipients, or the
+    invitation it answers, for its organizer."""
     split = urlsplit(_as_graph_gets_it(url))
     raw = [r for r in split.path.split("/") if r]
-    return f"{split.scheme}://{split.netloc}/{'/'.join(raw[:-1])}?$select={','.join(_DRAFT_PEOPLE)}"
+    wanted = "organizer" if answer_target("POST", url) else ",".join(_DRAFT_PEOPLE)
+    return f"{split.scheme}://{split.netloc}/{'/'.join(raw[:-1])}?$select={wanted}"
+
+
+def _people_found(url: str, target: str, status: int, content) -> dict[str, tuple[str, ...]]:
+    """What the look at ``draft_recipients_url(url)`` says, as ``drafts`` for classify."""
+    if answer_target("POST", url) is None:
+        return _draft_people_found(target, status, content)
+    found = _folded(_json(content)) if status == 200 else None
+    organizer = found.get("organizer") if isinstance(found, Mapping) else None
+    (address,) = _addresses([organizer])
+    if not address:
+        raise SendRefused(
+            f"Refused before it left: could not read the organizer of the invitation it would "
+            f"answer (HTTP {status}), so nobody can vouch for who would get the response."
+        )
+    return {target: (address,)}
 
 
 def _draft_people_found(draft_id: str, status: int, content) -> dict[str, tuple[str, ...]]:
@@ -770,8 +803,9 @@ class SendGuard:
         return None  # an event it did not create is refused outright
 
     def draft_lookup(self, method: str, url: str) -> str | None:
-        """A draft's send: its recipients are read first and held to the pair rule."""
-        return draft_send_target(method, url)
+        """A draft's send, or an answer to an invitation: its recipients, or the
+        organizer, are read first and held to the pair rule."""
+        return draft_send_target(method, url) or answer_target(method, url)
 
     def before(
         self, method: str, url: str, body: Mapping | None, existing=None, drafts=None
@@ -962,7 +996,7 @@ def guarding(guard):
                 "GET", draft_recipients_url(url), headers=_look_headers(request.headers)
             )
             found = await async_send(client, look)
-            drafts = _draft_people_found(draft, found.status_code, found.content)
+            drafts = _people_found(url, draft, found.status_code, found.content)
         guard.before(method, url, body, existing or {}, **_drafts_for(drafts))
         response = await async_send(client, request, *args, **kwargs)
         _not_gone_after_all(existing is None, response.status_code)
@@ -989,7 +1023,7 @@ def guarding(guard):
                 "GET", draft_recipients_url(url), headers=_look_headers(request.headers)
             )
             found = sync_send(client, look)
-            drafts = _draft_people_found(draft, found.status_code, found.content)
+            drafts = _people_found(url, draft, found.status_code, found.content)
         guard.before(method, url, body, existing or {}, **_drafts_for(drafts))
         response = sync_send(client, request, *args, **kwargs)
         _not_gone_after_all(existing is None, response.status_code)
@@ -1026,7 +1060,7 @@ def guarding(guard):
                     "GET", draft_recipients_url(url), headers=_look_headers(request.headers)
                 ).prepare()
                 found = session_send(session, look, timeout=30)
-                drafts = _draft_people_found(draft, found.status_code, found.content)
+                drafts = _people_found(url, draft, found.status_code, found.content)
             guard.before(method, url, body, existing or {}, **_drafts_for(drafts))
             response = session_send(session, request, **kwargs)
             _not_gone_after_all(existing is None, response.status_code)
