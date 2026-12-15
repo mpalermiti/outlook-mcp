@@ -105,6 +105,7 @@ async def test_invitations_are_answered_and_time_is_cleared(
         return [(await live.event(client, e))["responseStatus"]["response"] for e in seen]
 
     try:
+        await live.calendar_is_told(client, config, marker)
         await many.make_known(client, me, marker, settings.pair)
         # The second starts earlier, so a window can hold it and not the first.
         for title, hour in ((first, 20), (second, 18)):

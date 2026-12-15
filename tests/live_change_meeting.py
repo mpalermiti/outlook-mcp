@@ -15,10 +15,12 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from kiota_abstractions.api_error import APIError
 
+from outlook_mcp.calendar_resolver import event_calendars, still_on
 from outlook_mcp.errors import PlanRefusedError
-from outlook_mcp.intents import act, change_meeting, resolver
+from outlook_mcp.intents import act, change_meeting, many_events, resolver
 from outlook_mcp.intents.budget import RequestBudget
 from outlook_mcp.intents.transport import IntentGraph
+from outlook_mcp.tools.calendar_write import create_event, delete_event
 from tests.live_guard import settings_from
 
 TOOLS = frozenset({"outlook_change_meeting", "outlook_carry_out", "outlook_carry_out_far_reaching"})
@@ -33,6 +35,8 @@ EVERYWHERE = (*RECEIVED, "--folder", "sentitems")
 # How often a change is planned: Outlook.com can save an event again by itself shortly
 # after a write (found live, 7a step 4), and a moved etag refuses the change.
 CARRY_TRIES = 3
+# How often an event just made is looked for on its calendar, 5 seconds apart.
+PLACE_TRIES = 12
 
 
 def observe(what: str) -> None:
@@ -148,6 +152,36 @@ async def purge_deleted(client, event_id: str) -> None:
     except APIError as error:
         if error.response_status_code != 404:
             raise
+
+
+async def calendar_is_told(client, config, marker: str) -> None:
+    """Fail here, before anything is sent, if an event named by its id isn't found on the
+    default calendar: no plan by id, and no carry-out, would go ahead. One marked event
+    nobody else is on, made, read as the tools read it, and removed."""
+    start = slot(6)
+    made = await create_event(
+        client.sdk_client,
+        subject=f"{marker} placed",
+        start=f"{typed(start)}:00",
+        end=f"{typed(start + timedelta(minutes=30))}:00",
+        timezone="UTC",
+        body=BODY,
+        config=config,
+    )
+    try:
+        for _ in range(PLACE_TRIES):
+            async with IntentGraph(client.credential, RequestBudget(40)) as graph:
+                path, query = many_events.event_read(made["event_id"])
+                row = await graph.get(path, query)
+                planning = await event_calendars(graph, [row])
+                carrying = await still_on(graph, [(row, None)])
+            if (planning, carrying) == ([(True, None)], [True]):
+                return
+            await asyncio.sleep(5)
+        pytest.fail("an event of the account's own was not found on its default calendar")
+    finally:
+        await delete_event(client.sdk_client, made["event_id"], config=config)
+        await purge_deleted(client, made["event_id"])
 
 
 def only(row: dict, address: str) -> bool:

@@ -76,6 +76,7 @@ async def test_a_meeting_is_moved_the_pair_removed_and_added_back_then_cancelled
     run = (client, config, me, store.PlanStore())
     event_id, cancelled = None, False
     try:
+        await live.calendar_is_told(client, config, marker)
         created = await create_event(
             client.sdk_client,
             subject=marker,

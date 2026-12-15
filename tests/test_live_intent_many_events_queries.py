@@ -6,9 +6,9 @@ default, so the offline suite and CI never run them.
 
 Two reads are new here, each built from the constant the tools use:
 
-- an event with the calendar it is on (``$expand=calendar($select=id)``). It is what says
-  an invitation named by its id is on the primary calendar; a reply without it leaves every
-  such event out ("on other calendars"), so the tool would fail closed, and do nothing;
+- an event by its id, as these tools read it, looked for on the default calendar
+  (``calendar_resolver``). An event it isn't found for is left out ("on other calendars"),
+  and at carry-out refuses the plan: the tools would fail closed, and do nothing;
 - the mailbox's working hours, which ``how="move"`` keeps to. Read otherwise, or not at
   all, the default is used and the summary says so.
 
@@ -24,6 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 from outlook_mcp.auth import saved_username
+from outlook_mcp.calendar_resolver import event_calendars, fetch_all_calendars, still_on
 from outlook_mcp.config import Config
 from outlook_mcp.intents import change_meeting, clear_time, many_events
 from outlook_mcp.intents.budget import RequestBudget
@@ -48,50 +49,39 @@ async def lookup(real_graph_client):
         yield found
 
 
-async def test_an_event_read_says_which_calendar_it_is_on(lookup):
-    """Events of the primary calendar, read by id with their calendar: the id Graph gives
-    there is the one it gives for the primary calendar itself."""
-    primary = await many_events.primary_id(lookup.graph)
+async def _first_events(lookup, view: str, days: int) -> list[dict]:
+    """The first event of a calendar's view, and the first series, each read by its id as
+    the tools read one."""
     now = datetime.now(timezone.utc)
-    rows, _ = await read_view(
-        lookup,
-        many_events.VIEW,
-        now - timedelta(days=30),
-        now + timedelta(days=30),
-        change_meeting.EVENT_SELECT,
-        pages=1,
-    )
-    if not rows:
-        pytest.skip("no events within 30 days of now")
-    some = rows[:3]
-    masters = [r["seriesMasterId"] for r in rows if r.get("seriesMasterId")][:1]
-    reads = [many_events.event_read(event_id) for event_id in [r["id"] for r in some] + masters]
-    for reply in await lookup.graph.get_many(reads):
+    around = now - timedelta(days=days), now + timedelta(days=days)
+    rows, _ = await read_view(lookup, view, *around, change_meeting.EVENT_SELECT, pages=1)
+    named = [r["id"] for r in rows[:1]]
+    named += [r["seriesMasterId"] for r in rows if r.get("seriesMasterId")][:1]
+    replies = await lookup.graph.get_many([many_events.event_read(ref) for ref in named])
+    for reply in replies:
         assert isinstance(reply, dict), f"refused: {getattr(reply, 'status_code', reply)}"
-        assert isinstance(reply.get("calendar"), dict), "the reply leaves the calendar out"
-        assert many_events.on_primary(reply, primary), "a primary calendar's event isn't on it"
-        assert "isOrganizer" in reply and "start" in reply, "the $expand took the place of $select"
+    return replies
 
 
-async def test_an_event_of_another_calendar_is_not_on_the_primary(lookup):
-    """The other way round, or the check above would pass on any id."""
-    from outlook_mcp.calendar_resolver import fetch_all_calendars
+async def test_events_of_the_default_calendar_are_found_there(lookup):
+    """Read by their ids, with the tools' own query and id preference, and looked for all at
+    once: when planning, and as a carry-out checks them again."""
+    found = await _first_events(lookup, many_events.VIEW, 30)
+    if not found:
+        pytest.skip("no events within 30 days of now")
+    assert await event_calendars(lookup.graph, found) == [(True, None)] * len(found)
+    assert await still_on(lookup.graph, [(row, None) for row in found]) == [True] * len(found)
 
-    primary = await many_events.primary_id(lookup.graph)
-    now = datetime.now(timezone.utc)
-    others = [c for c in await fetch_all_calendars(lookup.sdk) if c.id != primary][:5]
-    for calendar in others:
-        rows, _ = await read_view(
-            lookup,
-            f"/me/calendars/{calendar.id}/calendarView",
-            now - timedelta(days=180),
-            now + timedelta(days=180),
-            change_meeting.EVENT_SELECT,
-            pages=1,
-        )
-        if rows:
-            path, query = many_events.event_read(rows[0]["id"])
-            assert not many_events.on_primary(await lookup.graph.get(path, query), primary)
+
+async def test_events_of_another_calendar_are_not(lookup):
+    """The other way round, or the check above would pass on any event. Outlook.com names the
+    default calendar for these too, asked for an event's calendar (p60)."""
+    calendars = await fetch_all_calendars(lookup.sdk)
+    for calendar in [c for c in calendars if c.is_default_calendar is not True][:5]:
+        found = await _first_events(lookup, f"/me/calendars/{calendar.id}/calendarView", 180)
+        if found:
+            assert (True, None) not in await event_calendars(lookup.graph, found)
+            assert not any(await still_on(lookup.graph, [(row, None) for row in found]))
             return
     pytest.skip("no other calendar holds an event within 180 days of now")
 

@@ -109,6 +109,7 @@ async def test_ten_occurrences_are_answered_in_time_and_no_one_is_told(
         return judge(*args, **kwargs)
 
     try:
+        await live.calendar_is_told(client, config, title)
         await many.make_known(client, me, title, settings.pair)
         invited = True
         many.invite(pair_mailbox, sends, settings.account, title, 20, daily=DAYS)

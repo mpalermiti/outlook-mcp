@@ -187,6 +187,7 @@ async def test_an_invitation_is_answered_in_every_way(client, send_config, me, s
         return (await live.event(client, event_id))["responseStatus"]["response"]
 
     try:
+        await live.calendar_is_told(client, config, marker)
         sends.authorize("the pair's invitation", [settings.account], to=settings.account)
         invited = True
         pair_mailbox.run("pair", "invite", "--marker", marker, "--allow-send")
