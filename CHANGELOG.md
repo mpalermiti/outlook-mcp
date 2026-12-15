@@ -4,6 +4,11 @@ All notable changes to outlook-graph-mcp are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `outlook_read_message` and `outlook_read_messages` return `internet_message_id`, the message's Message-ID header (`<abc@example.com>`), in every format, `concise` included (#315). It is the same in every mailbox the message reached, so it matches one message across accounts or against an exported `.eml`, and either tool's answer can be read back by it with `outlook_read_message`. Graph already sends it, so it costs no extra request. It is empty when the message has none. The sender writes this header, so it is cleaned of control characters as the subject is.
+
 ## [1.37.1] — 2026-12-14
 
 ### Fixed (preview)

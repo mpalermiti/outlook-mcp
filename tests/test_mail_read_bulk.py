@@ -57,6 +57,7 @@ def _raw_message(
         "categories": [],
         "flag": {"flagStatus": "notFlagged"},
         "conversationId": f"conv-{msg_id}",
+        "internetMessageId": f"<{msg_id}@mail.example.com>",
     }
     if extended_props is not None:
         msg["singleValueExtendedProperties"] = extended_props
@@ -214,6 +215,28 @@ class TestBatchReadHappyPath:
 
 
 # ── Failure paths ────────────────────────────────────────────────────────
+
+
+class TestMessageId:
+    """``internet_message_id`` (#315), the same from the batch as from a single read."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("concise", [False, True])
+    @pytest.mark.parametrize(
+        ("sent", "returned"),
+        [
+            ("<a+b/c=d@example.com>", "<a+b/c=d@example.com>"),
+            ("<a\x1b[31m\r\nb\x00@example.com>", "<a  b@example.com>"),
+            (None, ""),
+        ],
+        ids=["as sent", "cleaned", "absent"],
+    )
+    async def test_every_message_carries_it(self, patched_httpx, sent, returned, concise):
+        _, set_response = patched_httpx
+        raw = {**_raw_message("AAA="), "internetMessageId": sent}
+        set_response(_batch_response([_ok_sub("0", raw)]))
+        result = await read_messages(_fake_graph_client(), ["AAA="], concise=concise)
+        assert result["messages"][0]["internet_message_id"] == returned
 
 
 class TestBatchReadFailures:

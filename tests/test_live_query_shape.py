@@ -177,16 +177,17 @@ async def test_list_thread_is_accepted(real_graph_client, sample):
 async def test_read_message_finds_a_message_by_its_message_id(real_graph_client):
     """The lookup must land on the message the Message-ID was read from.
 
-    Harvested with the SDK, because no tool returns `internetMessageId`. A
-    Message-ID with `+`, `/` or `=` goes first: those mean something in a URL
-    query, so finding its message shows the value reached Graph intact.
+    Harvested with the SDK, so the value looked up doesn't come from the tool
+    under test. A Message-ID with `+`, `/` or `=` goes first: those mean
+    something in a URL query, so finding its message shows the value reached
+    Graph intact. Every form of the read returns the same Message-ID (#315).
     """
     from msgraph.generated.users.item.messages.messages_request_builder import (
         MessagesRequestBuilder,
     )
 
     from outlook_mcp.pagination import build_request_config
-    from outlook_mcp.tools.mail_read import read_message
+    from outlook_mcp.tools.mail_read import read_message, read_messages
 
     client = real_graph_client.sdk_client
     page = await client.me.messages.get(
@@ -210,6 +211,10 @@ async def test_read_message_finds_a_message_by_its_message_id(real_graph_client)
         assert result["id"] == message.id, (
             "the Message-ID lookup returned a different message than the one it was read from"
         )
+        with_auth = await read_message(client, message.id, concise=True, include_sender_auth=True)
+        bulk = await read_messages(real_graph_client, [message.id], concise=True)
+        returned = [r["internet_message_id"] for r in (result, with_auth, bulk["messages"][0])]
+        assert returned == [message.internet_message_id] * 3
         return
     pytest.skip("every harvested Message-ID belongs to more than one copy")
 

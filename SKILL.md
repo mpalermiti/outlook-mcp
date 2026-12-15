@@ -101,7 +101,7 @@ With `intents` loaded, `morning_brief` uses `outlook_agenda` then `outlook_catch
 
 ### Mail — Read
 - `outlook_list_inbox` — List messages with filters (folder, unread, sender, date, uncategorized only, Focused class)
-- `outlook_read_message` — Get full message by ID, or by its Message-ID header value (`<abc@example.com>`); `include_sender_auth=True` adds whether Microsoft verified the From domain
+- `outlook_read_message` — Get full message by ID, or by its Message-ID header value (`<abc@example.com>`), returned as `internet_message_id`; `include_sender_auth=True` adds whether Microsoft verified the From domain
 - `outlook_read_messages` — Bulk read up to 20 messages by ID in one `$batch` round-trip (use NOT N read_message calls)
 - `outlook_search_mail` — Search mail using KQL query; a `cursor` continues the search in the folder it started in. Graph has been seen to stop a search a little past 250 results (observed on Exchange Online and Outlook.com); a last page past 250 carries `incomplete`
 - `outlook_list_folders` — List top-level mail folders; `recursive=True` walks the whole tree and gives each folder's `path`

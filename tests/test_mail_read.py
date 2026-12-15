@@ -41,6 +41,7 @@ def _make_mock_message(**overrides):
     msg.flag = MagicMock()
     msg.flag.flag_status = MagicMock(value=overrides.get("flag", "notFlagged"))
     msg.conversation_id = overrides.get("conversation_id", "conv123")
+    msg.internet_message_id = overrides.get("internet_message_id", "<m1@mail.example.com>")
     msg.inference_classification = MagicMock(value=overrides.get("classification", "focused"))
     # Body for read_message
     msg.body = MagicMock()
@@ -391,6 +392,32 @@ def _make_lookup_mock(found_ids, msg=None):
 
 def _lookup_params(client):
     return client.me.messages.get.call_args.kwargs["request_configuration"].query_parameters
+
+
+class TestReadMessageReturnsTheMessageId:
+    """``internet_message_id`` (#315): the Message-ID header, beside the Graph ``id``."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("concise", [False, True])
+    async def test_it_is_returned_as_the_sender_wrote_it(self, concise):
+        client = _make_message_mock(_make_mock_message(internet_message_id="<a+b/c=d@example.com>"))
+        result = await read_message(client, "AAMkAG123=", concise=concise)
+        assert result["internet_message_id"] == "<a+b/c=d@example.com>"
+        assert result["id"] == "AAMkAG123="
+
+    @pytest.mark.asyncio
+    async def test_a_message_without_one_reads_as_empty(self):
+        """A draft may have none yet."""
+        client = _make_message_mock(_make_mock_message(internet_message_id=None))
+        result = await read_message(client, "AAMkAG123=")
+        assert result["internet_message_id"] == ""
+
+    @pytest.mark.asyncio
+    async def test_it_is_cleaned_like_every_field_the_sender_writes(self):
+        hostile = "<a\x1b[31m\r\nb\x00@example.com>"
+        client = _make_message_mock(_make_mock_message(internet_message_id=hostile))
+        result = await read_message(client, "AAMkAG123=")
+        assert result["internet_message_id"] == "<a  b@example.com>"
 
 
 class TestReadMessageByInternetMessageId:
