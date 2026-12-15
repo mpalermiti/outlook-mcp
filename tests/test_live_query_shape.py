@@ -701,7 +701,7 @@ async def test_the_calendar_listing_says_whose_each_calendar_is(real_graph_clien
 
     `_belongs_to_someone_else` reads it off this listing: the default calendar is
     the user's, and any other is the user's when its `owner.address` matches the
-    default's. Event writes compare with the address `/me/calendar?$select=owner`
+    default's. `outlook_schedule` compares with the address `/me/calendar?$select=owner`
     gives. A listing that stopped carrying `owner.address`, or own calendars that
     stopped sharing the default's, would make the user's own calendars count as
     someone else's without failing anything offline. Graph lets only a calendar's
@@ -714,7 +714,6 @@ async def test_the_calendar_listing_says_whose_each_calendar_is(real_graph_clien
     )
 
     from outlook_mcp.calendar_resolver import (
-        DEFAULT_CALENDAR_SELECT,
         _belongs_to_someone_else,
         _is_default,
         _owner_address,
@@ -739,55 +738,72 @@ async def test_the_calendar_listing_says_whose_each_calendar_is(real_graph_clien
     queried = await sdk.me.calendar.get(
         request_configuration=RequestConfiguration(
             query_parameters=CalendarRequestBuilder.CalendarRequestBuilderGetQueryParameters(
-                select=list(DEFAULT_CALENDAR_SELECT)
+                select=["owner"]
             )
         )
     )
     assert _owner_address(queried) == _owner_address(default)
 
 
-async def test_an_events_calendar_says_if_it_is_the_default_and_whose_it_is(real_graph_client):
-    """Before an event write, the owner check asks the event's calendar for
-    `id,isDefaultCalendar,owner` (`/me/events/{id}/calendar`).
+async def test_an_event_is_found_on_the_calendar_that_lists_it(real_graph_client):
+    """Whose calendar an event is on decides whether changing it needs `mail_send`, and
+    only a calendar's own view says what is on it: `/me/events/{id}/calendar` answers with
+    the default calendar whichever it is (evals probe p60).
 
-    Without `isDefaultCalendar` the default calendar would go on to the owner
-    comparison, and without `owner` it would count as someone else's, so every
-    write to the user's own events would need `mail_send` while the offline suite
-    stayed green. Read-only: one listing of the default calendar and two reads of
-    the first event's calendar, one here and one inside the owner check; skips when
-    there is no event in the window.
+    `event_calendars` looks for the event, read by its id, in the views of the user's
+    calendars. Ids of another family in a view, a `$select` a view refuses, or a series
+    whose `/instances` don't lead back to it would make the user's own events count as
+    someone else's while the offline suite stayed green. Checked for the first event, and
+    the first series, of every calendar with one in the next 180 days; a calendar someone
+    else owns must never come out as the user's. Read-only; skips without an event.
     """
-    from kiota_abstractions.base_request_configuration import RequestConfiguration
-    from msgraph.generated.users.item.events.item.calendar.calendar_request_builder import (
-        CalendarRequestBuilder,
-    )
+    from urllib.parse import quote
 
     from outlook_mcp.calendar_resolver import (
-        EVENT_CALENDAR_SELECT,
-        _owner_address,
+        EVENT_PLACE_SELECT,
+        _belongs_to_someone_else,
+        _is_default,
+        _SdkReads,
         event_calendar_belongs_to_someone_else,
+        event_calendars,
+        fetch_all_calendars,
     )
 
     sdk = real_graph_client.sdk_client
-    after, before = _wide_window()
-    page = await list_events(sdk, after=after, before=before, count=1)
-    if not page["events"]:
-        pytest.skip("No events in a ±180-day window — no event calendar to read")
-    event_id = page["events"][0]["id"]
-
-    calendar = await sdk.me.events.by_event_id(event_id).calendar.get(
-        request_configuration=RequestConfiguration(
-            query_parameters=CalendarRequestBuilder.CalendarRequestBuilderGetQueryParameters(
-                select=list(EVENT_CALENDAR_SELECT)
-            )
-        )
-    )
-
-    assert calendar.id
-    # list_events reads the default calendar, so its event's calendar is the default.
-    assert calendar.is_default_calendar is True
-    assert _owner_address(calendar), calendar.owner
-    assert await event_calendar_belongs_to_someone_else(sdk, event_id) is False
+    reads = _SdkReads(sdk)
+    calendars = await fetch_all_calendars(sdk)
+    default = next((cal for cal in calendars if _is_default(cal)), None)
+    now = datetime.now(dt_timezone.utc).replace(tzinfo=None, microsecond=0)
+    window = {
+        "startDateTime": f"{now.isoformat()}Z",
+        "endDateTime": f"{(now + timedelta(days=180)).isoformat()}Z",
+        "$select": "id,seriesMasterId",
+        "$top": 50,
+    }
+    checked = 0
+    for number, cal in enumerate(calendars):
+        own = not _belongs_to_someone_else(cal, default)
+        wanted = (own, None if _is_default(cal) or not own else cal.id)
+        view = f"/me/calendars/{quote(cal.id, safe='')}/calendarView"
+        (listed,) = await reads.get_many([(view, window)])
+        if isinstance(listed, Exception):
+            assert not own, f"calendar {number}: its view answered {listed.response_status_code}"
+            continue
+        rows = listed["value"]
+        series = [row["seriesMasterId"] for row in rows if row.get("seriesMasterId")]
+        for event_id in [row["id"] for row in rows[:1]] + series[:1]:
+            path = f"/me/events/{quote(event_id, safe='')}"
+            (event,) = await reads.get_many([(path, {"$select": EVENT_PLACE_SELECT})])
+            if isinstance(event, Exception):
+                assert not own, f"calendar {number}: {event.response_status_code}"
+                continue
+            (found,) = await event_calendars(reads, [event])
+            # By number: a calendar's name or id has no place in a run's output.
+            assert found == wanted, f"calendar {number}, a {event['type']}: own is {found[0]}"
+            assert await event_calendar_belongs_to_someone_else(sdk, event_id) is not own
+            checked += 1
+    if not checked:
+        pytest.skip("No events in the next 180 days: nothing to look for")
 
 
 async def test_a_task_list_read_says_whether_the_user_owns_it(real_graph_client):
