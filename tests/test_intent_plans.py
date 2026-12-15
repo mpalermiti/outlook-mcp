@@ -717,6 +717,10 @@ def test_act_ceilings():
     # and writes it, plus the default calendar. When mail moves back (review of #299,
     # R1), the well-known folders' ids and each folder it goes back to, up to the top.
     assert plans.act_ceiling(make("schedule", [schedule_item()])) == 6
+    # 7b-2 step 4: many events at once are each read with the rest, read alone when that
+    # isn't confirmed, read again before their own write, and written.
+    many = [invite_item(send_response=True, n=n) for n in range(20)]
+    assert plans.act_ceiling(make("answer_invites", many)) == 84
     assert plans.act_ceiling(make("undo", [reverse_op()] * 3)) == 16 + plans.TIDY_TARGET_READS
     two_folders = [reverse_op(), reverse_op(to_folder="AAMkReceipts")]
     assert plans.act_ceiling(make("undo", two_folders)) == 12 + 5 + 2 * 11
@@ -749,10 +753,8 @@ def test_a_type_not_built_for_its_route_needs_a_later_version(monkeypatch):
     # doesn't name is for review only, and that reason comes first, whatever else is
     # withheld.
     monkeypatch.setattr(plans, "BUILT", SHIPPED_BUILT)
-    assert SHIPPED_BUILT == {
-        "mailbox": frozenset({"tidy", "schedule", "undo", "change_meeting"}),
-        "far_reaching": frozenset({"tidy", "schedule", "undo", "change_meeting"}),
-    }
+    every = frozenset({"tidy", "schedule", "undo", "change_meeting", "answer_invites"})
+    assert SHIPPED_BUILT == {"mailbox": every, "far_reaching": every}
     guest = ("s@example.com",)
     plan = make("clear_time", [clear_item(action="cancel", attendees=guest, notify=guest)])
     assert plans.is_built(plan) is False

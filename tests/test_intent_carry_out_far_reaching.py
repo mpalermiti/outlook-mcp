@@ -617,10 +617,8 @@ async def test_a_rule_plan_is_refused_by_the_mailbox_tool(box, plan_store):
 
 
 def test_built_names_the_plan_types_per_route():
-    assert plans.BUILT == {
-        "mailbox": frozenset({"tidy", "schedule", "undo", "change_meeting"}),
-        "far_reaching": frozenset({"tidy", "schedule", "undo", "change_meeting"}),
-    }
+    every = frozenset({"tidy", "schedule", "undo", "change_meeting", "answer_invites"})
+    assert plans.BUILT == {"mailbox": every, "far_reaching": every}
 
 
 async def test_the_store_refuses_a_plan_this_version_cant_carry_out(box, plan_store):

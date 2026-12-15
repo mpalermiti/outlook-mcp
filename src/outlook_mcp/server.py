@@ -9,14 +9,14 @@ import os
 import sys
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import httpx
 from azure.core.exceptions import ClientAuthenticationError
 from mcp.server.caching import CacheHint
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import ContentBlock, TextContent
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from outlook_mcp import __version__, auth, guidance, http_transport, toolsets
 from outlook_mcp.auth import AuthManager, error_for_failed_refresh
@@ -41,6 +41,7 @@ from outlook_mcp.errors import (
 from outlook_mcp.graph import GraphClient
 from outlook_mcp.intents import act as intent_act
 from outlook_mcp.intents import agenda as intent_agenda
+from outlook_mcp.intents import answer_invites as intent_answer_invites
 from outlook_mcp.intents import brief as intent_brief
 from outlook_mcp.intents import capture_task as intent_capture_task
 from outlook_mcp.intents import catch_up as intent_catch_up
@@ -2700,6 +2701,38 @@ async def outlook_change_meeting(
         remove=remove,
         end_after=end_after,
         note=note,
+        tell_organizer=tell_organizer,
+        config=_get_config(ctx),
+        signed_in=auth.saved_username(),
+        loaded_tools=LOADED_TOOLS,
+    )
+
+
+@mcp.tool()
+@_compact_answer
+@_wrap_tool_errors
+async def outlook_answer_invites(
+    ctx: Context,
+    answer: Literal["accept", "decline", "tentative"],
+    event_ids: list[str] | None = None,
+    from_: Annotated[str | None, Field(validation_alias="from")] = None,
+    all_known: bool | None = None,
+    note: str | None = None,
+    unless_clash: bool = False,
+    tell_organizer: bool = True,
+) -> dict:
+    """Plan one answer to up to 20 invitations. Changes nothing: returns `says` to approve
+    and a plan_id. Choose them by event_ids, from (an address), or all_known: true, from
+    everyone you've written to; the last two read the next 30 days. Strangers' are never
+    answered. unless_clash leaves out what overlaps something."""
+    return await intent_answer_invites.plan_answers(
+        _get_graph_client(ctx),
+        answer=answer,
+        event_ids=event_ids,
+        from_=from_,
+        all_known=all_known,
+        note=note,
+        unless_clash=unless_clash,
         tell_organizer=tell_organizer,
         config=_get_config(ctx),
         signed_in=auth.saved_username(),

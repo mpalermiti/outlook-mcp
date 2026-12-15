@@ -36,10 +36,10 @@ INTENTS_DIR = ROOT / "src" / "outlook_mcp" / "intents"
 TOOL_NAME = re.compile(r"outlook_[a-z_]+")
 INTENT_TOOLS = frozenset(n for n, g in toolsets.TOOL_GROUPS.items() if g == toolsets.INTENTS)
 GROUPS = sorted(set(toolsets.TOOL_GROUPS.values()) - toolsets.ALWAYS_ON_GROUPS - {toolsets.INTENTS})
-# Hint targets the contracts name that this release does not have yet (the step 5-7
-# tools): `build_next` drops them, so they never reach an answer. One that becomes
-# real must then load with `intents`, which the static test below checks.
-FUTURE_TOOLS = frozenset({"outlook_answer_invites"})
+# Hint targets the contracts name that this release does not have yet: `build_next` drops
+# them, so they never reach an answer. One that becomes real must then load with
+# `intents`, which the static test below checks. None since 7b-2 step 4.
+FUTURE_TOOLS: frozenset[str] = frozenset()
 
 # main's INSTRUCTIONS (2ce198a), as a stock install receives them: what every selection
 # without `intents` must still get, byte for byte.

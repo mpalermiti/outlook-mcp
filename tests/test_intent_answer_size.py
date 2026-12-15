@@ -31,6 +31,7 @@ from tests import test_intent_brief as brief_t
 from tests import test_intent_catch_up as catch_up_t
 from tests import test_intent_find as find_t
 from tests import test_intent_open_loops as open_loops_t
+from tests.intent_fakes import letter
 
 fake = agenda_t.fake  # the same FakeGraph fixture every intent test uses
 
@@ -142,27 +143,44 @@ PLAN_SCENARIOS = {
     # 7b-2 step 3b: the note's and the people's lines, and who on it is new to the user.
     "change_meeting cancel a meeting of 12": (2440, 8),
     "change_meeting add six to a meeting of 12": (3139, 8),
+    # 7b-2 step 4: 20 invitations planned and 50 strangers' listed, with ids as long as
+    # Outlook.com's; the view, the sent table and five searches.
+    "answer_invites 20 and 50 strangers": (17490, 7),
     "undo 100 moves": (20012, 106),
     "undo 100 already undone": (20940, 105),
 }
+# The plans over many events, whose reads `ManyBox` answers.
+MANY_EVENTS = ("answer_invites",)
 
 
 @pytest.fixture
-def own_box(monkeypatch):
+def own_box(monkeypatch, name):
     from outlook_mcp.intents import ids, transport
     from outlook_mcp.intents.ids import IdFamily
-    from tests.intent_schedule_fakes import OwnBox
+    from tests.intent_schedule_fakes import ManyBox, OwnBox
 
-    mailbox = OwnBox()
+    mailbox = ManyBox() if name.startswith(MANY_EVENTS) else OwnBox()
     fake_graph = mailbox.fake()
     monkeypatch.setattr(transport, "make_client", fake_graph.http_client)
     monkeypatch.setattr(ids, "ID_FAMILY", IdFamily())
     mailbox.graph = fake_graph
+    mailbox.client = fake_graph.graph_client()
     return mailbox
+
+
+def _long_event_ids(box) -> None:
+    """Ids as long as Outlook.com's immutable ones."""
+    from tests.test_intent_schedule_undo_review import LONG_ID
+
+    for n, row in enumerate(list(box.events.values())):
+        del box.events[row["id"]]
+        row["id"] = LONG_ID.format(n)
+        box.events[row["id"]] = row
 
 
 async def _plan_scenario(box, name: str) -> dict:
     from outlook_mcp.intents import store
+    from tests import test_intent_answer_invites as answers
     from tests import test_intent_change_meeting as change
     from tests import test_intent_schedule_undo_review as review
     from tests.intent_tidy_fakes import NOW, message
@@ -171,11 +189,17 @@ async def _plan_scenario(box, name: str) -> dict:
     if name.startswith("change_meeting"):
         there = tuple(f"person{n}@example.com" for n in range(12))
         box.event(1, subject="Dinner", attendees=there)
-        box.client = box.graph.graph_client()
         if "cancel" in name:
             return await change.plan(box, plan_store, "cancel", note="Sorry, I can't make it.")
         people = [f"n{n}@example.net" for n in range(6)]
         return await change.plan(box, plan_store, "update", add=people)
+    if name.startswith("answer_invites"):
+        box.sent = [letter(["host@example.com"], sender="owner@example.com")]
+        for n in range(70):
+            host = "host@example.com" if n < 20 else f"stranger{n}@example.net"
+            box.invitation(n + 1, host=host, start=120 + n * 60, subject="Weekly planning")
+        _long_event_ids(box)
+        return await answers.plan(box, plan_store)
     if name == "schedule create":
         return await review.plan_schedule(box, plan_store, place="Main St 4", body="Bring it")
     if name == "schedule update by key":

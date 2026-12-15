@@ -107,14 +107,14 @@ NEAR = timedelta(days=2)
 PROPOSALS_OFF = "no_new_time_proposals"
 
 # What each answer reads as in Graph's `responseStatus`.
-_RESPONSE = {"accept": "accepted", "decline": "declined", "tentative": "tentativelyAccepted"}
+RESPONSE = {"accept": "accepted", "decline": "declined", "tentative": "tentativelyAccepted"}
 _ANSWER_PATH = {
     "accept": "accept",
     "decline": "decline",
     "tentative": "tentativelyAccept",
     "propose_time": "tentativelyAccept",
 }
-_ONE_OF_A_SERIES = ("occurrence", "exception")
+ONE_OF_A_SERIES = ("occurrence", "exception")
 # Which `do` takes each argument.
 _TAKEN_BY = {
     "start": ("update", "propose_time"),
@@ -228,7 +228,7 @@ class Asked:
     tell: bool
 
 
-def _note(note: object) -> str | None:
+def note_of(note: object) -> str | None:
     if note is None:
         return None
     if not isinstance(note, str):
@@ -292,7 +292,7 @@ def _ask(now: datetime, zone: str, *, meeting: object, do: str, scope: str, **gi
             )
         if do == "propose_time":
             raise ValueError("A proposal is sent to the organizer: leave out tell_organizer.")
-    note = _note(given["note"])
+    note = note_of(given["note"])
     if note is not None and given["tell"] is not True:
         raise ValueError(NOTE_NEEDS_A_RESPONSE)
     title = held = None
@@ -398,14 +398,14 @@ def _refuse_wrong_role(do: str, row: Mapping[str, Any], account: str) -> None:
 
 def _refuse_wrong_scope(asked: Asked, row: Mapping[str, Any]) -> None:
     kind = row.get("type")
-    if asked.scope == SERIES and kind not in (*_ONE_OF_A_SERIES, "seriesMaster"):
+    if asked.scope == SERIES and kind not in (*ONE_OF_A_SERIES, "seriesMaster"):
         raise ValueError("This event doesn't repeat: leave out scope, or cancel it.")
     if asked.scope == OCCURRENCE and kind == "seriesMaster":
         raise ValueError(
             "That id is the whole series'. Pass one occurrence's id (outlook_agenda gives them), "
             "or scope: series to act on every occurrence."
         )
-    if asked.do == "skip" and kind not in _ONE_OF_A_SERIES:
+    if asked.do == "skip" and kind not in ONE_OF_A_SERIES:
         raise ValueError("This event doesn't repeat, so there is no occurrence to skip: cancel it.")
 
 
@@ -595,7 +595,7 @@ def _effect(item: Mapping[str, Any]) -> str:
     people = f"{n} {'person' if n == 1 else 'people'}"
     if action == "propose_time":
         what = "answer tentative and propose a new time"
-    elif action in _RESPONSE:
+    elif action in RESPONSE:
         answer = "answer tentative" if action == "tentative" else action
         told = item["send_response"]
         what = answer + (", telling the organizer" if told else "; the organizer is not told")
@@ -622,7 +622,7 @@ def _event_line(item: Mapping[str, Any]) -> str:
     """ "Meeting «Dinner»", with its length when the slot cuts it. One occurrence of a
     series says that it is one."""
     event = item["event"]
-    if event["type"] in _ONE_OF_A_SERIES:
+    if event["type"] in ONE_OF_A_SERIES:
         label = "One occurrence of"
     else:
         mine = item["role"] == "organizer" and not event["attendees"]
@@ -767,9 +767,9 @@ def check(plan: Mapping[str, Any]) -> None:
     note, organizer = item["agent_wrote"]["note"], event["organizer"]
 
     _must((item["scope"] == SERIES) is (kind == "seriesMaster"), "a series plan names its master")
-    _must(action != "skip" or kind in _ONE_OF_A_SERIES, "only an occurrence is skipped")
+    _must(action != "skip" or kind in ONE_OF_A_SERIES, "only an occurrence is skipped")
     _must(
-        action not in ("cancel", "delete") or kind not in _ONE_OF_A_SERIES,
+        action not in ("cancel", "delete") or kind not in ONE_OF_A_SERIES,
         "cancelling one occurrence is skipping it",
     )
     _must(action != "cancel" or event["attendees"], "a meeting that is cancelled has attendees")
@@ -1147,7 +1147,7 @@ async def _answer(
             }
     said["organizer"] = host
     response = (row.get("responseStatus") or {}).get("response")
-    if item["action"] in _RESPONSE and response == _RESPONSE[item["action"]]:
+    if item["action"] in RESPONSE and response == RESPONSE[item["action"]]:
         return Made(item, [], said, "The meeting is answered that way already: nothing to send.")
     return Made(item, [], said)
 
@@ -1156,7 +1156,7 @@ def _cancel(asked: Asked, item: dict[str, Any]) -> Made:
     """``cancel`` and ``skip``. One occurrence cancelled is one skipped; an event nobody
     else is on is deleted, and there is no one to read a note."""
     event = item["event"]
-    if event["type"] in _ONE_OF_A_SERIES:
+    if event["type"] in ONE_OF_A_SERIES:
         item["action"] = "skip"
     elif not event["attendees"]:
         item["action"] = "delete"
@@ -1343,7 +1343,7 @@ def _also_changed(item: Mapping[str, Any], live: Live, classified: Mapping[str, 
     if body.get("isOrganizer") is not event["is_organizer"]:
         what.append("who organizes it changed")
     if body.get("type", event["type"]) != event["type"] and not (
-        event["type"] in _ONE_OF_A_SERIES and body.get("type") in _ONE_OF_A_SERIES
+        event["type"] in ONE_OF_A_SERIES and body.get("type") in ONE_OF_A_SERIES
     ):
         what.append("it repeats differently now")
     if body.get("isAllDay") is True:
@@ -1389,7 +1389,7 @@ def settle(claim: Claim, index: int, item: Mapping[str, Any], live: Live) -> dic
         after={"recurrence_end": item["after"]["recurrence_end"]}
         if action == "end_series"
         else None,
-        response=_RESPONSE.get(action),
+        response=RESPONSE.get(action),
     )
     if verdict.status == "gone":
         return act.item_result_for(claim, index, "gone", "already_gone", GONE)
@@ -1444,7 +1444,7 @@ def _received(item: Mapping[str, Any]) -> list[dict]:
     return [receipts.cannot_undo("received", item["event"]["id"])] if item["notify"] else []
 
 
-def _outcome_unknown(
+def outcome_unknown(
     claim: Claim, index: int, item: Mapping[str, Any], code: str | None = None
 ) -> dict:
     """A write whose outcome Graph never gave: in flight for good, never sent again."""
@@ -1509,7 +1509,7 @@ async def write_item(
         unsure=unsure,
     )
     if done["status"] == "unknown_outcome":
-        return _outcome_unknown(claim, index, item, done["code"]), stop
+        return outcome_unknown(claim, index, item, done["code"]), stop
     return done, stop
 
 
@@ -1521,7 +1521,7 @@ async def run_change_meeting(
     earlier = claim.earlier()
     if earlier.get(0) == "unknown_outcome" and 0 not in claim.skip:
         # An earlier call was cut short during its write: never sent again.
-        return [_outcome_unknown(claim, 0, item)]
+        return [outcome_unknown(claim, 0, item)]
     if 0 in earlier:
         return [act.item_result_for(claim, 0, earlier[0])]
     if 0 in claim.skip:

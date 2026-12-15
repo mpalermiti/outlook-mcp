@@ -24,7 +24,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from outlook_mcp.intents.schedule import zone_of
-from tests.intent_fakes import GRAPH, FakeGraph, error, kql_matches, page
+from tests.intent_fakes import GRAPH, FakeGraph, _paged, error, kql_matches, page
 from tests.intent_tidy_fakes import ACCOUNT, NOW, TidyMailbox
 
 PRIMARY = "AAMkCalPrimary"
@@ -727,3 +727,77 @@ class MeetingBox(OutlookComBox):
         row["responseStatus"] = {"response": _ANSWERS[match.group(2)], "time": utc(0)}
         row["@odata.etag"] = self.etag()
         return self._answer(seen, (202, None))
+
+
+# ── Many events at once (§12.10, §12.11) ──────────────────────────────────
+
+WORKING_HOURS = {
+    "daysOfWeek": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+    "startTime": "09:00:00.0000000",
+    "endTime": "17:00:00.0000000",
+    "timeZone": {"name": "Pacific Standard Time"},
+}
+
+
+@dataclass
+class ManyBox(MeetingBox):
+    """MeetingBox with what a plan over many events reads: a calendar view in start order
+    that pages and answers its ``$select``, an event's calendar when ``$expand`` asks for
+    it (and only then, unless ``expands`` is False), and the mailbox's working hours.
+    ``on_write`` is called before each write is made, with how many came before it."""
+
+    working_hours: dict | tuple = field(default_factory=lambda: dict(WORKING_HOURS))
+    expands: bool = True
+    on_write: object = None
+
+    def fake(self) -> FakeGraph:
+        graph = super().fake()
+        graph.on(r"/me/mailboxSettings/workingHours", self._working_hours)
+        return graph
+
+    def _working_hours(self, seen, match):
+        return self.working_hours
+
+    def _view(self, seen, match):
+        if failed := self._failing(seen):
+            return failed
+        cal = self._on(match)
+        start, end = (_parse(seen.params[k]) for k in ("startDateTime", "endDateTime"))
+        rows = [
+            e
+            for e in self.events.values()
+            if e["_calendar"] == cal
+            and e["type"] != "seriesMaster"
+            and _parse(e["start"]["dateTime"]) <= end
+            and _parse(e["end"]["dateTime"]) >= start
+        ]
+        assert seen.params.get("$orderby") == "start/dateTime"
+        rows.sort(key=lambda e: e["start"]["dateTime"])
+        return _paged([self._selected(e, seen) for e in rows], seen, seen.path)
+
+    def _get_event(self, seen, match):
+        answer = super()._get_event(seen, match)
+        if isinstance(answer, dict) and seen.params.get("$expand") == "calendar($select=id)":
+            if self.expands:
+                answer["calendar"] = {"id": self.events[answer["id"]]["_calendar"]}
+        return answer
+
+    def _writing(self) -> None:
+        if callable(self.on_write):
+            self.on_write(len(self.writes))
+
+    def _patch_event(self, seen, match):
+        self._writing()
+        return super()._patch_event(seen, match)
+
+    def _delete_event(self, seen, match):
+        self._writing()
+        return super()._delete_event(seen, match)
+
+    def _cancel_event(self, seen, match):
+        self._writing()
+        return super()._cancel_event(seen, match)
+
+    def _answer_event(self, seen, match):
+        self._writing()
+        return super()._answer_event(seen, match)

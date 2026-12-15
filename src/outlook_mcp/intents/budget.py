@@ -50,6 +50,10 @@ CEILINGS = {
     # table (3 pages), five searches of older sent mail, and a series' occurrences round its
     # new last date (2): 25 (§1.8). Measured: 15 with one other calendar.
     "outlook_change_meeting": 25,
+    # answer_invites reads 20 invitations and the primary calendar's id, or two pages of
+    # the calendar view and at most 20 series; the sent table (3 pages), five searches of
+    # older sent mail and, for clashes, two pages of the view: 31, with room (§12.10).
+    "outlook_answer_invites": 40,
     # undo reads each item a receipt names once, in `$batch`es (a sub-response that
     # doesn't confirm its id family is read again alone), which calendar lists an event
     # (as change_meeting does, for the one a receipt names), the well-known folders and

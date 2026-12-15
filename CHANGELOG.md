@@ -35,6 +35,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   - When the organizer turned proposals off, `propose_time` is planned as a decline with your note, and the summary says so.
   - `end_after` is a date in your time zone, the one the summary shows, also when the series is kept in another: the occurrences that stay are those on or before it.
   - Not in this version: all-day events, events on someone else's calendar, a new time for a whole series, ending a series that has edited or deleted occurrences (Outlook would put them back as they were), and adding or removing people on one.
+- `outlook_answer_invites` plans one answer to up to 20 invitations, for you to approve (7b-2 step 4). Tools: 94 to 95; still 71 by default.
+  - `answer` is `accept`, `decline` or `tentative`. The invitations are chosen one way: `event_ids`, `from` (one address, never a name), or `all_known: true` (everyone you have written to). The last two take the unanswered ones of the next 30 days.
+  - The summary says how many invitations, whether each organizer is told, who they are, between which dates, the note, and what was left out, counted by reason. Organizers that don't all fit end "and 3 more organizers"; the answer lists every one.
+  - A stranger's invitation is never answered, whether or not the organizer would be told and whatever was answered before. Only a letter to the organizer's exact address in Sent Items makes them known. Also left out: an organizer with a lookalike or other blocking warning, your own events, other calendars, all-day invitations, those already answered that way, and, past 20, the latest.
+  - `unless_clash` leaves out an invitation that overlaps something you are busy with, or an earlier one in the same plan.
+  - A series still unanswered is answered once, for every occurrence, and the summary says so. An unanswered occurrence of an answered series is answered alone.
+  - Without `mail_send`, the answers are planned without telling the organizers, and the summary says so; with a `note`, the plan comes back for review only.
+  - Carrying out reads every invitation again. One that moved, was renamed, or has another organizer or calendar refuses the plan, before anything is sent. Then each answer is its own write, read once more just before it: one that changed meanwhile is left alone. A failed answer stops none of the others, and one whose outcome Graph didn't give is reported as `unknown_outcome` and never sent again.
 - `outlook_schedule` points to `outlook_change_meeting` when its `key` is an event's id, or names a meeting someone else organizes.
 
 ### Fixed (preview)
