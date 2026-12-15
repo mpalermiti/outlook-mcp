@@ -136,11 +136,11 @@ outlook-mcp is designed with security in mind:
   most 64, 15 minutes each), sealed with a key that exists only in the running process, and
   are never written to disk or logged. The four tools that write once stay in the user's own
   mailbox, and `read_only` and each write's category are checked before any request. The
-  intent tool that sends (`outlook_send`, not yet in a release) sends only a draft
+  intent tool that sends (`outlook_send`, since 1.37.0) sends only a draft
   `outlook_compose` made in this run of the server, under the summary the user approved,
   recomputed from the draft at the send and compared line for line; it needs `mail_send`, as
   the classic sends do. A plan that keeps acting (an inbox rule or a Focused Inbox setting
-  from `outlook_tidy`, or undoing such a rule; not yet in a release) is carried out only by
+  from `outlook_tidy`, or undoing such a rule; since 1.37.0) is carried out only by
   `outlook_carry_out_far_reaching`, under a summary whose first line reads "From now on,
   without asking: …". So is an `outlook_schedule` plan that invites people, emails a change
   to a meeting or writes to a calendar someone else owns (not yet in a release): its first

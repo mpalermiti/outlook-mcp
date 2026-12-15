@@ -16,7 +16,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   - Needs `calendar_write` and `mail_send`, checked when planning and again before any request when carrying out. Without `mail_send` the plan is for review only.
   - The calendar and the event are read again before the write. A calendar whose owner changed, an event edited since, or one with other attendees refuses the plan, and nothing is sent. A change to a meeting sends only what changes, and keeps everyone already on it.
   - An invitation goes once. When Graph doesn't say whether it did (no answer, a 5xx, a 408 or 409, or a call cut short), the event is looked for by the mark the plan put on it: found, it is recorded as made; not found, the result is `unknown_outcome`, says the invitations may have gone out, and is never sent again, also when the plan is run again. Only a 429, which means Graph refused it, is sent again. This now holds for an event of your own too, which was reported as unknown without a look.
-  - The receipt records the event or the change, and that the emails can't be undone. `outlook_undo` leaves such an event out, with what to do by hand.
+  - The receipt records the event or the change, and what can't be undone: emails people received, and an event added to, or changed on, someone else's calendar. `outlook_undo` leaves such an event out, with what to do by hand.
   - Planning takes at most 18 requests, up from 10.
 
 ### Fixed (preview)
