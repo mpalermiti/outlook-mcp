@@ -1,6 +1,6 @@
 ---
 name: outlook-mcp
-description: MCP server for personal Outlook (Outlook.com / Hotmail / Live). 93 typed Graph tools across mail, inbox rules, calendar, contacts, To Do, drafts, attachments, folders, threading, $batch triage and delta sync. You set what it may change (read-only mode, eight write categories, sends gated on their own); sign-in kept encrypted by the OS; your own Azure app; no telemetry. Opt-in intent tools (preview) answer a question in one call; their writes stay in the user's own mailbox unless the user approves a summary naming everyone mail goes to, and the plan tools act only once the user approves the plan.
+description: Lets your agent work in a personal Outlook.com, Hotmail or Live account — catch up on mail, find anything, draft and send replies, tidy folders, manage calendar, contacts and To Do — through 93 typed Graph tools. The user sets what it may change (read-only mode, eight write categories, sends gated on their own); sign-in encrypted by the OS via the user's own Azure app; runs locally; no telemetry. Opt-in intent tools (preview) answer a question in one call, and send mail, clean up or set a standing rule only once the user approves a plain summary of it (a send's names every recipient).
 homepage: https://github.com/mpalermiti/outlook-mcp
 metadata:
   openclaw:
@@ -17,8 +17,9 @@ metadata:
 
 # outlook-mcp
 
-MCP server for Microsoft Outlook personal accounts (Outlook.com, Hotmail, Live).
-Gives AI agents mail, calendar, contacts and To Do through Microsoft Graph, within limits the user sets.
+Gives an agent the user's personal Outlook (Outlook.com, Hotmail, Live): catch up on mail, find
+anything, draft and send replies, tidy folders, and keep calendar, contacts and To Do up to date,
+through Microsoft Graph, within limits the user sets.
 
 > Independent open-source project. Not affiliated with Microsoft.
 
@@ -27,8 +28,8 @@ Gives AI agents mail, calendar, contacts and To Do through Microsoft Graph, with
 - **Personal accounts.** Outlook.com, Hotmail and Live, through the user's own Azure app: no shared client ID, no admin consent.
 - **The whole account.** Mail, calendar, contacts, To Do, drafts, attachments, folders, inbox rules and change feeds: 93 tools, 71 by default; opt-in groups add rules, a document reader, MIME export, contact photos and the intent tools.
 - **The user's limits.** `read_only`; `allow_categories` with eight write categories; under a list, sending mail, inviting people, a forwarding rule and writing into someone else's calendar or To Do list need `mail_send`. Attachment paths stay inside `attachments_dir`. Stdio by default; opt-in HTTP needs a bearer token on every request.
-- **Intent tools** (opt-in preview). A whole question per call, with a `coverage` line saying whether the answer is complete. In 1.36 they act only in the user's own mailbox: four write once (a draft that is never sent, tasks, a follow-up flag, a contact), and `outlook_carry_out` acts only on a plan whose summary the user approved word for word. Undo works until the server restarts.
-- **Tested.** Live tests against dedicated test accounts before each release; about 6,000 offline tests in CI on Linux (Python 3.10–3.13) and Windows.
+- **Approval before it acts** (intent tools, opt-in preview). A whole question per call, with a `coverage` line saying whether the answer is complete. Four write once, in the user's own mailbox, and reach no one (a draft, tasks, a follow-up flag, a contact). Every other change they make waits for the user to approve a plain summary, word for word: `outlook_carry_out` for a one-time change in their own mailbox, `outlook_send` for a draft `outlook_compose` wrote (every recipient by address), and `outlook_carry_out_far_reaching` for an inbox rule or Focused Inbox setting that keeps acting ("From now on, without asking: …"). Undo works until the server restarts.
+- **Tested.** Live tests against dedicated test accounts before each release; about 7,000 offline tests in CI on Linux (Python 3.10–3.13) and Windows.
 
 ## Agent-friendly
 
@@ -73,6 +74,8 @@ Pass `concise=True` to read tools (`outlook_list_inbox`, `outlook_read_message`,
    outlook-mcp auth
    ```
 7. **Restart the gateway:** `openclaw gateway restart`
+8. **Optional, the intent tools** (early preview): `outlook-mcp toolsets classic,intents`, then
+   `openclaw gateway restart` again. `outlook-mcp toolsets classic` turns them off.
 
 > Working on outlook-mcp itself? Clone the repo and use
 > `uv run --directory /path/to/outlook-mcp outlook-mcp` as the command instead — see the

@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from outlook_mcp.errors import GraphAPIError
-from outlook_mcp.intents import budget, find, ids, transport
+from outlook_mcp.intents import budget, envelope, find, ids, transport
 from outlook_mcp.intents.envelope import WARNING_CODES, WHY_CODES
 from outlook_mcp.intents.find import APPLIES_TO, find_items
 from outlook_mcp.intents.ids import IdFamily
@@ -913,6 +913,21 @@ async def test_a_listing_that_did_not_finish_is_incomplete_and_says_call_again(f
     assert env["coverage"] == "Incomplete (matches did not finish): call again."
 
 
+@pytest.mark.parametrize(
+    "body",
+    [{}, {"value": None}, {"value": [{"displayName": "No id"}]}, {"value": ["rule-1"]}],
+    ids=["no-value", "value-null", "row-without-id", "row-not-an-object"],
+)
+async def test_a_rules_reply_that_is_not_a_listing_is_never_no_rules(fake, body):
+    """Read strictly (review of 3eedbc1): a 200 that isn't a rules listing fails the
+    search, never reading as "no rules" with complete coverage."""
+    box = mailbox()
+    box.rules = (200, body)
+    with pytest.raises(GraphAPIError) as failed:
+        await run(fake, box, kind="rule", words=None)
+    assert failed.value.error_code == "RulesListingUnreadable"
+
+
 async def test_rules_past_the_first_page_are_not_claimed(fake):
     box = mailbox()
     box.install(fake)
@@ -1003,6 +1018,243 @@ async def test_a_trim_inside_one_second_moves_past_it_and_a_trim_to_nothing_name
     env = await run(fake, listing_box(), kind="message", words=None, folder="Receipts")
     if not ids_of(env):  # trimmed to nothing: no `before` would move on
         assert "next_before" not in env["understood"]
+
+
+# ── Mailing-list and machine mail (1.37.1) ────────────────────────────────
+#
+# The 12-12 eval's B023, "Archive this week's newsletters", failed on 1.36.2 and 1.37.0:
+# the agent listed the Inbox with no words and told newsletters by their subjects, so
+# one that read like a sale was missed. find already reads each message's headers for
+# the sender check; the same headers now say which mail came through a mailing list,
+# with the helper catch_up and open_loops use (`resolver.header_read`).
+
+LIST_UNSUBSCRIBE = {"name": "List-Unsubscribe", "value": "<mailto:leave@news.example.com>"}
+AUTO_SUBMITTED = {"name": "Auto-Submitted", "value": "auto-generated"}
+
+
+def codes(item: dict) -> set[str]:
+    return {w["code"] for w in item["warnings"]}
+
+
+def by_id(env) -> dict[str, dict]:
+    return {i["id"]: i for i in env["sections"][0]["items"]}
+
+
+def with_header(box: Mailbox, message_id: str, header: dict) -> Mailbox:
+    row = next(r for r in box.received if r["id"] == message_id)
+    row["internetMessageHeaders"] = [*row["internetMessageHeaders"], header]
+    return box
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        LIST_UNSUBSCRIBE,
+        {"name": "list-id", "value": "Weekly news <weekly.news.example.com>"},
+        {"name": "Precedence", "value": "bulk"},
+        {"name": "PRECEDENCE", "value": " List "},
+    ],
+)
+async def test_a_listed_message_from_a_mailing_list_carries_bulk_sender(fake, header):
+    box = with_header(listing_box(3), "r2", header)
+    env = await run(fake, box, kind="message", words=None, folder="Receipts")
+    items = by_id(env)
+    assert "bulk_sender" in codes(items["r2"])
+    assert "auto_generated" not in codes(items["r2"])
+    # Mail without those headers carries neither, and the outcome is as before.
+    assert not {"bulk_sender", "auto_generated"} & (codes(items["r1"]) | codes(items["r0"]))
+    assert env["outcome"] == "answered"
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        {"name": "Auto-Submitted", "value": "auto-replied"},
+        {"name": "Precedence", "value": "junk"},
+        {"name": "X-Autoreply", "value": "yes"},
+        {"name": "Content-Type", "value": "multipart/report; report-type=delivery-status"},
+    ],
+)
+async def test_a_listed_message_a_machine_sent_carries_auto_generated(fake, header):
+    box = with_header(listing_box(2), "r1", header)
+    env = await run(fake, box, kind="message", words=None, folder="Receipts")
+    assert codes(by_id(env)["r1"]) & {"bulk_sender", "auto_generated"} == {"auto_generated"}
+
+
+async def test_auto_submitted_no_and_other_precedence_mark_nothing(fake):
+    box = with_header(listing_box(2), "r1", {"name": "Auto-Submitted", "value": "no"})
+    with_header(box, "r0", {"name": "Precedence", "value": "first-class"})
+    env = await run(fake, box, kind="message", words=None, folder="Receipts")
+    for item in by_id(env).values():
+        assert not {"bulk_sender", "auto_generated"} & codes(item)
+
+
+async def test_headers_that_never_came_back_mark_nothing(fake):
+    """Never guessed. A list without headers (P-F5's fallback) has its first five rows
+    read one by one: those are checked, list mail included, as their sender is. The two
+    past that cap were never read, so they carry neither mark, though their stored
+    headers would say list mail, and read as not checked, as the coverage line counts."""
+    box = listing_box(7)
+    for row in box.received:
+        if row["id"].startswith("r"):
+            row["internetMessageHeaders"] = [*row["internetMessageHeaders"], LIST_UNSUBSCRIBE]
+    box.headers_on_lists = False
+    env = await run(fake, box, kind="message", words=None, folder="Receipts", limit=25)
+    items = by_id(env)
+    for read in ("r6", "r5", "r4", "r3", "r2"):
+        assert "bulk_sender" in codes(items[read])
+        assert items[read]["from"]["sender_auth"]["result"] == "verified"
+    for unread in ("r1", "r0"):
+        assert "bulk_sender" not in codes(items[unread])
+        assert items[unread]["from"]["sender_auth"]["result"] == "not_checked"
+    assert env["understood"]["senders_not_checked"] == 2
+    # The line says both checks are missing on them, not only the sender's (review S2).
+    assert "Partial: 2 shown messages had no sender or bulk_sender check" in env["coverage"]
+
+
+async def test_null_headers_are_not_read_as_no_list_headers(fake):
+    """Review of 1.37.1, N1: `internetMessageHeaders: null` is not a reading of the
+    headers, so the message is not checked, as when the key is missing, rather than
+    checked and found not to be list mail."""
+    from outlook_mcp.intents import resolver
+
+    assert resolver.header_read({"id": "x", "internetMessageHeaders": None}) is None
+    box = with_header(listing_box(2), "r0", LIST_UNSUBSCRIBE)
+    next(r for r in box.received if r["id"] == "r1")["internetMessageHeaders"] = None
+    env = await run(fake, box, kind="message", words=None, folder="Receipts")
+    items = by_id(env)
+    assert items["r1"]["from"]["sender_auth"]["result"] == "not_checked"
+    assert not {"bulk_sender", "auto_generated"} & codes(items["r1"])
+    assert "bulk_sender" in codes(items["r0"])
+    assert env["understood"]["senders_not_checked"] == 1
+
+
+async def test_a_header_read_that_failed_marks_nothing(fake):
+    box = listing_box(2)
+    for row in box.received:
+        row["internetMessageHeaders"] = [*row["internetMessageHeaders"], LIST_UNSUBSCRIBE]
+    box.headers_on_lists = False
+    box.install(fake)
+    fake.on(r"/me/messages/([^/]+)", lambda seen, m: error(500, "InternalServerError"))
+    env = await find_items(
+        fake.graph_client(),
+        kind="message",
+        folder="Receipts",
+        zone="UTC",
+        signed_in=ME,
+        loaded_tools=ALL_TOOLS,
+        now=NOW,
+    )
+    assert ids_of(env) == ["r1", "r0"]
+    for item in env["sections"][0]["items"]:
+        assert not {"bulk_sender", "auto_generated"} & codes(item)
+        assert item["from"]["sender_auth"]["result"] == "not_checked"
+
+
+async def test_mail_the_owner_sent_is_never_marked(fake):
+    """The owner's own message, in Sent Items, has no sender to check, so its headers
+    are not read for either mark, whatever they hold."""
+    box = with_header(mailbox(), "m3", LIST_UNSUBSCRIBE)
+    with_header(box, "m3", {"name": "Auto-Submitted", "value": "auto-generated"})
+    env = await run(fake, box, kind="message", words=None, limit=25)
+    mine = by_id(env)["m3"]
+    assert mine["from"]["sender_auth"]["result"] == "not_checked"
+    assert not {"bulk_sender", "auto_generated"} & codes(mine)
+
+
+async def test_a_search_and_an_exact_reference_mark_list_mail_too(fake):
+    box = with_header(mailbox(), "m2", LIST_UNSUBSCRIBE)
+    env = await run(fake, box, kind="message", words="offer")
+    assert "bulk_sender" in codes(by_id(env)["m2"])
+    fake.routes.clear()
+    env = await run(fake, box, kind="message", words="<m2@mail.example.com>")
+    assert env["outcome"] == "exact" and "bulk_sender" in codes(by_id(env)["m2"])
+
+
+async def test_bulk_sender_blocks_nothing(fake):
+    """A newsletter is still mail to open, archive or tidy: a known sender's one
+    message stays `single`, and `next` still offers to open it."""
+    assert "bulk_sender" not in envelope.BLOCKING_WARNINGS
+    assert "auto_generated" not in envelope.BLOCKING_WARNINGS
+    box = with_header(mailbox(), "m1", LIST_UNSUBSCRIBE)
+    env = await run(fake, box, kind="message", words="budget", sender="sam.jones@example.com")
+    assert env["outcome"] == "single" and "bulk_sender" in codes(by_id(env)["m1"])
+    assert [s["args"] for s in env["next"]] == [{"message_id": "m1"}]
+
+
+async def test_bulk_sender_reaches_the_agent_through_lighten_and_wire(fake):
+    box = with_header(listing_box(3), "r1", LIST_UNSUBSCRIBE)
+    env = await run(fake, box, kind="message", words=None, folder="Receipts")
+    sent = json.loads(envelope.wire(envelope.lighten(env)))
+    assert sent["coverage"] == env["coverage"]
+    items = {i["id"]: i for i in sent["sections"][0]["items"]}
+    assert {"code": "bulk_sender"} in items["r1"]["warnings"]
+    assert "bulk_sender" not in codes(items["r2"])
+
+
+def worst_page(extra: list[dict]) -> Mailbox:
+    """The page `envelope.LIST_MAX` is measured against: 26 messages with every
+    free-text field at its cap and Outlook.com-length ids, each flagged, high
+    importance, with files and a failed sender check, and ``extra`` headers on each."""
+    box = Mailbox(sent=[letter(["someone@example.com"])])
+    box.received = [
+        received(
+            f"AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0AYsYbrFErFkOvoxDE1_POXwAAAAF{k:03d}A",
+            f"a.rather.long.sender.address.{k}@subdomain.example.com",
+            "S" * 300,
+            name="N" * 100,
+            conversation="AQQkADAwATNiZmYAZS1iZjNkLTliMzAtMDACLTAwCgAQAL57qFQswzpHofODn9k_bw"
+            + f"{k:03d}=",
+            when=f"2026-11-{1 + k:02d}T09:00:00Z",
+            attachments=True,
+            headers=auth_header("fail", "subdomain.example.com") + extra,
+        )
+        for k in range(26)
+    ]
+    due = {"dateTime": "2026-11-30T09:00:00.0000000", "timeZone": "UTC"}
+    for row in box.received:
+        row["bodyPreview"] = "P" * 255
+        row["importance"] = "high"
+        row["flag"] = {"flagStatus": "flagged", "startDateTime": due, "dueDateTime": due}
+    return box
+
+
+@pytest.mark.parametrize(
+    ("extra", "kept"), [([], 24), ([LIST_UNSUBSCRIBE, AUTO_SUBMITTED], 22)], ids=["plain", "marked"]
+)
+async def test_the_worst_page_trims_by_one_or_by_three_with_both_marks(fake, extra, kept):
+    """`envelope.LIST_MAX`'s note and contracts §12.1 (review of 1.37.1, S1), at the real
+    cap: the worst page keeps 24 of its 25, and 22 when every message also carries both
+    marks (49 characters more each). The `before` it names starts a second after the
+    newest message left out, so the next page lists that one again and skips none."""
+    env = await run(fake, worst_page(extra), kind="message", words=None, folder="inbox", limit=25)
+    items = env["sections"][0]["items"]
+    assert len(items) == kept
+    assert env["trimmed"] is True and env["partial"] is True
+    assert envelope.size_of(env) <= envelope.SIZE_CAP
+    if extra:
+        assert all({"bulk_sender", "auto_generated"} <= codes(i) for i in items)
+    # Newest first, a day apart from 2026-11-26: the newest left out is day 26 - kept.
+    first_dropped = f"2026-11-{26 - kept:02d}T09:00:01Z"
+    assert env["understood"]["next_before"] == first_dropped
+    assert f"before={first_dropped}" in env["coverage"]
+
+
+def test_find_and_the_read_tools_read_list_mail_with_one_helper():
+    """catch_up, open_loops and flags read headers through `reading.header_reads`, find
+    through the resolver: both through `header_read`, so they cannot disagree."""
+    from outlook_mcp.intents import reading, resolver
+
+    assert reading.header_read is resolver.header_read
+    assert reading.HeaderRead is resolver.HeaderRead
+    sender = {"emailAddress": {"address": "news@news.example.com", "name": "News"}}
+    assert resolver.header_read({"id": "x", "from": sender}) is None  # nothing to read
+    plain = resolver.header_read({"id": "x", "from": sender, "internetMessageHeaders": []})
+    assert plain is not None and (plain.bulk, plain.auto) == (False, False)
+    listed = resolver.header_read(
+        {"id": "x", "from": sender, "internetMessageHeaders": [LIST_UNSUBSCRIBE]}
+    )
+    assert listed is not None and (listed.bulk, listed.auto) == (True, False)
 
 
 # ── next ──────────────────────────────────────────────────────────────────

@@ -11,6 +11,7 @@ guards' job (``test_live_intent_tidy.py``).
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -28,6 +29,8 @@ JUNK = "junk-id"
 OUTBOX = "outbox-id"
 HEBREW_FOLDER = "rtl-id"
 HEBREW = "תיקייה 3"
+# Graph's words for a GET of an inbox rule that doesn't exist (live, 2026-12-13).
+RULE_READ_MISSING = "An internal server error occurred. The operation failed."
 
 
 def stamp(days_ago: float) -> str:
@@ -107,6 +110,16 @@ class TidyMailbox:
     rules: list[dict] = field(default_factory=list)
     rules_page: int = 50
     rules_endless: bool = False
+    # Every rules listing page from `rules_listing_from` (0 is the first) answers this
+    # (status, body) or (status, body, headers) instead, when set: a failure, or a 200
+    # that isn't a listing, on the first page or a later one.
+    rules_listing: tuple | None = None
+    rules_listing_from: int = 0
+    # The next this many rules listing requests answer 429 with `Retry-After: 0`.
+    rules_throttled: int = 0
+    # Called with the mailbox after each rule POST is answered (made or not): a listing
+    # that goes wrong only after the write, say.
+    after_rule_post: Callable[[TidyMailbox], None] | None = None
     # The next rule POST, or override write, answers this (status, body) instead; with
     # `rule_post_made` the rule is made first, as a 5xx that did happen would.
     rule_post: tuple[int, dict] | None = None
@@ -165,8 +178,13 @@ class TidyMailbox:
 
     # ── Inbox rules and Focused Inbox overrides (7b step 2) ─────────────
 
-    def _list_rules(self, seen: Seen, match) -> dict:
+    def _list_rules(self, seen: Seen, match):
+        if self.rules_throttled:
+            self.rules_throttled -= 1
+            return (*error(429, "ApplicationThrottled"), {"Retry-After": "0"})
         start = int(seen.params.get("$skiptoken") or 0)
+        if self.rules_listing is not None and start // self.rules_page >= self.rules_listing_from:
+            return self.rules_listing
         body: dict = {"value": [dict(r) for r in self.rules[start : start + self.rules_page]]}
         if self.rules_endless or start + self.rules_page < len(self.rules):
             body["@odata.nextLink"] = (
@@ -180,6 +198,12 @@ class TidyMailbox:
 
     def _post_rule(self, seen: Seen, match):
         self.writes.append(seen)
+        answer = self._make_rule(seen)
+        if self.after_rule_post is not None:
+            self.after_rule_post(self)
+        return answer
+
+    def _make_rule(self, seen: Seen):
         forced = None
         if self.rule_post is not None:
             forced, self.rule_post = self.rule_post, None
@@ -199,8 +223,13 @@ class TidyMailbox:
         return next((r for r in self.rules if r.get("id") == rule_id), None)
 
     def _get_rule(self, seen: Seen, match):
+        # Live, 2026-12-13: Graph answers a GET of a rule that doesn't exist (one deleted,
+        # or a made-up id) with 500 ErrorInternalServerError, never 404. Only the listing
+        # tells a rule that is gone.
         row = self.rule(match.group(1))
-        return dict(row) if row else error(404, "ErrorItemNotFound")
+        if row is None:
+            return error(500, "ErrorInternalServerError", RULE_READ_MISSING)
+        return dict(row)
 
     def _delete_rule(self, seen: Seen, match):
         self.writes.append(seen)

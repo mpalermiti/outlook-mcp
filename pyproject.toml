@@ -1,7 +1,7 @@
 [project]
 name = "outlook-graph-mcp"
-version = "1.36.2"
-description = "MCP server for personal Outlook.com, Hotmail and Live accounts: mail, calendar, contacts and To Do via Microsoft Graph, with write limits you set"
+version = "1.37.1"
+description = "Let your AI assistant work in a personal Outlook.com, Hotmail or Live account: mail, calendar, contacts and To Do through Microsoft Graph, within limits you set"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"

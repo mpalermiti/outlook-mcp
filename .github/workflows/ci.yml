@@ -198,7 +198,7 @@ jobs:
           # RELEASING.md §3's lockstep
           # list precisely so the weekly canary doesn't go permanently red the
           # moment a release publishes.
-          assert len(tools) == 91, f"expected 91 tools, got {len(tools)}"
+          assert len(tools) == 93, f"expected 93 tools, got {len(tools)}"
           print(f"OK: published package imports, {len(tools)} tools registered")
           PY
       - name: CLI entrypoint must be wired and runnable

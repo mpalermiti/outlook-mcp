@@ -648,6 +648,42 @@ async def test_find_lists_within_its_ceiling(real_graph_client, args):
         assert args["kind"] == "rule" and failure["reason"] == "not_supported", failure
 
 
+async def test_an_inbox_listing_marks_mailing_list_mail_and_only_that(real_graph_client):
+    """1.37.1 (the 12-12 eval's B023): a listing with no words marks mail that came
+    through a mailing list `bulk_sender`, read off the listed rows' own headers (P-F5),
+    and leaves the mark off the rest. The test account's Inbox holds the seeded
+    newsletters, which carry `List-Unsubscribe`, and mail that doesn't. Up to four
+    pages of 25, until both are seen. Counts only: nothing of a message is printed."""
+    marked = plain = 0
+    before = None
+    for _ in range(4):
+        env = await find_items(
+            real_graph_client,
+            kind="message",
+            folder="inbox",
+            before=before,
+            limit=25,
+            zone="UTC",
+            signed_in=None,
+            loaded_tools=frozenset(),
+        )
+        assert env["outcome"] == "answered" and env["graph_requests"] <= 30
+        for item in env["sections"][0]["items"]:
+            if "bulk_sender" in {w["code"] for w in item["warnings"]}:
+                marked += 1
+                # A mark comes only from headers that were read, never guessed.
+                assert item["from"]["sender_auth"]["result"] != "not_checked"
+            else:
+                plain += 1
+        before = env["understood"].get("next_before")
+        if (marked and plain) or before is None:
+            break
+    if not marked + plain:
+        pytest.skip("the Inbox is empty")
+    assert marked, f"no listed Inbox message was marked bulk_sender ({plain} listed)"
+    assert plain, f"every listed Inbox message was marked bulk_sender ({marked} listed)"
+
+
 # ── find, end to end, every kind ──────────────────────────────────────────
 
 

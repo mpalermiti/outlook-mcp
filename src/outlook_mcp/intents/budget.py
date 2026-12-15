@@ -45,8 +45,10 @@ CEILINGS = {
     # undo reads each item a receipt names once, in `$batch`es (a sub-response that
     # doesn't confirm its id family is read again alone), an event's calendar, the
     # well-known folders and each folder a message goes back to, walked to the top:
-    # 40 + 2 per reversal, at most 100 reversals. A call uses only its own share.
-    "outlook_undo": 240,
+    # 40 + 2 per reversal, at most 100 reversals. A rule tidy made is found in the inbox
+    # rules listing instead, read once, at most 10 pages (live, 2026-12-13: a GET of a
+    # missing rule answers 500): 10 more. A call uses only its own share.
+    "outlook_undo": 250,
     # The private tools. compose resolves every name before it writes, so that a
     # `choose` suggestion can carry the whole list: 40, against the contracts' 25,
     # leaves room for two or three names (a name is 6 to 18 requests after the sent

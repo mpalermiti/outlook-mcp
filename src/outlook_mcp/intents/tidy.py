@@ -1353,9 +1353,11 @@ async def _override_was(graph: IntentGraph, address: str) -> str | None:
 async def _rules_listable(graph: IntentGraph) -> None:
     """A rule plan reads the inbox rules' first page before it is stored: some personal
     mailboxes refuse every rules listing, and the plan could never be carried out there
-    (review of 9c575ca, B1). A 403 says why in ``RULE_LIST_DENIED``'s words."""
+    (review of 9c575ca, B1). A 403 says why in ``RULE_LIST_DENIED``'s words. Read
+    strictly (``inbox_rules.read_first_page``): a page that isn't a listing raises
+    ``RulesListingUnreadable`` and nothing is stored (review of 3eedbc1, N5)."""
     try:
-        await graph.get(inbox_rules.RULES, ids=False)
+        await inbox_rules.read_first_page(graph)
     except GraphAPIError as error:
         if error.status_code == 403:
             error.action = RULE_LIST_DENIED
