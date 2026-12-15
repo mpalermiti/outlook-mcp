@@ -20,6 +20,7 @@ import json
 import httpx
 import pytest
 
+from outlook_mcp import throttle
 from outlook_mcp.config import Config
 from outlook_mcp.errors import PermissionDeniedError, PlanRefusedError, ReadOnlyError
 from outlook_mcp.intents import (
@@ -669,6 +670,29 @@ async def test_undo_leaves_an_invitation_out(box, plan_store):
     assert "would_notify" in json.dumps(undone) and len(box.events) == 1
 
 
+@pytest.mark.parametrize("there", [(), ("kim@example.org",)], ids=["nobody-before", "a-meeting"])
+async def test_undo_never_puts_back_a_meeting_whose_people_are_gone(box, plan_store, there):
+    """Taken off by hand, so undoing the change emails nobody: the event is still not as
+    the change left it, and "as it was" would leave its people out."""
+    box.event(1, subject="Old", start=24 * 60, key="bk:9", attendees=there)
+    env = await plan(box, plan_store, key="bk:9", people=["sam@example.com"])
+    result = await carry(box, plan_store, env)
+    assert [op["op"] for op in result["receipt"]["ops"]] == ["updated"]
+    row = box.events["AAMkEvent001"]
+    row["attendees"], row["@odata.etag"] = [], box.etag()
+    undone = await plan_undo(
+        box.graph.graph_client(),
+        receipt=result["receipt"],
+        config=CONFIG,
+        signed_in=ACCOUNT,
+        loaded_tools=LOADED,
+        now=NOW,
+        plan_store=plan_store,
+    )
+    assert undone["plan_id"] is None and "changed_since" in json.dumps(undone)
+    assert "as it was" not in json.dumps(undone["plan"]) and row["subject"] == "Lunch"
+
+
 async def test_a_change_of_owner_refuses_before_the_write(box, plan_store):
     """Any change counts, a quieter one too: the summary says whose calendar it is."""
     env = await plan(box, plan_store, calendar="Kids", people=["sam@example.com"])
@@ -945,13 +969,17 @@ async def test_a_change_cut_short_is_reported_and_never_sent_again(box, plan_sto
 async def test_a_throttled_invitation_is_sent_again_only_after_the_429(
     box, plan_store, monkeypatch
 ):
-    async def no_wait(seconds):
-        return None
+    waited = []
 
-    monkeypatch.setattr("outlook_mcp.throttle.asyncio.sleep", no_wait)
+    async def no_wait(seconds):
+        waited.append(seconds)
+
+    # Its wait is a default argument, bound when the module loads.
+    monkeypatch.setitem(throttle.send_with_retry.__kwdefaults__, "sleep", no_wait)
     env = await plan(box, plan_store, people=["sam@example.com"])
     box.fail[("POST", "/me/events")] = reply(429)
     result = await carry(box, plan_store, env)
+    assert len(waited) == 1  # this wait, not the real one
     assert result["outcome"] == "carried_out" and len(box.posted) == 2
     assert len(box.events) == 1
 

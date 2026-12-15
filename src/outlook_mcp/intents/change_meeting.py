@@ -29,8 +29,14 @@ Sent Items, whatever was answered before) is only ever answered without telling 
 
 **What this version refuses,** because it can't say or do it faithfully: a cancelled or
 all-day event; one on a calendar that isn't the user's own; a new time for a whole
-series; and ending a series with edited or deleted occurrences, which Outlook restores
-when a series' range changes (measured live, ``calendar_write``).
+series; ending a series with edited or deleted occurrences, which Outlook restores when a
+series' range changes (measured live, ``calendar_write``); and adding or removing people
+on such a series, which nobody has measured.
+
+**Ending a series.** ``end_after`` is a date in the plan's zone, the one the summary shows
+times in. Graph reads a series' last date in the series' own zone, so the plan holds both:
+the person's (``last_day``), and the one that keeps exactly the same occurrences there
+(``recurrence_end``, ``_end_date``).
 
 **Carrying it out.** The event and its calendar are read again and held to §5.10's table;
 anything material that changed refuses the plan. Then one write: a PATCH with
@@ -41,7 +47,7 @@ outcome Graph didn't give is never sent again. The pieces (``read_live``, ``fact
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
@@ -95,6 +101,8 @@ SERIES_SELECT = f"{EVENT_SELECT},cancelledOccurrences,exceptionOccurrences"
 # How far past a series' new last date to look for an occurrence it would lose. Graph
 # takes a range of at most 1,825 days.
 LATER_DAYS = 1_800
+# How far from the last day an occurrence can fall on another date in another zone.
+NEAR = timedelta(days=2)
 PROPOSALS_OFF = "no_new_time_proposals"
 
 # What each answer reads as in Graph's `responseStatus`.
@@ -159,6 +167,14 @@ SERIES_TIME = (
 EDITED_OCCURRENCES = (
     "This series has {n} edited or deleted occurrence{s}, and Outlook puts every one back as it "
     "was when a series' last date changes. End it in Outlook, or cancel the whole series."
+)
+PEOPLE_AND_EDITS = (
+    "This series has {n} edited or deleted occurrence{s}, and whether Outlook keeps them when "
+    "the people on the series change isn't known. Add or remove people in Outlook."
+)
+SERIES_ZONE = (
+    "This series' own time zone can't be matched to yours, so this plan can't say which "
+    "occurrences would stay. End the series in Outlook."
 )
 OTHERS_ON_AN_OCCURRENCE = (
     "An edited occurrence of this series has people the rest doesn't, so this plan can't say "
@@ -401,6 +417,11 @@ def _edited(master: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return [row if isinstance(row, Mapping) else {} for row in edited]
 
 
+def _lost(master: Mapping[str, Any]) -> int:
+    """How many edited and deleted occurrences a series has."""
+    return len(_edited(master)) + len(master["cancelledOccurrences"])
+
+
 def _others_on_an_occurrence(master: Mapping[str, Any]) -> bool:
     """Whether an edited occurrence has an attendee the series doesn't, or one that can't
     be read: a change to the series could email someone the plan doesn't count."""
@@ -419,8 +440,8 @@ def _recurrence_end(row: Mapping[str, Any]) -> str | None:
 
 def _ending(master: Mapping[str, Any], last: str) -> dict:
     """The recurrence an ``end_series`` writes: the series' own pattern and first day, and
-    its new last date. ``recurrenceTimeZone`` is left out, as the classic update leaves
-    it: Graph takes the event's own."""
+    its new last date, in the series' zone. ``recurrenceTimeZone`` is left out, as the
+    classic update leaves it: Graph takes the event's own, and refuses any other."""
     recurrence = master.get("recurrence")
     pattern = recurrence.get("pattern") if isinstance(recurrence, Mapping) else None
     span = recurrence.get("range") if isinstance(recurrence, Mapping) else None
@@ -435,41 +456,81 @@ def _ending(master: Mapping[str, Any], last: str) -> dict:
     }
 
 
+def _series_zone(master: Mapping[str, Any]) -> ZoneInfo:
+    """The zone Graph reads a series' dates in; refused when this server doesn't know it."""
+    name = master.get("originalStartTimeZone")
+    # Graph's other name for UTC, which the resolver reads so too.
+    zone = events.zone_of("UTC" if name == "tzone://Microsoft/Utc" else name)
+    if zone is None:
+        raise ValueError(SERIES_ZONE)
+    return ZoneInfo(zone)
+
+
+def _starts(rows: Iterable[Mapping[str, Any]] | None) -> list[datetime]:
+    """When each occurrence starts; refused when one can't be read."""
+    whens = [private.when_from_graph(row.get("start")) for row in rows or []]
+    if any(when is None for when in whens):
+        raise ValueError("Graph returned part of the series without its time. Try again.")
+    return [shapes.check_utc(when["utc"]) for when in whens if when]
+
+
+def _day_after(last: date, zone: str) -> datetime:
+    """The midnight that ends ``last`` in the plan's zone: the first instant dropped."""
+    after = last + timedelta(days=1)
+    midnight = datetime(after.year, after.month, after.day, tzinfo=ZoneInfo(zone))
+    return midnight.astimezone(timezone.utc)
+
+
+def _end_date(master: Mapping[str, Any], cut: datetime) -> date:
+    """The last date, in the series' own zone, that keeps the occurrences starting before
+    ``cut`` and no other. A series starts at one time of day in that zone, so only the day
+    ``cut`` falls on there is in doubt."""
+    own = _series_zone(master)
+    (first,) = _starts([master])
+    day = cut.astimezone(own).date()
+    starts = datetime.combine(day, first.astimezone(own).time(), tzinfo=own)
+    return day if starts < cut else day - timedelta(days=1)
+
+
 async def _loses_something(
     graph: IntentGraph, master: Mapping[str, Any], last: date, zone: str, now: datetime
-) -> bool:
-    """Whether the series has an occurrence after ``last``, which ending it there drops.
-    One that has none left on or before it is refused: that is a cancellation."""
-    tz = ZoneInfo(events.zone_of(master.get("originalStartTimeZone")) or zone)
-    after = last + timedelta(days=1)
-    cut = datetime(after.year, after.month, after.day, tzinfo=tz).astimezone(timezone.utc)
+) -> tuple[date, bool]:
+    """The last date to write for a series that ends after ``last``, a day in the plan's
+    ``zone``, and whether an occurrence after it is dropped. One that has none left on or
+    before ``last`` is refused: that is a cancellation. So is one whose occurrences near
+    that day the written date would split any other way than ``last`` does."""
+    cut = _day_after(last, zone)
+    end = _end_date(master, cut)
     path = f"{event_path(master['id'])}/instances"
 
-    def between(first: datetime, until: datetime) -> tuple[str, dict]:
+    def between(first: datetime, until: datetime, top: int = 5) -> tuple[str, dict]:
         span = {
             "startDateTime": shapes.when_at(first, "UTC")["utc"],
             "endDateTime": shapes.when_at(until, "UTC")["utc"],
         }
-        return path, {**span, "$select": "id,start,end", "$top": 5}
+        return path, {**span, "$select": "id,start,end", "$top": top}
 
-    left = later = False
-    if now < cut:
-        before, beyond = await graph.get_many(
-            [between(now, cut), between(cut, cut + timedelta(days=LATER_DAYS))]
-        )
-        for reply in (before, beyond):
-            if isinstance(reply, GraphAPIError):
-                raise reply
-        left = bool(before.get("value"))
-        # An occurrence that runs past midnight is in both: only its start counts.
-        starts = [private.when_from_graph(row.get("start")) for row in beyond.get("value") or []]
-        later = any(when and shapes.check_utc(when["utc"]) >= cut for when in starts)
-    if not left:
+    replies = await graph.get_many(
+        [
+            between(now, cut),
+            between(cut, cut + timedelta(days=LATER_DAYS)),
+            between(cut - NEAR, cut + NEAR, top=20),
+        ]
+    )
+    for reply in replies:
+        if isinstance(reply, GraphAPIError):
+            raise reply
+    before, beyond, near = (_starts(reply.get("value")) for reply in replies)
+    # An occurrence that runs past midnight is on both sides: only its start counts.
+    if not any(start < cut for start in before):
         raise ValueError(
             f"This series has no occurrence left by {last.isoformat()}: cancel it "
             "(do: cancel, scope: series), or pass a later end_after."
         )
-    return later
+    own = _series_zone(master)
+    if any((start.astimezone(own).date() <= end) is not (start < cut) for start in near):
+        raise ValueError(SERIES_ZONE)
+    return end, any(start >= cut for start in beyond)
 
 
 async def _written_to(lookup: Lookup, organizer: str) -> bool:
@@ -627,8 +688,9 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
         lines.append(events.shown_line("Where", after["agent_wrote"]["location"], colon=True))
     lines += _people_lines(item)
     if item["action"] == "end_series":
-        last = date.fromisoformat(after["recurrence_end"])
-        # Never "the last one is on": the date may be a day the series skips.
+        last = date.fromisoformat(after["last_day"])
+        # A date in the zone the lines above name. Never "the last one is on": it may be
+        # a day the series skips.
         lines.append(f"No occurrence after {last:%a} {last.day} {last:%b %Y}")
     elif item["scope"] == SERIES:
         lines.append("Every occurrence of the series")
@@ -716,8 +778,13 @@ def check(plan: Mapping[str, Any]) -> None:
     if action == "update":
         _check_update(item, plan["zone"], plan["account"])
     else:
-        wanted_after = {"recurrence_end"} if action == "end_series" else set()
+        wanted_after = {"recurrence_end", "last_day"} if action == "end_series" else set()
         _must(set(item["after"]) == wanted_after, "only an update changes the event's fields")
+        if action == "end_series":
+            end, last = (
+                date.fromisoformat(item["after"][k]) for k in ("recurrence_end", "last_day")
+            )
+            _must(abs(end - last) <= timedelta(days=1), "its last date is the person's day")
         _must(
             not (item["attendees_added"] or item["attendees_removed"])
             and item["agent_wrote"]["title"] is None,
@@ -803,10 +870,13 @@ def _people(
 
 def _was(item: Mapping[str, Any], row: Mapping[str, Any]) -> dict:
     """What an update's receipt keeps (§6.2.1): the fields it changes as they are now, the
-    times in the event's own zone. Empty when only people change: undo never puts
-    people back."""
+    times in the event's own zone. Empty when only people change, or when anyone is
+    removed: undo never puts people back, and with the last one gone it would put back the
+    rest and call the event "as it was"."""
     was: dict[str, Any] = {}
     text: dict[str, str] = {}
+    if item["attendees_removed"]:
+        return was
     if "start" in item["after"]:
         was["start"] = events.when_of(row.get("start"), row.get("originalStartTimeZone"))
         was["end"] = events.when_of(row.get("end"), row.get("originalEndTimeZone"))
@@ -982,7 +1052,9 @@ async def _build(
     _refuse_wrong_scope(asked, given)
     row = given
     if asked.scope == SERIES:
-        master_id = given["id"] if given.get("type") == "seriesMaster" else given["seriesMasterId"]
+        master_id = (
+            given["id"] if given.get("type") == "seriesMaster" else given.get("seriesMasterId")
+        )
         if not isinstance(master_id, str):
             raise ValueError("Graph returned this occurrence without its series. Try again.")
         row = await _read(graph, master_id, _select(asked.scope, asked.do in ORGANIZER_DO))
@@ -1098,14 +1170,14 @@ async def _end_series(
     now: datetime,
 ) -> Made:
     assert asked.end_after is not None  # `_ask` requires it
-    if lost := len(_edited(row)) + len(row["cancelledOccurrences"]):
+    if lost := _lost(row):
         raise ValueError(EDITED_OCCURRENCES.format(n=lost, s="" if lost == 1 else "s"))
-    last = asked.end_after.isoformat()
-    _ending(row, last)  # a series whose pattern can't be read is refused here
-    item["after"] = {"recurrence_end": last}
+    _ending(row, asked.end_after.isoformat())  # an unreadable pattern is refused here
+    end, loses = await _loses_something(graph, row, asked.end_after, zone, now)
+    item["after"] = {"recurrence_end": end.isoformat(), "last_day": asked.end_after.isoformat()}
     if was := _recurrence_end(row):
         item["before"] = {"recurrence_end": was}
-    if not await _loses_something(graph, row, asked.end_after, zone, now):
+    if not loses:
         return Made(item, [], {}, "The series has no occurrence after that date: it ends by then.")
     return Made(item, [], {})
 
@@ -1140,6 +1212,8 @@ async def _update(
     """The organizer's change: only what really changes goes in the plan."""
     event, after = item["event"], item["after"]
     add, remove, said = _people(asked, event, account)
+    if asked.scope == SERIES and (add or remove) and (lost := _lost(row)):
+        raise ValueError(PEOPLE_AND_EDITS.format(n=lost, s="" if lost == 1 else "s"))
     if asked.title is not None:
         own = cleaned(row.get("subject"))
         if asked.title and asked.title != own:
@@ -1280,8 +1354,9 @@ def _also_changed(item: Mapping[str, Any], live: Live, classified: Mapping[str, 
             what.append("the organizer turned proposals off")
     if item["scope"] == SERIES and item["role"] == "organizer":
         try:
-            edited = _edited(body)
-            if item["action"] == "end_series" and (edited or body["cancelledOccurrences"]):
+            lost = _lost(body)
+            people = item["attendees_added"] or item["attendees_removed"]
+            if lost and (item["action"] == "end_series" or people):
                 what.append("an occurrence was edited or deleted")
             elif _others_on_an_occurrence(body):
                 what.append("an occurrence has other people on it now")
@@ -1306,7 +1381,9 @@ def settle(claim: Claim, index: int, item: Mapping[str, Any], live: Live) -> dic
         _ROWS[action],
         event,
         classified,
-        after=item["after"] if action == "end_series" else None,
+        after={"recurrence_end": item["after"]["recurrence_end"]}
+        if action == "end_series"
+        else None,
         response=_RESPONSE.get(action),
     )
     if verdict.status == "gone":

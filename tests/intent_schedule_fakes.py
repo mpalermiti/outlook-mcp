@@ -19,7 +19,9 @@ import itertools
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
+from outlook_mcp.intents.schedule import zone_of
 from tests.intent_fakes import FakeGraph, error, kql_matches, page
 from tests.intent_tidy_fakes import ACCOUNT, NOW, TidyMailbox
 
@@ -640,6 +642,7 @@ class MeetingBox(OutlookComBox):
         return page([row for row in found["value"] if row["type"] != "seriesMaster"])
 
     def _instances(self, seen, match):
+        """With what only touches the window too, as ``_view``."""
         if failed := self._failing(seen):
             return failed
         start, end = (_parse(seen.params[k]) for k in ("startDateTime", "endDateTime"))
@@ -647,8 +650,8 @@ class MeetingBox(OutlookComBox):
             e
             for e in self.events.values()
             if e["seriesMasterId"] == match.group(1)
-            and _parse(e["start"]["dateTime"]) < end
-            and _parse(e["end"]["dateTime"]) > start
+            and _parse(e["start"]["dateTime"]) <= end
+            and _parse(e["end"]["dateTime"]) >= start
         ]
         rows.sort(key=lambda e: e["start"]["dateTime"])
         top = int(seen.params.get("$top") or 10)
@@ -668,6 +671,16 @@ class MeetingBox(OutlookComBox):
                     old = was.get(attendee["emailAddress"]["address"], {})
                     attendee.setdefault("status", old.get("status", {"response": "none"}))
                 self._tell(before | self._people(row))
+                if "recurrence" in seen.body:
+                    self._end(row)
+
+    def _end(self, master: dict) -> None:
+        """Drop the occurrences after a series' last date, a date in its own zone."""
+        zone = ZoneInfo(zone_of(master["originalStartTimeZone"]))
+        last = master["recurrence"]["range"]["endDate"]
+        for row in [e for e in self.events.values() if e["seriesMasterId"] == master["id"]]:
+            if _parse(row["start"]["dateTime"]).astimezone(zone).date().isoformat() > last:
+                del self.events[row["id"]]
 
     def _cancel_event(self, seen, match):
         self.writes.append(seen)

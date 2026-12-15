@@ -22,6 +22,8 @@ import asyncio
 import copy
 import itertools
 import json
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -34,7 +36,7 @@ from outlook_mcp.intents.ids import IdFamily
 from outlook_mcp.intents.says import PROMPT_WIDTH, SAYS_MAX_LINES, display_width
 from outlook_mcp.intents.undo import plan_undo
 from outlook_mcp.permissions import CATEGORY_CALENDAR_WRITE, CATEGORY_MAIL_SEND
-from tests.intent_fakes import error, letter
+from tests.intent_fakes import error, letter, page
 from tests.intent_schedule_fakes import HOST, KIDS, PRIMARY, SHARED, MeetingBox, utc
 from tests.intent_tidy_fakes import ACCOUNT, NOW, ZONE
 
@@ -392,7 +394,7 @@ async def test_the_carry_out_is_that_one_write(box, plan_store, case):
     done = await carry(box, plan_store, env)
     assert result_of(done)["status"] == "done" and result_of(done)["code"] is None
     assert sent_writes(box) == [write]
-    # Whoever the fake says it emailed was in the count: never one too few.
+    # Whoever the fake emails was counted. What Outlook does is the live test's to show.
     assert frozenset().union(*box.told) <= set(notify)
     assert bool(box.told) is bool(notify)
 
@@ -495,6 +497,14 @@ async def test_with_nobody_on_it_there_is_no_one_new_to_count(box, plan_store):
     env = await plan(box, plan_store, "update", title="Supper")
     assert "new_to_you" not in env["understood"]
     assert not [s for s in box.graph.operations if s.path == SENT]
+
+
+async def test_someone_removed_is_found_whatever_the_case(box, plan_store):
+    box.event(1, attendees=("Sam@Example.com", "kim@example.org"))
+    env = await plan(box, plan_store, "update", remove=["sam@example.com"])
+    await carry(box, plan_store, env)
+    ((_, _, body),) = sent_writes(box)
+    assert [a["emailAddress"]["address"] for a in body["attendees"]] == ["kim@example.org"]
 
 
 async def test_removing_everyone_still_emails_them(box, plan_store):
@@ -1118,26 +1128,92 @@ async def test_a_series_read_without_its_edits_is_refused(box, plan_store):
 
 
 @pytest.mark.parametrize(
-    "broken",
+    ("broken", "says"),
     [
-        lambda box: box.events[ONE].update(recurrence=None),
-        lambda box: box.events[ONE].update(recurrence={"pattern": {}}),
-        lambda box: box.events[OCC].update(seriesMasterId=None),
-        lambda box: box.events[ONE].update(type="singleInstance"),
-        lambda box: box.fail.update({("GET", f"{EVENT}/instances"): reply(500)}),
+        (lambda box: box.events[ONE].update(recurrence=None), "without its pattern"),
+        (lambda box: box.events[ONE].update(recurrence={"pattern": {}}), "without its pattern"),
+        (lambda box: box.events[OCC].update(seriesMasterId=None), "without its series"),
+        (lambda box: box.events[OCC].pop("seriesMasterId"), "without its series"),
+        (lambda box: box.events[ONE].update(type="singleInstance"), "other than the series"),
+        (lambda box: box.fail.update({("GET", f"{EVENT}/instances"): reply(500)}), "lost"),
+        (
+            lambda box: box.graph.on(f"{EVENT}/instances", lambda s, m: page([{"id": "x"}])),
+            "without its time",
+        ),
     ],
-    ids=["no-pattern", "half-a-pattern", "no-master", "not-a-series", "no-instances"],
+    ids=[
+        "no-pattern",
+        "half-a-pattern",
+        "no-master",
+        "no-master-key",
+        "not-a-series",
+        "no-instances",
+        "an-occurrence-without-a-start",
+    ],
 )
-async def test_a_series_that_cannot_be_read_whole_is_not_ended(box, plan_store, broken):
+async def test_a_series_that_cannot_be_read_whole_is_not_ended(box, plan_store, broken, says):
     from outlook_mcp.errors import GraphAPIError
 
     make(box, "series")
     broken(box)
-    with pytest.raises((ValueError, GraphAPIError)):
+    with pytest.raises((ValueError, GraphAPIError), match=says):
         await plan(
             box, plan_store, "end_series", meeting=OCC, scope="series", end_after="2026-12-11"
         )
     assert len(plan_store._entries) == 0
+
+
+@pytest.mark.parametrize(
+    ("change", "says"),
+    [
+        ({"isCancelled": True}, "was cancelled"),
+        ({"isAllDay": True}, "lasts all day"),
+        ({"isOrganizer": False}, "organizes this meeting"),
+    ],
+    ids=["cancelled", "all-day", "someone-elses"],
+)
+async def test_the_series_itself_is_checked_when_an_occurrence_names_it(
+    box, plan_store, change, says
+):
+    """The occurrence read fine: what the plan would change is its series."""
+    make(box, "series")
+    box.events[ONE].update(change)
+    with pytest.raises(ValueError, match=says):
+        await plan(box, plan_store, "cancel", meeting=OCC, scope="series")
+
+
+EDITS = {
+    "edited": {"exceptionOccurrences": [{"id": "x", "attendees": []}]},
+    "deleted": {"cancelledOccurrences": ["OID.x.2026-12-10"]},
+}
+
+
+@pytest.mark.parametrize("edits", EDITS)
+@pytest.mark.parametrize("who", [{"add": ["pat@example.com"]}, {"remove": [PEOPLE[0]]}])
+async def test_people_stay_as_they_are_on_a_series_with_edits(box, plan_store, who, edits):
+    """Unmeasured: Outlook could put the edited and deleted occurrences back. Its title
+    and place keep them (measured live), so those can change."""
+    make(box, "series")
+    box.events[ONE].update(copy.deepcopy(EDITS[edits]))
+    with pytest.raises(ValueError, match="1 edited or deleted occurrence, and whether"):
+        await plan(box, plan_store, "update", scope="series", **who)
+    for call in ({"title": "Supper"}, {"place": "Cafe"}):
+        assert (await plan(box, plan_store, "update", scope="series", **call))["plan_id"]
+
+
+@pytest.mark.parametrize("edits", EDITS)
+async def test_an_occurrence_edited_since_refuses_new_people_and_not_a_place(
+    box, plan_store, edits
+):
+    make(box, "series")
+    asked = {"scope": "series", "add": ["pat@example.com"]}
+    people = await plan(box, plan_store, "update", **asked)
+    place = await plan(box, plan_store, "update", scope="series", place="Cafe")
+    box.events[ONE].update(copy.deepcopy(EDITS[edits]))
+    with pytest.raises(PlanRefusedError, match="edited or deleted"):
+        await carry(box, plan_store, people)
+    assert writes(box) == []
+    assert result_of(await carry(box, plan_store, place))["status"] == "done"
 
 
 @pytest.mark.parametrize("call", [{"do": "cancel"}, {"do": "update", "title": "Supper"}])
@@ -1185,23 +1261,126 @@ async def test_a_series_with_an_end_date_is_ended_earlier(box, plan_store):
     }
 
 
-async def test_ending_before_the_next_occurrence_is_a_cancellation(box, plan_store):
-    box.series(1, first=3 * 24 * 60, attendees=PEOPLE)
-    with pytest.raises(ValueError, match="no occurrence left by 2026-12-04"):
-        await plan(box, plan_store, "end_series", end_after="2026-12-04")
+@pytest.mark.parametrize(
+    ("first", "day"),
+    [(3 * 24 * 60, "2026-12-04"), (15 * 60, "2026-12-03")],
+    ids=["days-later", "as-the-day-ends"],
+)
+async def test_ending_before_the_next_occurrence_is_a_cancellation(box, plan_store, first, day):
+    """One that starts at midnight, as the last day ends, is after it."""
+    box.series(1, first=first, attendees=PEOPLE)
+    with pytest.raises(ValueError, match=f"no occurrence left by {day}"):
+        await plan(box, plan_store, "end_series", end_after=day)
 
 
-async def test_the_last_date_is_a_day_in_the_series_own_zone(box, plan_store):
-    """An occurrence late on the last day, in the zone the series keeps, stays."""
-    box.series(1, first=14 * 60, minutes=30, attendees=PEOPLE)  # 23:00 on 3 Dec, Pacific
-    env = await plan(box, plan_store, "end_series", end_after="2026-12-03")
-    assert env["outcome"] == "planned"
-    spans = [
-        (s.params["startDateTime"], s.params["endDateTime"])
-        for s in box.graph.operations
-        if s.path.endswith("/instances")
-    ]
-    assert spans[0][1] == spans[1][0] == "2026-12-04T08:00:00Z"
+async def test_an_occurrence_that_runs_past_midnight_is_on_the_day_it_starts(box, plan_store):
+    """The last one starts at 23:30 and ends the next day: ending on its day drops none."""
+    box.series(1, count=2, first=14 * 60 + 30, attendees=PEOPLE)
+    env = await plan(box, plan_store, "end_series", end_after="2026-12-10")
+    assert env["outcome"] == "nothing_to_do"
+
+
+# The plan's zone, the series' own, when its first occurrence starts (minutes from now,
+# 17:00 UTC on 3 December), and the date that keeps the same occurrences there.
+TWO_ZONES = {
+    # Thursdays 15:00 in Los Angeles, which is Friday in Tokyo.
+    "a day ahead": ("America/Los_Angeles", "Tokyo Standard Time", 6 * 60, "2026-12-11"),
+    # Thursdays 17:00 Pacific, which the summary shows as Friday 01:00 UTC.
+    "a day behind": ("UTC", "Pacific Standard Time", 8 * 60, "2026-12-09"),
+    "the same day": ("America/Los_Angeles", "Eastern Standard Time", 120, "2026-12-10"),
+    "one zone": ("America/Los_Angeles", "Pacific Standard Time", 14 * 60, "2026-12-10"),
+}
+
+
+@pytest.mark.parametrize("case", TWO_ZONES)
+async def test_a_series_keeps_the_occurrences_up_to_the_last_day_the_person_reads(
+    box, plan_store, case
+):
+    """``end_after`` is a date in the zone the summary shows. Graph reads the date it is
+    sent in the series' own zone, as the fake does here: what stays is what was said."""
+    mine, its, first, written = TWO_ZONES[case]
+    config = Config(timezone=mine)
+    box.series(1, subject="Dinner", first=first, attendees=PEOPLE)
+    for row in box.events.values():
+        row["originalStartTimeZone"] = row["originalEndTimeZone"] = its
+
+    def days() -> list[str]:
+        starts = [r["start"]["dateTime"] for r in box.events.values() if r["seriesMasterId"]]
+        zone = ZoneInfo(mine)
+        return [
+            str(datetime.fromisoformat(f"{s[:19]}+00:00").astimezone(zone).date()) for s in starts
+        ]
+
+    wanted = [day for day in days() if day <= "2026-12-10"]
+    assert 0 < len(wanted) < len(days())
+    env = await plan(box, plan_store, "end_series", config=config, end_after="2026-12-10")
+    assert the_item(env)["after"] == {"recurrence_end": written, "last_day": "2026-12-10"}
+    says = env["plan"]["says"]
+    assert says[-1] == "No occurrence after Thu 10 Dec 2026" and mine in says[-2]
+    await carry(box, plan_store, env, config=config)
+    ((_, _, body),) = sent_writes(box)
+    assert body["recurrence"]["range"]["endDate"] == written
+    assert days() == wanted
+
+
+def test_the_date_written_splits_a_series_where_the_persons_day_does():
+    """Every pair of zones, hour of the day and last day, across both clock changes."""
+    zones = {
+        "Pacific/Kiritimati": "Line Islands Standard Time",
+        "Pacific/Pago_Pago": "UTC-11",
+        "America/Los_Angeles": "Pacific Standard Time",
+        "Europe/London": "GMT Standard Time",
+        "Asia/Kolkata": "India Standard Time",
+        "Asia/Tokyo": "Tokyo Standard Time",
+    }
+    tried = 0
+    for (own, name), hour in itertools.product(zones.items(), (0, 1, 7, 12, 16, 23)):
+        for opening in (date(2026, 10, 22), date(2027, 3, 11)):
+            series = [
+                datetime.combine(opening + timedelta(days=n), time(hour, 30), ZoneInfo(own))
+                for n in range(22)
+            ]
+            start = series[0].astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+            master = {
+                "originalStartTimeZone": name,
+                "start": {"dateTime": start, "timeZone": "UTC"},
+            }
+            for mine, n in itertools.product(zones, range(3, 18)):
+                last = opening + timedelta(days=n)
+                end = change_meeting._end_date(master, change_meeting._day_after(last, mine))
+                stays = [s for s in series if s.date() <= end]
+                assert stays == [s for s in series if s.astimezone(ZoneInfo(mine)).date() <= last]
+                tried += 1
+    assert tried == 6 * 6 * 2 * 6 * 15
+
+
+@pytest.mark.parametrize("name", ["UTC", "tzone://Microsoft/Utc"])
+async def test_a_series_in_utc_is_ended_by_either_of_its_names(box, plan_store, name):
+    box.series(1, first=8 * 60, attendees=PEOPLE)  # Thursdays 17:00 Pacific, Friday in UTC
+    box.events[ONE]["originalStartTimeZone"] = name
+    env = await plan(box, plan_store, "end_series", end_after="2026-12-10")
+    assert the_item(env)["after"] == {"recurrence_end": "2026-12-11", "last_day": "2026-12-10"}
+
+
+async def test_a_series_whose_zone_cannot_be_told_is_not_ended(box, plan_store):
+    make(box, "series")
+    for unknown in ("tzone://Microsoft/Custom", None, ""):
+        box.events[ONE]["originalStartTimeZone"] = unknown
+        with pytest.raises(ValueError, match="own time zone can't be matched"):
+            await plan(box, plan_store, "end_series", end_after="2026-12-10")
+
+
+async def test_occurrences_no_date_can_split_as_the_person_asked_are_refused(box, plan_store):
+    """One an hour after the last day ends, and on a date the series' zone would keep:
+    nothing written could drop it."""
+    _, its, first, _ = TWO_ZONES["a day ahead"]
+    box.series(1, first=first, attendees=PEOPLE)
+    box.events[ONE]["originalStartTimeZone"] = its
+    box.event(40, kind="occurrence", start=(7 * 24 + 16) * 60, attendees=PEOPLE)
+    box.events["AAMkEvent040"]["seriesMasterId"] = ONE
+    with pytest.raises(ValueError, match="which occurrences would stay"):
+        await plan(box, plan_store, "end_series", end_after="2026-12-10")
+    assert len(plan_store._entries) == 0
 
 
 # ── The line budget (§18) ─────────────────────────────────────────────────
@@ -1463,7 +1642,9 @@ ROW_OF = {
 @pytest.mark.parametrize("case", CASES)
 async def test_material_changes_per_row(box, plan_store, case, change):
     """Each row of §5.10's table, and stricter: a new name, host, role, kind or calendar
-    refuses too. Nothing but a plain re-save goes ahead, and never for a PATCH."""
+    refuses too. Nothing but a plain re-save goes ahead, and never for a PATCH: there the
+    etag alone refuses, and ``test_a_patch_refuses_each_change_whatever_the_etag_says``
+    holds the checks beside it."""
     kind, call, *_ = CASES[case]
     make(box, kind)
     env = await plan(box, plan_store, **call)
@@ -1482,6 +1663,36 @@ async def test_material_changes_per_row(box, plan_store, case, change):
             assert "nothing was sent" in result_of(done)["message"]
     assert len(writes(box)) == (wanted == GO)
     assert bool(box.told) is (wanted == GO and bool(CASES[case][3]))
+
+
+@pytest.mark.parametrize(
+    ("change", "says"),
+    [
+        ("cancelled", "it was cancelled"),
+        ("renamed", "it was renamed"),
+        ("attendee_added", "the attendees changed"),
+        ("all_day", "it lasts all day now"),
+        ("role", "who organizes it changed"),
+        ("other_calendar", "the calendar is someone else's now"),
+        ("kind", "it repeats differently now"),
+    ],
+)
+@pytest.mark.parametrize("case", [c for c in CASES if ROW_OF[c] == "patch"])
+async def test_a_patch_refuses_each_change_whatever_the_etag_says(
+    box, plan_store, case, change, says
+):
+    """Only the etag tells a new time or organizer (``moved``, ``longer``, ``new_host``)."""
+    kind, call, *_ = CASES[case]
+    make(box, kind)
+    env = await plan(box, plan_store, **call)
+    row = box.events[the_item(env)["event"]["id"]]
+    etag = row["@odata.etag"]
+    CHANGES[change](box, row)
+    row["@odata.etag"] = etag
+    with pytest.raises(PlanRefusedError) as refused:
+        await carry(box, plan_store, env)
+    assert says in str(refused.value) and "it was edited" not in str(refused.value)
+    assert writes(box) == []
 
 
 @pytest.mark.parametrize("case", [c for c in CASES if CASES[c][0].startswith("invited")])
@@ -1719,6 +1930,15 @@ async def test_a_write_whose_outcome_is_unknown_is_never_sent_again(box, plan_st
     assert len(box.told) == (1 if notify else 0)
 
 
+async def test_a_conflict_on_a_delete_says_it_was_not_made(box, plan_store):
+    """Unlike a POST's: the plan can be carried out again."""
+    make(box, "own")
+    env = await plan(box, plan_store, "cancel")
+    box.fail[("DELETE", EVENT)] = reply(409)
+    assert result_of(await carry(box, plan_store, env))["status"] == "failed"
+    assert result_of(await carry(box, plan_store, env))["status"] == "done"
+
+
 @pytest.mark.parametrize("case", CASES)
 async def test_a_write_graph_refused_may_be_tried_again(box, plan_store, case):
     kind, call, _, notify, (method, path, _) = CASES[case]
@@ -1821,6 +2041,43 @@ async def test_undo_leaves_an_emailed_change_out(box, plan_store):
     assert "would_notify" in json.dumps(back) and box.events[ONE]["subject"] == "Supper"
 
 
+@pytest.mark.parametrize("gone", [PEOPLE, PEOPLE[:1]], ids=["everyone", "one"])
+async def test_a_change_that_removes_anyone_is_never_offered_back(box, plan_store, gone):
+    """With nobody left on it undo would email no one, put the title back and call the
+    event "as it was", without the people it had."""
+    make(box, "meeting")
+    call = {"title": "Supper", "place": "Cafe", "remove": list(gone), **MOVE}
+    done = await carry(box, plan_store, await plan(box, plan_store, "update", **call))
+    assert done["receipt"]["cannot_undo"] == [{"what": RECEIVED, "ref": ONE}]
+    assert receipts.expand(receipts.validate_receipt(done["receipt"], account=ACCOUNT)) == []
+    back = await undo(box, plan_store, done)
+    assert back["plan_id"] is None and back["outcome"] == "nothing_to_do"
+    assert "as it was" not in json.dumps(back) and box.events[ONE]["subject"] == "Supper"
+
+
+@pytest.mark.parametrize("resaved", [False, True])
+@pytest.mark.parametrize(
+    ("kind", "call"),
+    [("own", {"add": list(PEOPLE)}), ("meeting", {}), ("meeting", {"add": ["pat@example.com"]})],
+    ids=["added-to-nobody", "people-kept", "people-kept-and-added"],
+)
+async def test_an_emailed_change_whose_people_are_gone_since_is_not_put_back(
+    box, plan_store, kind, call, resaved
+):
+    """Taken off by hand, so undoing emails nobody: the event is still not as the change
+    left it, nor as it was."""
+    make(box, kind)
+    env = await plan(box, plan_store, "update", title="Supper", **call)
+    done = await carry(box, plan_store, env)
+    box.events[ONE]["attendees"] = []
+    box.events[ONE]["@odata.etag"] = box.etag()
+    if resaved:
+        box.resave(ONE)
+    back = await undo(box, plan_store, done)
+    assert back["plan_id"] is None and "changed_since" in json.dumps(back)
+    assert box.events[ONE]["subject"] == "Supper"
+
+
 async def test_a_change_of_people_alone_leaves_nothing_to_put_back(box, plan_store):
     make(box, "meeting")
     env = await plan(box, plan_store, "update", add=["pat@example.com"])
@@ -1903,6 +2160,12 @@ TAMPERS = {
         lambda i: (i["after"].clear(), i["agent_wrote"].update(title=None)),
         "changes something",
     ),
+    "another last day": (
+        "end_series",
+        lambda i: i["after"].update(last_day="2026-12-18"),
+        "the person's day",
+    ),
+    "no last day": ("end_series", lambda i: i["after"].pop("last_day"), "only an update changes"),
     "proposals off on an accept": (
         "accept",
         lambda i: i.update(warnings=["no_new_time_proposals"]),
