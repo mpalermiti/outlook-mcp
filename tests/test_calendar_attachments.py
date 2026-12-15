@@ -5,11 +5,10 @@ import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from msgraph.generated.models.calendar import Calendar
-from msgraph.generated.models.email_address import EmailAddress
 
 from outlook_mcp.config import Config
 from outlook_mcp.errors import PermissionDeniedError, ReadOnlyError
+from outlook_mcp.tools import calendar_write
 from outlook_mcp.tools.calendar_attachments import attach_to_event, remove_event_attachment
 from outlook_mcp.tools.calendar_read import get_event
 
@@ -20,19 +19,21 @@ def _cfg(tmp_path, **kwargs):
     return Config(client_id="test", attachments_dir=str(tmp_path), **kwargs)
 
 
+@pytest.fixture(autouse=True)
+def calendar_lookup(monkeypatch):
+    """Under a policy without `mail_send` the tool asks whose calendar the event is on: here
+    the user's own. Someone else's calendar is covered in
+    `test_writes_into_shared_calendars_and_lists`."""
+    lookup = AsyncMock(return_value=False)
+    monkeypatch.setattr(calendar_write, "event_calendar_belongs_to_someone_else", lookup)
+    return lookup
+
+
 def _client(event=None):
     """A client whose `/me/events/{id}` answers ``event`` and accepts attachments."""
     client = MagicMock()
     builder = client.me.events.by_event_id.return_value
     builder.get = AsyncMock(return_value=event if event is not None else MagicMock(attendees=[]))
-    # Under a policy without `mail_send` the tool asks which calendar the event
-    # is on: here the default one, the user's own. Someone else's calendar is
-    # covered in `test_writes_into_shared_calendars_and_lists`.
-    builder.calendar.get = AsyncMock(
-        return_value=Calendar(
-            id="AAMkDEF=", is_default_calendar=True, owner=EmailAddress(address="me@outlook.com")
-        )
-    )
     builder.attachments.post = AsyncMock(return_value=MagicMock(id="ATT1="))
     builder.attachments.create_upload_session.post = AsyncMock(
         return_value=MagicMock(upload_url="https://outlook.office.com/upload/session")
@@ -242,7 +243,7 @@ class TestAttachingToAMeetingNeedsMailSend:
 
         assert result["status"] == "attached"
 
-    async def test_it_passes_once_mail_send_is_allowed(self, tmp_path):
+    async def test_it_passes_once_mail_send_is_allowed(self, tmp_path, calendar_lookup):
         (tmp_path / "x.txt").write_bytes(b"x")
         client, builder = _client(_meeting())
 
@@ -254,19 +255,19 @@ class TestAttachingToAMeetingNeedsMailSend:
         )
 
         builder.get.assert_not_called()
-        builder.calendar.get.assert_not_called()
+        calendar_lookup.assert_not_called()
         builder.attachments.post.assert_called_once()
 
-    async def test_an_unrestricted_server_pays_no_extra_read(self, tmp_path):
+    async def test_an_unrestricted_server_pays_no_extra_read(self, tmp_path, calendar_lookup):
         (tmp_path / "x.txt").write_bytes(b"x")
         client, builder = _client(_meeting())
 
         await attach_to_event(client, "AAMkEVT=", ["x.txt"], config=_cfg(tmp_path))
 
         builder.get.assert_not_called()
-        builder.calendar.get.assert_not_called()
+        calendar_lookup.assert_not_called()
 
-    async def test_the_paths_are_checked_before_the_read(self, tmp_path):
+    async def test_the_paths_are_checked_before_the_read(self, tmp_path, calendar_lookup):
         client, builder = _client(_meeting())
 
         with pytest.raises(ValueError):
@@ -278,7 +279,7 @@ class TestAttachingToAMeetingNeedsMailSend:
             )
 
         builder.get.assert_not_called()
-        builder.calendar.get.assert_not_called()
+        calendar_lookup.assert_not_called()
 
 
 class TestRemoveEventAttachment:

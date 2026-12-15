@@ -18,9 +18,10 @@ alone.
 
 from __future__ import annotations
 
-import json
+import re
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from kiota_abstractions.api_error import APIError
 from msgraph.generated.models.calendar import Calendar
@@ -43,6 +44,8 @@ from outlook_mcp.tools.todo import (
     update_task,
 )
 from outlook_mcp.tools.todo_attachments import delete_task_attachment, upload_task_attachment
+from tests.intent_fakes import error
+from tests.intent_schedule_fakes import KIDS, PRIMARY, SHARED, MeetingBox
 
 _ME = "Me@Outlook.com"
 _JANE = "jane@example.com"
@@ -76,7 +79,6 @@ _NOT_FOUND = {"error": {"code": "ErrorItemNotFound", "message": "Not found."}}
 
 def _wire_client(answers):
     """The real SDK pipeline over a mock transport, answering by (method, path)."""
-    import httpx
     from azure.core.credentials import AccessToken
     from kiota_authentication_azure.azure_identity_authentication_provider import (
         AzureIdentityAuthenticationProvider,
@@ -303,263 +305,181 @@ class TestCreatingInAChosenCalendarOnTheWire:
 # ── calendars: writes addressed by event id ──────────────────────────────────
 
 
-def _event_client(event_calendar, *, default_owner=_ME, lookup_error=None, default_error=None):
-    """A client whose event `AAMkEVT=` lives on ``event_calendar``."""
-    client = MagicMock()
-    builder = client.me.events.by_event_id.return_value
-    builder.get = AsyncMock(return_value=MagicMock(attendees=[]))
-    builder.patch = AsyncMock(return_value=MagicMock(id="AAMkEVT="))
-    builder.delete = AsyncMock()
-    builder.accept.post = AsyncMock()
-    builder.attachments.post = AsyncMock(return_value=MagicMock(id="ATT1="))
-    builder.attachments.by_attachment_id.return_value.delete = AsyncMock()
-    builder.calendar.get = AsyncMock(return_value=event_calendar, side_effect=lookup_error)
-    client.me.calendar.get = AsyncMock(
-        return_value=Calendar(owner=EmailAddress(address=default_owner)),
-        side_effect=default_error,
-    )
-    return client, builder
+@pytest.fixture
+def box():
+    """A mailbox with the event ``_event`` puts on one of its calendars, behind the real
+    SDK. It answers as Outlook.com does: `/me/events/{id}/calendar` gives the default
+    calendar for every event, so only a calendar's own view says what is on it."""
+    mailbox = MeetingBox()
+    mailbox.graph = mailbox.fake()
+    mailbox.client = mailbox.graph.graph_client().sdk_client
+
+    def attached(seen, match):
+        mailbox.writes.append(seen)
+        return 201, {"@odata.type": "#microsoft.graph.fileAttachment", "id": "ATT1="}
+
+    mailbox.graph.on(r"/me/events/([^/]+)/attachments", attached, method="POST")
+    return mailbox
 
 
-def _on_default():
-    return Calendar(id="DEF=", is_default_calendar=True, owner=EmailAddress(address=_ME))
+EVENT = "AAMkEvent001"
 
 
-def _on(owner):
-    cal = Calendar(id="OTHER=", is_default_calendar=False)
-    if owner is not None:
-        cal.owner = EmailAddress(address=owner)
-    return cal
+def _reads(box):
+    return [(s.method, s.path) for s in box.graph.seen]
 
 
-async def _update(client, config):
-    return await update_event(client, event_id="AAMkEVT=", subject="Renamed", config=config)
+async def _update(box, config):
+    return await update_event(box.client, event_id=EVENT, subject="Renamed", config=config)
 
 
-async def _attach(client, config):
-    return await attach_to_event(client, "AAMkEVT=", ["ticket.txt"], config=config)
+async def _attach(box, config):
+    return await attach_to_event(box.client, EVENT, ["ticket.txt"], config=config)
 
 
 _EVENT_WRITES = [pytest.param(_update, id="update_event"), pytest.param(_attach, id="attach")]
-
-
-def _sent(builder):
-    return builder.patch.await_count + builder.attachments.post.await_count
+_LOOKUP = [("GET", f"/me/events/{EVENT}"), ("GET", "/me/calendarView")]
 
 
 class TestWritesToAnEventOnSomeoneElsesCalendar:
+    """The lookup itself, case by case, is ``test_event_calendar``'s."""
+
     @pytest.fixture(autouse=True)
     def _file(self, tmp_path):
         (tmp_path / "ticket.txt").write_bytes(b"seat 12A")
 
     @pytest.mark.parametrize("write", _EVENT_WRITES)
-    async def test_an_event_on_the_default_calendar_is_calendar_only(self, tmp_path, write):
-        client, builder = _event_client(_on_default())
+    async def test_an_event_on_the_default_calendar_is_calendar_only(self, box, tmp_path, write):
+        box.event(1)
 
-        await write(client, _cfg(tmp_path, "calendar_write"))
+        await write(box, _cfg(tmp_path, "calendar_write"))
 
-        assert _sent(builder) == 1
-        builder.calendar.get.assert_awaited_once()
-        config = builder.calendar.get.call_args.kwargs["request_configuration"]
-        assert config.query_parameters.select == ["id", "isDefaultCalendar", "owner"]
-        # The default calendar is the user's own: no second lookup.
-        client.me.calendar.get.assert_not_called()
+        assert len(box.writes) == 1
+        # The default calendar lists it: no other one is read.
+        assert _reads(box)[:2] == _LOOKUP
+        assert ("GET", "/me/calendars") not in _reads(box)
 
     @pytest.mark.parametrize("write", _EVENT_WRITES)
-    async def test_an_event_on_an_own_calendar_is_calendar_only(self, tmp_path, write):
-        client, builder = _event_client(_on(_ME.lower()))
+    async def test_an_event_on_an_own_calendar_is_calendar_only(self, box, tmp_path, write):
+        box.event(1, cal=KIDS)
 
-        await write(client, _cfg(tmp_path, "calendar_write"))
+        await write(box, _cfg(tmp_path, "calendar_write"))
 
-        assert _sent(builder) == 1
-        config = client.me.calendar.get.call_args.kwargs["request_configuration"]
-        assert config.query_parameters.select == ["owner"]
+        assert len(box.writes) == 1
+        assert _reads(box)[:4] == [
+            *_LOOKUP,
+            ("GET", "/me/calendars"),
+            ("GET", f"/me/calendars/{KIDS}/calendarView"),
+        ]
 
     @pytest.mark.parametrize("write", _EVENT_WRITES)
-    async def test_an_event_on_someone_elses_calendar_needs_mail_send(self, tmp_path, write):
-        client, builder = _event_client(_on(_JANE))
+    async def test_an_event_on_someone_elses_calendar_needs_mail_send(self, box, tmp_path, write):
+        box.event(1, cal=SHARED)
 
         with pytest.raises(PermissionDeniedError) as exc:
-            await write(client, _cfg(tmp_path, "calendar_write"))
+            await write(box, _cfg(tmp_path, "calendar_write"))
 
         assert "mail_send" in str(exc.value)
         assert "owner will see" in str(exc.value)
         assert "sends email" not in str(exc.value)
         assert LEAVE_SETTINGS_TO_THE_USER in str(exc.value)
-        assert _sent(builder) == 0
-
-    @pytest.mark.parametrize("write", _EVENT_WRITES)
-    async def test_it_passes_once_mail_send_is_allowed_with_no_lookup(self, tmp_path, write):
-        client, builder = _event_client(_on(_JANE))
-
-        await write(client, _cfg(tmp_path, "calendar_write", "mail_send"))
-
-        assert _sent(builder) == 1
-        builder.calendar.get.assert_not_called()
-        client.me.calendar.get.assert_not_called()
-
-    @pytest.mark.parametrize("write", _EVENT_WRITES)
-    async def test_an_unrestricted_server_makes_no_lookup(self, tmp_path, write):
-        client, builder = _event_client(_on(_JANE))
-
-        await write(client, _cfg(tmp_path))
-
-        assert _sent(builder) == 1
-        builder.calendar.get.assert_not_called()
-        client.me.calendar.get.assert_not_called()
+        assert box.writes == []
 
     @pytest.mark.parametrize("write", _EVENT_WRITES)
     @pytest.mark.parametrize(
-        "case",
+        "categories", [("calendar_write", "mail_send"), ()], ids=["mail_send", "no-policy"]
+    )
+    async def test_with_mail_send_allowed_there_is_no_lookup(
+        self, box, tmp_path, write, categories
+    ):
+        box.event(1, cal=SHARED)
+
+        await write(box, _cfg(tmp_path, *categories))
+
+        assert len(box.writes) == len(box.graph.seen) == 1
+
+    @pytest.mark.parametrize("write", _EVENT_WRITES)
+    @pytest.mark.parametrize(
+        "unsure",
         [
-            pytest.param({"event_calendar": _on(None)}, id="no-owner"),
+            pytest.param(lambda box: box.calendars[KIDS].update(owner=None), id="no-owner"),
+            pytest.param(lambda box: box.calendars[PRIMARY].update(owner={}), id="default-unowned"),
+            pytest.param(lambda box: _fail(box, f"/me/events/{EVENT}", 403), id="event-403"),
+            pytest.param(lambda box: _fail(box, "/me/calendars", 403), id="calendars-403"),
             pytest.param(
-                {"event_calendar": _on_default(), "lookup_error": _api_error(403)},
-                id="calendar-lookup-403",
+                lambda box: _fail(box, f"/me/calendars/{KIDS}/calendarView", 403), id="view-403"
             ),
-            pytest.param(
-                {"event_calendar": _on(_ME), "default_error": _api_error(403)},
-                id="default-lookup-403",
-            ),
-            pytest.param({"event_calendar": _on(_ME), "default_owner": None}, id="default-unowned"),
         ],
     )
-    async def test_an_owner_that_cannot_be_confirmed_is_refused(self, tmp_path, write, case):
-        client, builder = _event_client(**case)
+    async def test_an_owner_that_cannot_be_confirmed_is_refused(self, box, tmp_path, write, unsure):
+        box.event(1, cal=KIDS)
+        unsure(box)
 
         with pytest.raises(PermissionDeniedError, match="mail_send"):
-            await write(client, _cfg(tmp_path, "calendar_write"))
+            await write(box, _cfg(tmp_path, "calendar_write"))
 
-        assert _sent(builder) == 0
+        assert box.writes == []
 
     @pytest.mark.parametrize("write", _EVENT_WRITES)
-    @pytest.mark.parametrize("failure", _OTHER_FAILURES)
-    @pytest.mark.parametrize("which", ["event-calendar", "default-calendar"])
+    @pytest.mark.parametrize(
+        ("path", "status"),
+        [(f"/me/events/{EVENT}", 404), (f"/me/events/{EVENT}", 401)]
+        + [(path, 401) for path in ("/me/calendarView", "/me/calendars")],
+    )
     async def test_any_other_failed_lookup_is_reported_as_it_is(
-        self, tmp_path, write, failure, which
+        self, box, tmp_path, write, path, status
     ):
         """A stale id or a lapsed sign-in is not a reason to ask for `mail_send`."""
-        error = failure()
-        if which == "event-calendar":
-            client, builder = _event_client(_on(_ME), lookup_error=error)
-        else:
-            client, builder = _event_client(_on(_ME), default_error=error)
-
-        with pytest.raises(type(error)) as exc:
-            await write(client, _cfg(tmp_path, "calendar_write"))
-
-        assert exc.value is error
-        assert _sent(builder) == 0
-
-    @pytest.mark.parametrize("write", _EVENT_WRITES)
-    async def test_read_only_and_the_category_are_checked_first(self, tmp_path, write):
-        client, builder = _event_client(_on(_JANE))
-
-        with pytest.raises(ReadOnlyError):
-            await write(client, _cfg(tmp_path, "calendar_write", read_only=True))
-        with pytest.raises(PermissionDeniedError, match="calendar_write"):
-            await write(client, _cfg(tmp_path, "mail_drafts"))
-
-        builder.calendar.get.assert_not_called()
-        assert _sent(builder) == 0
-
-    async def test_writes_that_add_nothing_are_left_alone(self, tmp_path):
-        """Deleting an event, a bare RSVP and removing a file put no content in
-        front of the calendar's owner."""
-        client, builder = _event_client(_on(_JANE))
-        config = _cfg(tmp_path, "calendar_write")
-
-        await delete_event(client, "AAMkEVT=", config=config)
-        await rsvp(client, "AAMkEVT=", "accept", config=config)
-        await remove_event_attachment(client, "AAMkEVT=", "ATT1=", config=config)
-
-        builder.delete.assert_awaited_once()
-        builder.accept.post.assert_awaited_once()
-        builder.attachments.by_attachment_id.return_value.delete.assert_awaited_once()
-        builder.calendar.get.assert_not_called()
-
-
-class TestEventCalendarLookupOnTheWire:
-    @staticmethod
-    def _answers(event_calendar):
-        return {
-            ("GET", "/v1.0/me/events/AAMkEVT=/calendar"): (200, event_calendar),
-            ("GET", "/v1.0/me/calendar"): (200, {"owner": {"name": "Me", "address": _ME}}),
-            ("PATCH", "/v1.0/me/events/AAMkEVT="): (200, {"id": "AAMkEVT="}),
-        }
-
-    async def test_someone_elses_calendar_is_two_reads_and_no_patch(self, tmp_path):
-        client, sent = _wire_client(
-            self._answers(
-                {
-                    "id": "AAMkJANE=",
-                    "isDefaultCalendar": False,
-                    "owner": {"name": "Jane", "address": _JANE},
-                }
-            )
-        )
-
-        with pytest.raises(PermissionDeniedError, match="mail_send"):
-            await update_event(
-                client, event_id="AAMkEVT=", show_as="busy", config=_cfg(tmp_path, "calendar_write")
-            )
-
-        assert [(r.method, r.url.path) for r in sent] == [
-            ("GET", "/v1.0/me/events/AAMkEVT=/calendar"),
-            ("GET", "/v1.0/me/calendar"),
-        ]
-        assert sent[0].url.params["$select"] == "id,isDefaultCalendar,owner"
-        assert sent[1].url.params["$select"] == "owner"
-
-    async def test_the_default_calendar_is_one_read_then_the_patch(self, tmp_path):
-        client, sent = _wire_client(
-            self._answers(
-                {
-                    "id": "AAMkDEF=",
-                    "isDefaultCalendar": True,
-                    "owner": {"name": "Me", "address": _ME},
-                }
-            )
-        )
-
-        await update_event(
-            client, event_id="AAMkEVT=", show_as="busy", config=_cfg(tmp_path, "calendar_write")
-        )
-
-        assert [(r.method, r.url.path) for r in sent] == [
-            ("GET", "/v1.0/me/events/AAMkEVT=/calendar"),
-            ("PATCH", "/v1.0/me/events/AAMkEVT="),
-        ]
-        assert json.loads(sent[-1].content)["showAs"] == "busy"
-
-    async def test_a_403_on_the_lookup_is_refused_as_unconfirmed(self, tmp_path):
-        client, sent = _wire_client(
-            {("GET", "/v1.0/me/events/AAMkEVT=/calendar"): (403, _ACCESS_DENIED)}
-        )
-
-        with pytest.raises(PermissionDeniedError, match="mail_send"):
-            await update_event(
-                client, event_id="AAMkEVT=", show_as="busy", config=_cfg(tmp_path, "calendar_write")
-            )
-
-        assert [(r.method, r.url.path) for r in sent] == [
-            ("GET", "/v1.0/me/events/AAMkEVT=/calendar")
-        ]
-
-    async def test_a_404_on_the_lookup_is_graphs_own_error(self, tmp_path):
-        client, sent = _wire_client(
-            {("GET", "/v1.0/me/events/AAMkEVT=/calendar"): (404, _NOT_FOUND)}
-        )
+        box.event(1, cal=KIDS)
+        _fail(box, path, status)
 
         with pytest.raises(APIError) as exc:
-            await update_event(
-                client, event_id="AAMkEVT=", show_as="busy", config=_cfg(tmp_path, "calendar_write")
-            )
+            await write(box, _cfg(tmp_path, "calendar_write"))
 
-        assert exc.value.response_status_code == 404
-        assert [(r.method, r.url.path) for r in sent] == [
-            ("GET", "/v1.0/me/events/AAMkEVT=/calendar")
+        assert exc.value.response_status_code == status
+        assert box.writes == []
+
+    async def test_a_lookup_that_never_reached_graph_is_reported_as_it_is(self, box, tmp_path):
+        box.event(1)
+        box.fail[("GET", "/me/calendarView")] = httpx.ConnectError("connection reset")
+
+        with pytest.raises(httpx.ConnectError):
+            await _update(box, _cfg(tmp_path, "calendar_write"))
+
+        assert box.writes == []
+
+    @pytest.mark.parametrize("write", _EVENT_WRITES)
+    async def test_read_only_and_the_category_are_checked_first(self, box, tmp_path, write):
+        box.event(1, cal=SHARED)
+
+        with pytest.raises(ReadOnlyError):
+            await write(box, _cfg(tmp_path, "calendar_write", read_only=True))
+        with pytest.raises(PermissionDeniedError, match="calendar_write"):
+            await write(box, _cfg(tmp_path, "mail_drafts"))
+
+        assert box.graph.seen == []
+
+    async def test_writes_that_add_nothing_are_left_alone(self, box, tmp_path):
+        """Deleting an event, a bare RSVP and removing a file put no content in
+        front of the calendar's owner."""
+        box.invitation(1, cal=SHARED)
+        box.graph.on(r"/me/events/([^/]+)/attachments/ATT1=", lambda s, m: (204, None), "DELETE")
+        config = _cfg(tmp_path, "calendar_write")
+
+        await remove_event_attachment(box.client, EVENT, "ATT1=", config=config)
+        await rsvp(box.client, EVENT, "accept", config=config)
+        await delete_event(box.client, EVENT, config=config)
+
+        assert _reads(box) == [
+            ("DELETE", f"/me/events/{EVENT}/attachments/ATT1="),
+            ("POST", f"/me/events/{EVENT}/accept"),
+            ("DELETE", f"/me/events/{EVENT}"),
         ]
+
+
+def _fail(box, path, status):
+    """Answer a read of ``path`` with ``status``."""
+    box.graph.on(re.escape(path), lambda seen, match: error(status, "ErrorFake"))
 
 
 # ── To Do lists ──────────────────────────────────────────────────────────────

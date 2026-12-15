@@ -84,6 +84,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+from outlook_mcp.calendar_resolver import event_calendars, still_on
 from outlook_mcp.errors import GraphAPIError, PlanRefusedError
 from outlook_mcp.intents import act, budget, inbox_rules, plans, private, receipts, shapes, tidy
 from outlook_mcp.intents.budget import BudgetExhausted, RequestBudget
@@ -96,7 +97,6 @@ from outlook_mcp.intents.envelope import (
 )
 from outlook_mcp.intents.says import PROMPT_WIDTH, display_width, slot_line
 from outlook_mcp.intents.schedule import (
-    CALENDAR_SELECT,
     CONTENT_FIELDS,
     EVENT_SELECT,
     SHOW_AS,
@@ -104,7 +104,6 @@ from outlook_mcp.intents.schedule import (
     event_content,
     graph_time,
     note_of,
-    owns,
     when_of,
 )
 from outlook_mcp.intents.shapes import Field
@@ -227,11 +226,12 @@ _LEFT_WORDS = {
 
 @dataclass
 class Live:
-    """One item as read now: its body (``None`` for a 404), and for an event whether
-    its calendar is the user's own."""
+    """One item as read now: its body (``None`` for a 404), and for an event whether it is
+    on a calendar of the user's own, and which (``None``: the default one)."""
 
     body: dict | None
     own: bool | None = None
+    calendar_id: str | None = None
 
 
 def _q(value: str) -> str:
@@ -322,12 +322,17 @@ async def _rules_by_id(graph: IntentGraph, wanted: list[str]) -> dict[str, dict 
     return {rule_id: listed.get(rule_id) for rule_id in wanted}
 
 
-async def read_items(graph: IntentGraph, revs: list[Mapping[str, Any]]) -> list[Live]:
+async def read_items(
+    graph: IntentGraph, revs: list[Mapping[str, Any]], *, carrying: bool = False
+) -> list[Live]:
     """Read every item, in ``$batch``es: Outlook items (messages, contacts, events) in
-    one set, To Do tasks and event calendars in another (their replies carry no
-    Outlook ids, so they never speak for the id family). A 404 is ``None``, and so is
-    To Do's 400 for a task its list no longer holds (``transport.not_found``, P-B4);
-    any other failure is raised, so nothing is planned or written on a guess.
+    one set, To Do tasks in another (their replies carry no Outlook ids, so they never
+    speak for the id family). A 404 is ``None``, and so is To Do's 400 for a task its list
+    no longer holds (``transport.not_found``, P-B4); any other failure is raised, so
+    nothing is planned or written on a guess.
+
+    Then which calendar each event is on: looked for when planning (``event_calendars``);
+    at carry-out (``carrying``) only the one the plan found is looked at (``still_on``).
 
     A rule is found in the inbox rules listing, read first and once (``_rules_by_id``):
     a GET of a rule that doesn't exist answers 500, never 404 (live, 2026-12-13)."""
@@ -343,9 +348,6 @@ async def read_items(graph: IntentGraph, revs: list[Mapping[str, Any]]) -> list[
         (outlook if ids else plain).append((n, path, params))
         if rev["kind"] == "event":
             events.append(n)
-            plain.append((n, f"{path}/calendar", {"$select": CALENDAR_SELECT}))
-    if events:
-        plain.append((-1, "/me/calendar", {"$select": "owner"}))
     read: dict[int, dict | None] = {}
     if rules:
         listed = await _rules_by_id(graph, [revs[n]["id"] for n in rules])
@@ -355,35 +357,22 @@ async def read_items(graph: IntentGraph, revs: list[Mapping[str, Any]]) -> list[
         replies = await graph.get_many([(p, q) for _, p, q in outlook], ids=True)
         for (n, _, _), reply in zip(outlook, replies, strict=True):
             read[n] = _body_or_none(reply)
-    calendars: dict[int, dict | None] = {}
-    default: dict | None = None
     if plain:
         replies = await graph.get_many([(p, q) for _, p, q in plain], ids=False)
-        for (n, path, _), reply in zip(plain, replies, strict=True):
-            if n == -1:
-                default = _calendar_or_none(reply)
-            elif path.endswith("/calendar"):
-                calendars[n] = _calendar_or_none(reply)
-            else:
-                read[n] = _body_or_none(reply, task=revs[n]["kind"] == "task")
-    found = []
-    for n, rev in enumerate(revs):
-        live = Live(read.get(n))
-        if rev["kind"] == "event" and live.body is not None:
-            calendar = calendars.get(n)
-            live.own = calendar is not None and owns(calendar, default)
-        found.append(live)
+        for (n, _, _), reply in zip(plain, replies, strict=True):
+            read[n] = _body_or_none(reply, task=revs[n]["kind"] == "task")
+    found = [Live(read.get(n)) for n in range(len(revs))]
+    there = [n for n in events if found[n].body is not None]
+    bodies = [found[n].body for n in there]
+    if carrying:
+        calendars = [revs[n]["live"].get("calendar_id") for n in there]
+        own = await still_on(graph, list(zip(bodies, calendars, strict=True)))
+        homes = list(zip(own, calendars, strict=True))
+    else:
+        homes = await event_calendars(graph, bodies)
+    for n, (own, calendar_id) in zip(there, homes, strict=True):
+        found[n].own, found[n].calendar_id = own, calendar_id
     return found
-
-
-def _calendar_or_none(reply: dict | GraphAPIError) -> dict | None:
-    """A calendar as read; a 403 or 404 leaves it unknown, which counts as someone
-    else's (``calendar_resolver``'s rule): no write happens on a guess."""
-    if isinstance(reply, GraphAPIError):
-        if reply.status_code in (403, 404):
-            return None
-        raise reply
-    return reply
 
 
 # ── Deciding: proceed, or left out and why ────────────────────────────────
@@ -940,7 +929,9 @@ def _left_item(rev: Mapping[str, Any], reason: str, body: Mapping[str, Any] | No
 def _planned(rev: dict, live: Live) -> dict:
     """A reversal as the plan stores it. A move back keeps ``to_folder`` and its
     ``expect.folder``; the receipt's ``from_folder`` repeats the latter and is dropped,
-    and the folder as read is the plan's, once (round 2, N1)."""
+    and the folder as read is the plan's, once (round 2, N1). An event on another calendar
+    than the default one keeps that calendar's id (``live.calendar_id``), for the carry-out
+    to look at again."""
     item = {k: v for k, v in rev.items() if k != "from_folder"}
     body = live.body or {}
     name = _name(rev, body)
@@ -953,6 +944,8 @@ def _planned(rev: dict, live: Live) -> dict:
             "calendar_owner_is_user": True,
             "attendees": [],
         }
+        if live.calendar_id is not None:
+            item["live"]["calendar_id"] = live.calendar_id
     return item
 
 
@@ -1360,7 +1353,7 @@ async def run_undo(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
         known: dict[str, str] = {}
         if any(r["op"] in ("move_back", "draft_to_deleted_items") for r in revs):
             known = await tidy.well_known_ids(graph)
-        reads = await read_items(graph, revs)
+        reads = await read_items(graph, revs, carrying=True)
         facts: dict[int, Any] = {}
         for rev, live in zip(revs, reads, strict=True):
             if rev["kind"] == "event":

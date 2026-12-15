@@ -53,6 +53,9 @@ from outlook_mcp.permissions import (
 )
 from tests.intent_fakes import error as graph_error
 from tests.intent_schedule_fakes import (
+    KIDS,
+    PRIMARY,
+    SHARED,
     TASK_LIST,
     OutlookComBox,
     OwnBox,
@@ -302,6 +305,47 @@ async def test_a_created_event_is_deleted_with_if_match_and_says_so_first(box, p
     assert delete.method == "DELETE" and delete.headers["if-match"] == event["@odata.etag"]
     assert box.events == {}
     assert result["receipt"] is None  # a hard delete leaves nothing to redo
+
+
+async def test_an_event_on_another_of_your_calendars_is_undone_there(box, plan_store):
+    receipt = await scheduled(box, plan_store, calendar="Kids")
+    env = await plan(box, plan_store, receipt)
+    (item,) = stored_plan(plan_store, env)["items"]
+    assert item["live"]["calendar_id"] == KIDS and KIDS not in json.dumps(env["plan"])
+    box.graph.seen.clear()
+    result = await carry(box, plan_store, env)
+    assert result["outcome"] == "carried_out" and box.events == {}
+    reads = [s.path for s in box.graph.operations if s.method == "GET"]
+    assert reads[1:] == ["/me/calendars", f"/me/calendars/{KIDS}/calendarView"]
+
+
+@pytest.mark.parametrize("unsure", ["someone_elses", "unreadable"])
+async def test_an_event_not_known_to_be_on_your_calendar_is_by_hand_only(box, plan_store, unsure):
+    """Its owner would see the change."""
+    receipt = await scheduled(box, plan_store)
+    (event,) = box.events.values()
+    if unsure == "someone_elses":
+        box.onto(event, SHARED)
+    else:
+        box.graph.on("/me/calendarView", lambda s, m: graph_error(403, "ErrorAccessDenied"))
+    env = await plan(box, plan_store, receipt)
+    assert env["outcome"] == "nothing_to_do" and env["plan_id"] is None
+    assert by_hand(env)[event["id"]]["reason"] == "would_notify"
+    assert box.events and writes(box) == []
+
+
+@pytest.mark.parametrize("to", [PRIMARY, SHARED, "handed_over"])
+async def test_an_event_off_the_calendar_the_undo_found_is_left_alone(box, plan_store, to):
+    receipt = await scheduled(box, plan_store, calendar="Kids")
+    (event,) = box.events.values()
+    env = await plan(box, plan_store, receipt)
+    if to == "handed_over":
+        box.calendars[KIDS]["owner"] = {"name": "Boss", "address": "boss@example.com"}
+    else:
+        box.onto(event, to)
+    with pytest.raises(PlanRefusedError):
+        await carry(box, plan_store, env)
+    assert box.events and writes(box) == []
 
 
 async def test_an_event_edited_since_is_left_out_and_never_deleted(box, plan_store):

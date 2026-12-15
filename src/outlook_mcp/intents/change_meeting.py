@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
+from outlook_mcp.calendar_resolver import event_calendars, still_on
 from outlook_mcp.errors import GraphAPIError, PlanRefusedError
 from outlook_mcp.intents import (
     act,
@@ -759,7 +760,8 @@ def check(plan: Mapping[str, Any]) -> None:
     event, action, role = item["event"], item["action"], item["role"]
     answering, kind = role == "attendee", event["type"]
     wanted = _ITEM_KEYS | ({"send_response"} if answering else set())
-    _must(set(item) - {"looks_like", "warnings"} == wanted, "a change has exactly its own fields")
+    optional = {"looks_like", "warnings", "calendar_id"}
+    _must(set(item) - optional == wanted, "a change has exactly its own fields")
     _must(set(item["agent_wrote"]) == {"note", "title"}, "the agent's words are a note and a title")
     _must(event["own_calendar"] is True, "only an event on your own calendar is changed")
     note, organizer = item["agent_wrote"]["note"], event["organizer"]
@@ -1062,7 +1064,7 @@ async def _build(
         _refuse_wrong_role(asked.do, row, account)
         if row.get("type") != "seriesMaster":
             raise ValueError("Graph returned something other than the series. Try again.")
-    own, calendar_id = await events.calendar_of(graph, f"{event_path(row['id'])}/calendar")
+    ((own, calendar_id),) = await event_calendars(graph, [row])
     if not own:
         raise ValueError(NOT_YOURS)
     event = events.event_ref_of(row, own_calendar=True, account=account)
@@ -1081,6 +1083,8 @@ async def _build(
         "conflicts": [],
         "subject_length": _subject_length(row, event),
     }
+    if calendar_id is not None:
+        item["calendar_id"] = calendar_id  # kept for the carry-out; left out: the default one
     if item["role"] == "attendee":
         made = await _answer(lookup, asked, config, item, row, zone)
     else:
@@ -1261,8 +1265,8 @@ _PATCH_UNSURE = frozenset({408})
 
 @dataclass(frozen=True)
 class Live:
-    """One item's event as read at carry-out (``None`` for a 404), and whether its
-    calendar is the user's own now."""
+    """One item's event as read at carry-out (``None`` for a 404), and whether it is still
+    on the calendar the plan found it on, and that calendar the user's own."""
 
     body: dict | None
     own: bool
@@ -1277,7 +1281,8 @@ async def read_live(graph: IntentGraph, item: Mapping[str, Any]) -> Live:
         if error.status_code == 404:
             return Live(None, True)
         raise
-    return Live(body, await events.calendar_is_own(graph, f"{path}/calendar"))
+    (own,) = await still_on(graph, [(body, item.get("calendar_id"))])
+    return Live(body, own)
 
 
 def facts_of(live: Live) -> dict | None:
@@ -1334,7 +1339,7 @@ def _also_changed(item: Mapping[str, Any], live: Live, classified: Mapping[str, 
     doesn't hold it to. For a series, occurrences edited since."""
     event, body, what = item["event"], live.body or {}, []
     if not live.own:
-        what.append("the calendar is someone else's now")
+        what.append(events.LEFT_YOUR_CALENDAR)
     if body.get("isOrganizer") is not event["is_organizer"]:
         what.append("who organizes it changed")
     if body.get("type", event["type"]) != event["type"] and not (

@@ -155,14 +155,14 @@ def _series_master_builder(recurrence, current=None):
     return builder, mock_client
 
 
-def _on_the_default_calendar():
-    """`GET /me/events/{id}/calendar` for an event on the default calendar."""
-    from msgraph.generated.models.calendar import Calendar
-    from msgraph.generated.models.email_address import EmailAddress
-
-    return Calendar(
-        id="AAMkDEF=", is_default_calendar=True, owner=EmailAddress(address="me@outlook.com")
-    )
+@pytest.fixture(autouse=True)
+def calendar_lookup(monkeypatch):
+    """Under a policy without `mail_send`, `update_event` asks whose calendar the event is
+    on: here the user's own. The lookup itself is `test_event_calendar`'s, and events on
+    someone else's calendar `test_writes_into_shared_calendars_and_lists`'s."""
+    lookup = AsyncMock(return_value=False)
+    monkeypatch.setattr(calendar_write, "event_calendar_belongs_to_someone_else", lookup)
+    return lookup
 
 
 def _make_event_builder():
@@ -179,10 +179,6 @@ def _make_event_builder():
     # or reading a field it should not — sails through looking correct. A
     # test that wants a different event replaces this wholesale.
     builder.get = AsyncMock(return_value=_current_event())
-    # Under a policy without `mail_send`, `update_event` asks which calendar the
-    # event is on; this one is on the default calendar, the user's own. Events
-    # on someone else's calendar: `test_writes_into_shared_calendars_and_lists`.
-    builder.calendar.get = AsyncMock(return_value=_on_the_default_calendar())
     builder.patch = AsyncMock()
     builder.delete = AsyncMock()
     builder.accept.post = AsyncMock()
@@ -3966,7 +3962,7 @@ class TestOnlineMeeting:
         assert result == {"status": "updated", "event_id": "AAMkAG123="}
 
     @pytest.mark.parametrize("config", [_CFG, _CFG_CAL_ONLY], ids=["open", "restricted"])
-    async def test_update_refuses_is_online_false_before_any_request(self, config):
+    async def test_update_refuses_is_online_false_before_any_request(self, config, calendar_lookup):
         """Graph accepts `isOnlineMeeting: false` and keeps the meeting — probed
         2026-11-09, the reply and a fresh GET both still reporting it 90 s later.
         `test_patching_online_off_keeps_the_meeting` is the live premise guard.
@@ -3983,7 +3979,7 @@ class TestOnlineMeeting:
         # and the attendees get no cancellation.
         assert "delete the event and create it again" in str(refused.value)
         builder.get.assert_not_called()
-        builder.calendar.get.assert_not_called()
+        calendar_lookup.assert_not_called()
         builder.patch.assert_not_called()
 
     @pytest.mark.parametrize("stated", [True, False])

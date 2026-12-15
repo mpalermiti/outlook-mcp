@@ -12,6 +12,8 @@ every request is held to the tier's guard (``live_guard.NeverSends``).
 - **``end_series``** on a whole one: the later occurrences are gone, the earlier ones
   stay, and asking again finds nothing to do.
 - **``update``** and **``cancel``**, planned as ``delete``, on a single event.
+- **A second calendar** the test makes: which of the user's calendars lists an event, a
+  series and its occurrences (``calendar_resolver``), and a change to each there.
 
 Everything carries ``LIVE_WRITE_SUBJECT`` and is removed in a ``finally``.
 """
@@ -24,8 +26,15 @@ import pytest
 from kiota_abstractions.api_error import APIError
 
 from outlook_mcp.auth import saved_username
+from outlook_mcp.calendar_resolver import (
+    event_calendar_belongs_to_someone_else,
+    event_calendars,
+    still_on,
+)
 from outlook_mcp.graph import GraphClient
 from outlook_mcp.intents import ids, store
+from outlook_mcp.intents.budget import RequestBudget
+from outlook_mcp.intents.transport import IntentGraph
 from outlook_mcp.tools.calendar_write import create_event, delete_event
 from tests import live_change_meeting as live
 from tests.conftest import LIVE_WRITE_SUBJECT
@@ -158,3 +167,56 @@ async def test_an_event_of_ones_own_is_changed_then_deleted(client, live_write_c
             await live.plan(*run, made[0], "cancel")  # gone (P-EC1 for one's own event)
     finally:
         await _removed(client, config, made)
+
+
+async def test_an_event_on_a_second_calendar_is_found_and_changed_there(
+    client, live_write_config, me
+):
+    """Outlook.com gives the default calendar for every event asked whose it is (evals probe
+    p60), so the event is looked for in each calendar's view: the one this test makes must
+    be the answer, for a single event, a series and an occurrence of it."""
+    from msgraph.generated.models.calendar import Calendar
+
+    config = live_write_config.model_copy(update={"timezone": "UTC"})
+    run = (client, config, me, store.PlanStore())
+    title = live.marker_for(LIVE_WRITE_SUBJECT, "second calendar")
+    second = await client.sdk_client.me.calendars.post(Calendar(name=title))
+    made = []
+    try:
+        single = await _made(client, config, title, 17, calendar=second.id)
+        made.append(single)
+        daily = f"{title} daily"
+        series = await _made(client, config, daily, 18, calendar=second.id, recurrence=_daily(3))
+        made.append(series)
+
+        async with IntentGraph(client.credential, RequestBudget(30)) as graph:
+            select = {"$select": "id,start,type"}
+            days = await graph.get(f"/me/events/{series}/instances", {**_three_weeks(), **select})
+            last = days["value"][-1]["id"]
+            rows = await graph.get_many(
+                [(f"/me/events/{event_id}", select) for event_id in (single, series, last)]
+            )
+            assert [row["type"] for row in rows] == ["singleInstance", "seriesMaster", "occurrence"]
+            assert await event_calendars(graph, rows) == [(True, second.id)] * 3
+            assert await still_on(graph, [(row, second.id) for row in rows]) == [True] * 3
+            assert await still_on(graph, [(row, None) for row in rows]) == [False] * 3
+        for event_id in (single, series, last):
+            assert not await event_calendar_belongs_to_someone_else(client.sdk_client, event_id)
+
+        for event_id, name, scope in ((single, title, {}), (series, daily, {"scope": "series"})):
+            env, _ = await live.carried(*run, event_id, "update", title=f"{name} moved", **scope)
+            assert env["plan"]["route"] == "mailbox"
+            assert env["plan"]["items"][0]["calendar_id"] == second.id
+            assert (await live.event(client, event_id))["subject"] == f"{name} moved"
+    finally:
+        try:
+            await _removed(client, config, made)
+        finally:
+            await client.sdk_client.me.calendars.by_calendar_id(second.id).delete()
+
+
+def _three_weeks() -> dict:
+    return {
+        "startDateTime": f"{live.typed(live.slot(0, days=14))}:00Z",
+        "endDateTime": f"{live.typed(live.slot(0, days=35))}:00Z",
+    }
