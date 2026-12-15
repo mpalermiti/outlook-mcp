@@ -1456,8 +1456,8 @@ def _pairs_event(*people, **change) -> dict:
     return {**mine, **_organizer(PAIR), "attendees": _who(*people), **change}
 
 
-def _asked(marker=_MARKER, allow_send=True) -> SimpleNamespace:
-    return SimpleNamespace(marker=marker, allow_send=allow_send)
+def _asked(marker=_MARKER, allow_send=True, hour=20) -> SimpleNamespace:
+    return SimpleNamespace(marker=marker, allow_send=allow_send, hour=hour)
 
 
 def test_the_pairs_messages_are_counted_marked_or_not():
@@ -1478,6 +1478,15 @@ def test_the_pair_invites_the_main_account_alone():
     (body,) = graph.bodies
     assert body["subject"] == _MARKER
     assert [a["emailAddress"]["address"] for a in body["attendees"]] == [MAIN]
+
+
+def test_the_pair_invites_at_the_hour_asked():
+    """A window of the calendar can then hold one invitation and not another (7b-2 step 4)."""
+    graph = _PairCalendar()
+    live_mailbox.cmd_invite(_pair_box(graph), _asked(hour=18))
+    (body,) = graph.bodies
+    assert body["start"]["dateTime"][11:] == "18:00:00"
+    assert body["end"]["dateTime"][11:] == "18:30:00"
 
 
 @pytest.mark.parametrize(

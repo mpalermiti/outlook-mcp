@@ -867,14 +867,14 @@ def cmd_accept(box: Mailbox, args) -> dict:
 
 def cmd_invite(box: Mailbox, args) -> dict:
     """Invite the other test account, and no one else, to one marked half-hour meeting
-    three weeks out, so a test can answer it (7b-2 step 3b)."""
+    three weeks out, at ``--hour`` UTC, so a test can answer it (7b-2 step 3b)."""
     marker = _require_marker(args.marker)
     if not args.allow_send:
         raise Refused("invite sends an invitation; pass --allow-send once the test counted it")
     if box.events(marker):
         raise Refused("an event with that marker is on the calendar already")
     day = datetime.now(timezone.utc) + timedelta(days=21)
-    start = day.replace(hour=20, minute=0, second=0, microsecond=0)
+    start = day.replace(hour=args.hour, minute=0, second=0, microsecond=0)
     times = [t.strftime("%Y-%m-%dT%H:%M:%S") for t in (start, start + timedelta(minutes=30))]
     box.http.post(
         "/me/events",
@@ -1245,6 +1245,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min", type=int, default=1)
     parser.add_argument("--wait", type=float, default=0)
     parser.add_argument("--comment", default="")
+    parser.add_argument("--hour", type=int, choices=range(24), default=20, help="invite: UTC")
     parser.add_argument("--allow-send", action="store_true")
     parser.add_argument("--max-writes", type=int, help="clean: the most writes this run makes")
     args = parser.parse_args(argv)
