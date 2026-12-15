@@ -35,7 +35,9 @@ ENVELOPE_VERSION = 1
 SIZE_CAP = 24_000
 # find's listing (no words, 1.36.1): at most this many items. 25 messages with every
 # free-text field at its cap fit SIZE_CAP; a page where every message also carries a
-# flag, a failed sender check, high importance and files trims by one.
+# flag, a failed sender check, high importance and files trims by one, and by three
+# when each is also marked `bulk_sender` and `auto_generated` (1.37.1; both pinned by
+# test_intent_find's `test_the_worst_page_trims_by_one_or_by_three_with_both_marks`).
 LIST_MAX = 25
 _UNCAPPED_KEYS = ("plan", "receipt", "cursor", "coverage")
 
