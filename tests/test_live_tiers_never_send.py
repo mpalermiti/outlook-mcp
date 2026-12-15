@@ -164,6 +164,8 @@ def test_the_send_tier_files_are_found():
         "test_live_send.py",
         "test_live_intent_send.py",
         "test_live_intent_schedule_people.py",
+        "test_live_intent_change_meeting.py",
+        "test_live_intent_change_meeting_attendee.py",
     } <= set(_send_tier_files())
 
 

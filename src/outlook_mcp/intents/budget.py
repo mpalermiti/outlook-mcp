@@ -44,6 +44,10 @@ CEILINGS = {
     # or a change to an event people are on, the sent table (3 pages) and five searches
     # of older sent mail too (7b-2 step 3): 18.
     "outlook_schedule": 18,
+    # change_meeting reads the event and its series master, its calendar and the default
+    # one, the calendar view for a new time, the sent table (3 pages), five searches of
+    # older sent mail, and a series' occurrences round its new last date (2): 25 (§1.8).
+    "outlook_change_meeting": 25,
     # undo reads each item a receipt names once, in `$batch`es (a sub-response that
     # doesn't confirm its id family is read again alone), an event's calendar, the
     # well-known folders and each folder a message goes back to, walked to the top:

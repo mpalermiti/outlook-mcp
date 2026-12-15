@@ -618,8 +618,16 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # only"), shortened elsewhere to fit: 215 from 214. The fifteen are 2,506; default +
 # intents 86 / 13,712; `intents` alone 24 / 3,710; all groups 93 / 14,866. No raise; the
 # instructions are unchanged.
-INTENT_TOOLS_CEILING = 2_508
-INTENTS_SELECTION_CEILING = 13_714
+# 7b-2 step 3b, `outlook_change_meeting` (§12.9): 272, a 291-character description and a
+# 171 schema: eight actions and thirteen arguments, which the contract lists one by one
+# and a model fills more reliably than a nested object. Schedule's description now names
+# it ("any other: outlook_change_meeting" for "Other events can't move yet"): 216 from
+# 215. The sixteen are 2,781; default + intents 87 / 13,986; `intents` alone 25 / 3,985;
+# all groups 94 / 15,141. Raised by what the step adds, 274: 2,508 to 2,782, 13,714 to
+# 13,988, and `intents` alone 3,728 to 4,002. The instructions are unchanged: the plan
+# bullet covers it.
+INTENT_TOOLS_CEILING = 2_782
+INTENTS_SELECTION_CEILING = 13_988
 
 # `intents` on its own (the contracts' template selection, §10.7): the intent tools,
 # the follow-up core of seven classic tools their suggestions point to (§10.5) and
@@ -628,8 +636,9 @@ INTENTS_SELECTION_CEILING = 13_714
 # 20 / 3,177 with tidy and carry_out too; 22 / 3,474 with schedule and undo; 23 / 3,598
 # with send (7b step 1), raised by its 104; 24 / 3,719 with carry_out_far_reaching (7b
 # step 2), raised by its 122; 24 / 3,694 on merging 1.36.2 (send 93, carry_out 111 and
-# carry_out_far_reaching 114, one-row descriptions), so step 2's raise is its 114.
-INTENTS_ALONE_CEILING = 3_728
+# carry_out_far_reaching 114, one-row descriptions), so step 2's raise is its 114;
+# 25 / 3,985 with change_meeting (7b-2 step 3b), raised by that step's 274.
+INTENTS_ALONE_CEILING = 4_002
 
 
 def test_the_intent_tools_fit_their_own_ceiling_and_leave_the_default_alone():

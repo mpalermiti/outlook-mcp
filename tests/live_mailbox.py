@@ -29,9 +29,9 @@ Guarded on its own, whatever the caller asks:
   no subject, is removed only when it is for ``live_guard.LIVE_RULE_SENDER`` (a rule
   also carrying tidy's own name and no other condition): ``is_test_rule``,
   ``is_test_override``.
-* It sends only with ``--allow-send``: ``reply`` and ``accept``, once each, and only
-  to the other test account. The calling test counts that send against its run's
-  budget before it starts this process.
+* It sends only with ``--allow-send``: ``reply``, ``accept``, ``invite`` and
+  ``cancel-invite``, once each, and only to the other test account. The calling test
+  counts that send against its run's budget before it starts this process.
 
 Output is one JSON object on the last line of stdout. Addresses never appear in
 it: a sender is reported as ``account``, ``pair`` or ``other``.
@@ -49,6 +49,7 @@ import time
 import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -166,7 +167,9 @@ class Mailbox:
         return self.role_of(((message.get("from") or {}).get("emailAddress") or {}).get("address"))
 
     # Messages.
-    def messages(self, marker: str, folders: list[str]) -> list[dict]:
+    def messages(self, marker: str, folders: list[str], comment: str = "") -> list[dict]:
+        """The marked messages in ``folders``, each saying whether its text holds
+        ``comment``, when one is asked for."""
         found = []
         for folder in folders:
             listing = self.get(
@@ -193,6 +196,9 @@ class Mailbox:
                             "conversation_id": m.get("conversationId"),
                             "type": full.get("@odata.type", "#microsoft.graph.message"),
                             "meeting_message_type": full.get("meetingMessageType"),
+                            "proposes_a_time": bool(full.get("proposedNewTime")),
+                            "holds_comment": bool(comment)
+                            and comment in ((full.get("body") or {}).get("content") or ""),
                         }
                     )
         return found
@@ -767,13 +773,22 @@ def cmd_find(box: Mailbox, args) -> dict:
     marker = _require_marker(args.marker)
 
     def fetch():
-        found = box.messages(marker, args.folder)
+        found = box.messages(marker, args.folder, args.comment)
         if args.kind:
             found = [m for m in found if m["meeting_message_type"] == args.kind]
         return found
 
     found = _poll(fetch, lambda got: len(got) >= args.min, args.wait)
     return {"messages": found}
+
+
+def cmd_count(box: Mailbox, args) -> dict:
+    """How many messages the folders hold, marked or not: a test that says nothing
+    arrived can't rely on the marker alone (7b-2 step 3b)."""
+    select = {"$select": "totalItemCount"}
+    return {
+        "count": sum(box.get(f"/me/mailFolders/{f}", select)["totalItemCount"] for f in args.folder)
+    }
 
 
 def cmd_purge(box: Mailbox, args) -> dict:
@@ -848,6 +863,46 @@ def cmd_accept(box: Mailbox, args) -> dict:
         f"/me/events/{event['id']}/accept", json={"sendResponse": True}
     ).raise_for_status()
     return {"accepted": True}
+
+
+def cmd_invite(box: Mailbox, args) -> dict:
+    """Invite the other test account, and no one else, to one marked half-hour meeting
+    three weeks out, so a test can answer it (7b-2 step 3b)."""
+    marker = _require_marker(args.marker)
+    if not args.allow_send:
+        raise Refused("invite sends an invitation; pass --allow-send once the test counted it")
+    if box.events(marker):
+        raise Refused("an event with that marker is on the calendar already")
+    day = datetime.now(timezone.utc) + timedelta(days=21)
+    start = day.replace(hour=20, minute=0, second=0, microsecond=0)
+    times = [t.strftime("%Y-%m-%dT%H:%M:%S") for t in (start, start + timedelta(minutes=30))]
+    box.http.post(
+        "/me/events",
+        json={
+            "subject": marker,
+            "start": {"dateTime": times[0], "timeZone": "UTC"},
+            "end": {"dateTime": times[1], "timeZone": "UTC"},
+            "attendees": [{"emailAddress": {"address": box.other}, "type": "required"}],
+            "allowNewTimeProposals": True,
+            "responseRequested": True,
+        },
+    ).raise_for_status()
+    return {"invited": True}
+
+
+def cmd_cancel_invite(box: Mailbox, args) -> dict:
+    """Cancel the marked meeting ``invite`` made: one this account organizes, whose only
+    attendee is the other test account."""
+    marker = _require_marker(args.marker)
+    if not args.allow_send:
+        raise Refused("cancel-invite sends a cancellation; pass --allow-send once it is counted")
+    found = [e for e in box.events(marker) if e["is_organizer"] and not e["is_cancelled"]]
+    if len(found) != 1:
+        raise Refused(f"expected one marked meeting to cancel, found {len(found)}")
+    if [a["who"] for a in found[0]["attendees"]] != [box.role_of(box.other)]:
+        raise Refused("the meeting's attendees are not the other test account alone")
+    box.http.post(f"/me/events/{found[0]['id']}/cancel", json={}).raise_for_status()
+    return {"cancelled": True}
 
 
 # ── Inbox rules and Focused Inbox overrides the live tests made (7b step 2) ──
@@ -1164,11 +1219,14 @@ def check_leftovers(clean: bool = False) -> int:
 COMMANDS = {
     "whoami": cmd_whoami,
     "find": cmd_find,
+    "count": cmd_count,
     "purge": cmd_purge,
     "events": cmd_events,
     "remove-events": cmd_remove_events,
     "reply": cmd_reply,
     "accept": cmd_accept,
+    "invite": cmd_invite,
+    "cancel-invite": cmd_cancel_invite,
     "leftovers": cmd_leftovers,
     "clean": cmd_clean,
 }

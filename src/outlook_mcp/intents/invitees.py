@@ -1,6 +1,6 @@
-"""The people a calendar plan invites: for ``outlook_schedule``, and for
-``outlook_change_meeting`` when it lands (contracts, "What every 7b page holds to",
-§9.3, §12.12).
+"""The people a calendar plan invites: for ``outlook_schedule`` and
+``outlook_change_meeting`` (contracts, "What every 7b page holds to", §9.3, §12.9,
+§12.12).
 
 - **Each new invitee is named in full** by address, with the mark ``outlook_send``
   gives it: "(first time)", or "(lookalike)" and its two lines (``draft_summary``). One
@@ -28,10 +28,10 @@ from outlook_mcp.intents.draft_summary import (
     LOOKALIKE,
     LOOKALIKE_CODES,
     Mark,
-    _lookalike_lines,
-    _packed,
     letters_to,
+    lookalike_lines,
     marks,
+    packed,
     unknown_recipients,
 )
 from outlook_mcp.intents.envelope import is_domain
@@ -138,10 +138,10 @@ def lines(
     """Every invitee in full after ``first``, then on ``more`` lines, then each
     lookalike's two lines. ``Unshowable`` when one can't be shown whole."""
     found = marks_of(whos, looks_like)
-    shown = _packed(first, more, [address + mark.suffix for address, mark in found.items()])
+    shown = packed(first, more, [address + mark.suffix for address, mark in found.items()])
     for address, mark in found.items():
         if mark.code is not None:
-            shown += _lookalike_lines(address, mark)
+            shown += lookalike_lines(address, mark)
     return shown
 
 

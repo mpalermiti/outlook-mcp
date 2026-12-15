@@ -207,7 +207,8 @@ async def test_an_invitation_then_a_change_reach_the_pair(client, config, me, se
             if op["op"] == "created":
                 event_id = op["id"]
         assert result["items"][0]["status"] == "done", result["items"][0]["status"]
-        assert event_id in sends.meetings, "the guard did not see the invitation go out"
+        seen = event_id in sends.meetings  # not in the assertion: it holds the pair's address
+        assert seen, "the guard did not see the invitation go out"
         assert sends.reserved == SENDS - 1
 
         event = await _event(client, event_id)
@@ -221,8 +222,9 @@ async def test_an_invitation_then_a_change_reach_the_pair(client, config, me, se
         # ── Its copy in Sent Items is no letter (P-SI1) ──
         copies = await _sent_copies(client, marker)
         assert copies, "no copy of the invitation in Sent Items: P-SI1 is not settled by this"
-        as_letters = [row for row in copies if not is_meeting_message(row)]
-        assert not as_letters, "the sent table reads the invitation's copy as a letter"
+        # A yes or no: a row in a failed assertion would print who it went to.
+        typed = all(is_meeting_message(row) for row in copies)
+        assert typed, "the sent table reads the invitation's copy as a letter"
 
         # The same plan again: its result, and nothing sent.
         again = await _carry(client, config, me, plan_store, env)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import httpx
@@ -24,8 +25,10 @@ from outlook_mcp.graph import GraphClient
 from outlook_mcp.intents import ids
 from outlook_mcp.tools.calendar_write import create_event, delete_event
 from outlook_mcp.tools.mail_write import send_message
+from tests import live_mailbox
 from tests.live_guard import (
     ACCOUNT_ENV,
+    LIVE_SEND_SUBJECT,
     MAX_SEND_BUDGET,
     OWN_MAILBOX_ENV,
     PAIR_ENV,
@@ -38,6 +41,7 @@ from tests.live_guard import (
     SendRefused,
     WriteRefused,
     account_refusal,
+    answer_target,
     attendees_url,
     batched_event_write,
     classify,
@@ -1286,6 +1290,238 @@ async def test_a_look_answered_other_than_200_refuses(client, status):
     with pytest.raises(SendRefused, match="could not read the attendees"):
         await _through(client, event, NeverSends(tier="live_write"), "DELETE", _EVENT)
     assert draft.methods == event.methods == ["GET"] and guard.used == 0
+
+
+# ── Answering an invitation (7b-2 step 3b) ──────────────────────────────
+#
+# A response goes to the meeting's organizer, whom the request does not name: the send
+# tier reads the organizer first and holds them to the pair rule; the others refuse it
+# without reading.
+
+_ANSWERS = ("accept", "decline", "tentativelyAccept")
+
+
+def _organizer(address) -> dict:
+    return {"organizer": {"emailAddress": {"name": "Someone", "address": address}}}
+
+
+@pytest.mark.parametrize(
+    ("url", "found"),
+    [
+        (f"{GRAPH}/me/events/e1/accept", "e1"),
+        (f"{GRAPH}/me/calendars/c1/events/e1/tentativelyAccept", "e1"),
+        (f"{GRAPH}/me/events('e1')/microsoft.graph.decline", "e1"),
+        (f"{GRAPH}/me/events/e1/cancel", None),
+        (f"{GRAPH}/me/events/e1/forward", None),
+        (f"{GRAPH}/me/messages/m1/accept", None),
+        (f"{GRAPH}/me/messages/m1/send", None),
+    ],
+)
+def test_an_answer_is_known_by_its_path(url, found):
+    assert answer_target("POST", url) == found
+    assert answer_target("GET", url) is None
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize("answer", _ANSWERS)
+async def test_the_send_tier_answers_only_the_pairs_invitation_and_counts_it(client, answer):
+    url = f"{GRAPH}/me/events/e1/{answer}"
+    graph = _Looks((200, _organizer(PAIR.upper())), write=(202, None))
+    guard = SendGuard(pair=PAIR, budget=2)
+    guard.reserve(1)
+    await _through(client, graph, guard, "POST", url, content=b'{"sendResponse": true}')
+    assert [(m, p) for m, p, _ in graph.seen] == [
+        ("GET", "/v1.0/me/events/e1"),
+        ("POST", f"/v1.0/me/events/e1/{answer}"),
+    ]
+    assert guard.used == 1 and len(guard.log) == 1
+    # Beyond the reservation, even to the pair.
+    with pytest.raises(SendRefused, match="did not reserve"):
+        await _through(client, graph, guard, "POST", url, content=b"{}")
+    assert guard.used == 1 and graph.methods.count("POST") == 1
+
+    stranger = _Looks((200, _organizer(STRANGER)), write=(202, None))
+    guard.release()
+    guard.reserve(1)
+    with pytest.raises(SendRefused, match="other than the paired test account"):
+        await _through(client, stranger, guard, "POST", url, content=b'{"sendResponse": true}')
+    assert stranger.methods == ["GET"] and guard.used == 1
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize(
+    "look",
+    [
+        (404, {"error": {"code": "ErrorItemNotFound"}}),
+        (503, {"error": {"code": "ServiceUnavailable"}}),
+        (206, _organizer(PAIR)),
+        (200, {"id": "e1"}),
+        (200, {"organizer": None}),
+        (200, _organizer("")),
+        (200, _organizer(None)),
+        (200, b"<html></html>"),
+    ],
+    ids=["gone", "down", "partial", "no-organizer", "null", "empty", "no-address", "not-json"],
+)
+async def test_an_answer_whose_organizer_cannot_be_read_never_leaves(client, look):
+    graph = _Looks(look, write=(202, None))
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    with pytest.raises(SendRefused, match="could not read the organizer"):
+        await _through(client, graph, guard, "POST", f"{GRAPH}/me/events/e1/accept")
+    assert graph.methods == ["GET"] and guard.used == 0
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize("answer", _ANSWERS)
+async def test_an_answer_that_tells_no_one_is_not_a_send_and_still_only_the_pairs(client, answer):
+    """It isn't counted. But that Graph tells no one is what the live check is there to
+    show, so a stranger's invitation is never answered that way either."""
+    url, untold = f"{GRAPH}/me/events/e1/{answer}", b'{"sendResponse": false}'
+    graph = _Looks((200, _organizer(PAIR)), write=(202, None))
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    await _through(client, graph, guard, "POST", url, content=untold)
+    assert graph.methods == ["GET", "POST"] and guard.used == 0 and guard.reserved == 1
+
+    stranger = _Looks((200, _organizer(STRANGER)), write=(202, None))
+    with pytest.raises(SendRefused, match="other than the paired test account"):
+        await _through(client, stranger, guard, "POST", url, content=untold)
+    assert stranger.methods == ["GET"] and guard.used == 0 and guard.reserved == 1
+
+
+async def test_an_answer_to_something_that_is_no_event_never_leaves():
+    """Nobody to read: an untold answer names no one either."""
+    graph = _Looks((200, _organizer(PAIR)), write=(202, None))
+    guard = SendGuard(pair=PAIR, budget=1)
+    url = f"{GRAPH}/me/messages/m1/accept"
+    with pytest.raises(SendRefused, match="cannot be checked"):
+        await _through("async httpx", graph, guard, "POST", url, content=b'{"sendResponse": false}')
+    assert graph.seen == []
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize("answer", _ANSWERS)
+async def test_the_write_tier_refuses_an_answer_without_reading_it(client, answer):
+    graph = _Looks((200, _organizer(PAIR)), write=(202, None))
+    with pytest.raises(SendRefused):
+        await _through(
+            client,
+            graph,
+            NeverSends(tier="live_write"),
+            "POST",
+            f"{GRAPH}/me/events/e1/{answer}",
+            content=b'{"sendResponse": true}',
+        )
+    assert graph.seen == []
+
+
+# The pair's side of that: `live_mailbox invite` and `cancel-invite` run in a child
+# process no guard covers, so their own rules are held here.
+
+_MARKER = f"{LIVE_SEND_SUBJECT} answer 0a1b2c3d"
+
+
+class _PairCalendar(_Fake):
+    """The pair's calendar, holding ``events``."""
+
+    def __init__(self, events=()) -> None:
+        super().__init__()
+        self.events = list(events)
+        self.bodies: list[dict] = []
+
+    def __call__(self, request):
+        self.record(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"value": self.events})
+        self.bodies.append(json.loads(request.content))
+        return httpx.Response(201 if request.url.path.endswith("/events") else 202, json={})
+
+    @property
+    def posted(self) -> list[str]:
+        return [path for method, path in self.seen if method == "POST"]
+
+
+def _pair_box(graph) -> live_mailbox.Mailbox:
+    """The pair's Mailbox, past its account check, over a fake."""
+    box = object.__new__(live_mailbox.Mailbox)
+    box.expected, box.other = PAIR, MAIN
+    box.roles = {MAIN: "account", PAIR: "pair"}
+    box.http = httpx.Client(base_url=GRAPH, transport=httpx.MockTransport(graph))
+    return box
+
+
+def _pairs_event(*people, **change) -> dict:
+    mine = {"id": "e1", "subject": _MARKER, "isOrganizer": True, "isCancelled": False}
+    return {**mine, **_organizer(PAIR), "attendees": _who(*people), **change}
+
+
+def _asked(marker=_MARKER, allow_send=True) -> SimpleNamespace:
+    return SimpleNamespace(marker=marker, allow_send=allow_send)
+
+
+def test_the_pairs_messages_are_counted_marked_or_not():
+    held = {"inbox": 4, "junkemail": 3}
+
+    def graph(request):
+        assert request.method == "GET"
+        return httpx.Response(200, json={"totalItemCount": held[request.url.path.split("/")[-1]]})
+
+    asked = SimpleNamespace(folder=["inbox", "junkemail"])
+    assert live_mailbox.cmd_count(_pair_box(graph), asked) == {"count": 7}
+
+
+def test_the_pair_invites_the_main_account_alone():
+    graph = _PairCalendar()
+    assert live_mailbox.cmd_invite(_pair_box(graph), _asked()) == {"invited": True}
+    assert graph.posted == ["/v1.0/me/events"]
+    (body,) = graph.bodies
+    assert body["subject"] == _MARKER
+    assert [a["emailAddress"]["address"] for a in body["attendees"]] == [MAIN]
+
+
+@pytest.mark.parametrize(
+    "asked", [_asked(marker=""), _asked(marker="Lunch"), _asked(allow_send=False)]
+)
+@pytest.mark.parametrize("command", ["invite", "cancel-invite"])
+def test_the_pair_sends_nothing_unmarked_or_uncounted(command, asked):
+    graph = _PairCalendar([_pairs_event(MAIN)] if command == "cancel-invite" else [])
+    with pytest.raises(live_mailbox.Refused):
+        live_mailbox.COMMANDS[command](_pair_box(graph), asked)
+    assert graph.posted == []
+
+
+def test_the_pair_invites_once_per_marker():
+    graph = _PairCalendar([_pairs_event(MAIN)])
+    with pytest.raises(live_mailbox.Refused, match="already"):
+        live_mailbox.cmd_invite(_pair_box(graph), _asked())
+    assert graph.posted == []
+
+
+def test_the_pair_cancels_its_own_marked_meeting():
+    graph = _PairCalendar([_pairs_event(MAIN), _pairs_event(MAIN, id="e2", subject="Lunch")])
+    assert live_mailbox.cmd_cancel_invite(_pair_box(graph), _asked()) == {"cancelled": True}
+    assert graph.posted == ["/v1.0/me/events/e1/cancel"]
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [],
+        [_pairs_event(MAIN), _pairs_event(MAIN, id="e2")],
+        [_pairs_event(MAIN, isOrganizer=False)],
+        [_pairs_event(MAIN, isCancelled=True)],
+        [_pairs_event(STRANGER)],
+        [_pairs_event(MAIN, STRANGER)],
+        [_pairs_event()],
+    ],
+    ids=["none", "two", "invited-to", "cancelled", "stranger", "one-more", "nobody"],
+)
+def test_the_pair_cancels_nothing_else(events):
+    graph = _PairCalendar(events)
+    with pytest.raises(live_mailbox.Refused):
+        live_mailbox.cmd_cancel_invite(_pair_box(graph), _asked())
+    assert graph.posted == []
 
 
 # ── A `$batch` the guard cannot read (review of 5cb439b, r7, S1, N1, N4) ──

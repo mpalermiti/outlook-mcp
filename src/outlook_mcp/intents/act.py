@@ -33,8 +33,9 @@ The steps, in order:
 ``outlook_carry_out`` carries out ``mailbox`` plans: one-time changes to the user's own
 mailbox that reach no one and leave nothing acting. ``outlook_carry_out_far_reaching``
 carries out ``far_reaching`` ones: a tidy that adds a rule or a Focused Inbox override,
-an undo that deletes a rule tidy made (7b step 2), and an event that invites people, is
-on someone else's calendar, or changes a meeting (``plans.BUILT``; step 3).
+an undo that deletes a rule tidy made (7b step 2), an event that invites people, is on
+someone else's calendar, or changes a meeting, and a change, cancellation or answer that
+emails someone (``plans.BUILT``; step 3).
 """
 
 from __future__ import annotations

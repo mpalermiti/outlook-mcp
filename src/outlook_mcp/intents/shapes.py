@@ -451,21 +451,34 @@ def check_event_ref(value: object, where: str = "event") -> None:
 
 
 _STATE_KEYS = frozenset(
-    {"start", "end", "online", "attendees", "recurrence_end", "others_wrote", "agent_wrote"}
+    {
+        "start",
+        "end",
+        "online",
+        "attendees",
+        "recurrence_end",
+        "last_day",
+        "others_wrote",
+        "agent_wrote",
+    }
 )
 
 
 def check_state(value: object, where: str = "state") -> None:
-    """``State``: the before/after of a change, free text nested under its origin."""
+    """``State``: the before/after of a change, free text nested under its origin. A
+    series' ``recurrence_end`` is in its own zone; ``last_day`` is the person's date."""
     if not isinstance(value, dict) or set(value) - _STATE_KEYS:
-        raise _fail(where, "must be a State: start, end, online, attendees, recurrence_end")
+        raise _fail(
+            where, "must be a State: start, end, online, attendees, recurrence_end, last_day"
+        )
     for origin in ("others_wrote", "agent_wrote"):
         if origin in value and (
             not isinstance(value[origin], dict) or set(value[origin]) - {"location"}
         ):
             raise _fail(f"{where}.{origin}", "holds only the location")
-    if "recurrence_end" in value:
-        check_date(value["recurrence_end"], f"{where}.recurrence_end")
+    for key in ("recurrence_end", "last_day"):
+        if key in value:
+            check_date(value[key], f"{where}.{key}")
     if "online" in value:
         check_bool(value["online"], f"{where}.online")
     for key in ("start", "end"):

@@ -44,6 +44,7 @@ from outlook_mcp.intents import agenda as intent_agenda
 from outlook_mcp.intents import brief as intent_brief
 from outlook_mcp.intents import capture_task as intent_capture_task
 from outlook_mcp.intents import catch_up as intent_catch_up
+from outlook_mcp.intents import change_meeting as intent_change_meeting
 from outlook_mcp.intents import compose as intent_compose
 from outlook_mcp.intents import envelope as intent_envelope
 from outlook_mcp.intents import exact as intent_exact
@@ -2633,8 +2634,8 @@ async def outlook_schedule(
 ) -> dict:
     """Plan an event on your calendar or a shared one. Changes nothing: returns `says` to
     approve and a plan_id. start, end: 2026-12-04T15:00 or +2h; or length (45m, 2h). key:
-    your own booking ref, never an event id; its event is changed, not doubled. Other
-    events can't move yet. people: addresses to invite."""
+    your own booking ref, never an event id; its event is changed, not doubled (any other:
+    outlook_change_meeting). people: addresses to invite."""
     return await intent_schedule.plan_schedule(
         _get_graph_client(ctx),
         title=title,
@@ -2647,6 +2648,59 @@ async def outlook_schedule(
         key=key,
         people=people,
         calendar=calendar,
+        config=_get_config(ctx),
+        signed_in=auth.saved_username(),
+        loaded_tools=LOADED_TOOLS,
+    )
+
+
+@mcp.tool()
+@_compact_answer
+@_wrap_tool_errors
+async def outlook_change_meeting(
+    ctx: Context,
+    meeting: str,
+    do: Literal[
+        "update",
+        "cancel",
+        "skip",
+        "end_series",
+        "accept",
+        "decline",
+        "tentative",
+        "propose_time",
+    ],
+    scope: Literal["occurrence", "series"] = "occurrence",
+    start: str | None = None,
+    end: str | None = None,
+    length: str | None = None,
+    title: str | None = None,
+    place: str | None = None,
+    add: list[str] | None = None,
+    remove: list[str] | None = None,
+    end_after: str | None = None,
+    note: str | None = None,
+    tell_organizer: bool = True,
+) -> dict:
+    """Plan one change to an event. Changes nothing: returns `says` to approve and a plan_id.
+    meeting: an event id. Your own: update (start: 2026-12-04T15:00; add, remove:
+    addresses), cancel, skip one occurrence, end_series (end_after: last date). Others':
+    accept, decline, tentative, propose_time."""
+    return await intent_change_meeting.plan_change(
+        _get_graph_client(ctx),
+        meeting=meeting,
+        do=do,
+        scope=scope,
+        start=start,
+        end=end,
+        length=length,
+        title=title,
+        place=place,
+        add=add,
+        remove=remove,
+        end_after=end_after,
+        note=note,
+        tell_organizer=tell_organizer,
         config=_get_config(ctx),
         signed_in=auth.saved_username(),
         loaded_tools=LOADED_TOOLS,
