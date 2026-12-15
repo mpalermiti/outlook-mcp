@@ -13,8 +13,8 @@ meeting is answered, cancelled or moved the same way whichever tool planned it:
    material that changed refuses the whole plan, before any write.
 2. Each item is its own write, marked in flight first. Once one has been written, the next
    is read again just before its own write, and one that changed meanwhile is reported
-   ``failed`` and left alone: the plan's other writes take time, and an answer or a
-   cancellation has no precondition Graph could check.
+   ``failed`` and left alone: the plan's other writes take time. An answer also names the
+   version just read, which Graph holds it to; a cancellation has only the read.
 3. An item that fails never stops or repeats another: each has its own result, and a write
    whose outcome Graph never gave is never sent again.
 """
@@ -71,6 +71,10 @@ BY_HAND = {
     "stranger_invite": (
         "From people you haven't written to, so an answer would tell them this address reads its "
         "mail. outlook_change_meeting answers one without telling them."
+    ),
+    "gone": (
+        "Not on your calendar any more: cancelled, deleted, or already declined, since Outlook "
+        "takes a declined invitation off."
     ),
     "unreadable": "Graph didn't return what this plan needs to know. Try again, or use Outlook.",
 }
@@ -304,6 +308,10 @@ def answered(
 # ── Carrying it out, one item at a time ───────────────────────────────────
 
 NOT_READ = "It couldn't be read again before its write, so it was left alone."
+# An invitation that reads 404: a declined one leaves the calendar, as a cancelled one does.
+NOT_ON_CALENDAR = (
+    "No longer on your calendar: cancelled, deleted, or already declined. Nothing was sent now."
+)
 CHANGED_SINCE = "It changed while the others were being done, so it was left alone ({what})."
 # What an item ends as before any write: its status, code and message.
 Held = Mapping[int, tuple[str, str, str]]
@@ -359,6 +367,14 @@ def _live(reply: dict | GraphAPIError, primary: str) -> Live | None:
     return Live(reply, on_primary(reply, primary))
 
 
+def _settle(claim: Claim, index: int, item: Mapping[str, Any], live: Live) -> dict | None:
+    """``change_meeting.settle``, saying of an invitation that is gone what that can mean."""
+    settled = change_meeting.settle(claim, index, item, live)
+    if settled is not None and live.body is None and item["role"] == "attendee":
+        return act.item_result_for(claim, index, "gone", settled["code"], NOT_ON_CALENDAR)
+    return settled
+
+
 async def run(
     graph: IntentGraph,
     claim: Claim,
@@ -398,7 +414,7 @@ async def run(
             result(index, "not_attempted", "not_read", NOT_READ)
             continue
         try:
-            settled = change_meeting.settle(claim, index, changes[index], live)
+            settled = _settle(claim, index, changes[index], live)
         except PlanRefusedError as refusal:
             changed.append(str(refusal.fields["changes"]))
             continue
@@ -433,7 +449,7 @@ async def run(
             if item["event"]["series_master_id"] in changed_series:
                 item = _as_read_first(item, live, again)
             try:
-                settled = change_meeting.settle(claim, index, item, again)
+                settled = _settle(claim, index, item, again)
                 claim.check_live_route({**untouched, index: change_meeting.facts_of(again)})
             except PlanRefusedError as refusal:
                 what = CHANGED_SINCE.format(what=refusal.fields["changes"])

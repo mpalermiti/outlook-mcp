@@ -28,9 +28,11 @@ from outlook_mcp.errors import PermissionDeniedError, PlanRefusedError, ReadOnly
 from outlook_mcp.intents import (
     act,
     budget,
+    change_meeting,
     clear_time,
     envelope,
     ids,
+    many_events,
     plans,
     private,
     receipts,
@@ -864,6 +866,54 @@ async def test_one_changed_while_others_were_done_is_left_alone(box, plan_store,
     done = await carry(box, plan_store, env)
     assert [path.split("/")[3] for _, path in writes(box)] == [eid(1), eid(3)]
     assert statuses(done) == [("done", None), ("failed", "changed_since"), ("done", None)]
+
+
+async def test_a_window_cleared_in_two_runs_reports_what_the_first_did(box, plan_store):
+    """Declined and cancelled events are off the calendar by the second run: they are
+    ``already_done``, not "gone", and nothing is sent twice."""
+    invite(box, 1, 10)
+    meeting(box, 2, 11)
+    invite(box, 3, 12)
+    env = await plan(box, plan_store)
+
+    class Two(plans.ActDeadline):
+        def may_start(self) -> bool:
+            return len(box.writes) < 2
+
+    done = await carry(box, plan_store, env, deadline=Two())
+    assert [s for s, _ in statuses(done)] == ["done", "done", "not_attempted"]
+    assert set(box.events) == {eid(3)}
+    again = await carry(box, plan_store, env)
+    assert [s for s, _ in statuses(again)] == ["already_done", "already_done", "done"]
+    assert len(box.told) == len(box.writes) == 3
+
+
+async def test_one_gone_since_says_what_it_may_have_been(box, plan_store):
+    """An invitation may have been declined by hand; a meeting of the user's own can't be."""
+    invite(box, 1, 10)
+    meeting(box, 2, 11)
+    invite(box, 3, 12)
+    env = await plan(box, plan_store)
+    del box.events[eid(1)], box.events[eid(2)]
+    done = await carry(box, plan_store, env)
+    assert [s for s, _ in statuses(done)] == ["gone", "gone", "done"]
+    assert done["items"][0]["message"] == many_events.NOT_ON_CALENDAR
+    assert done["items"][1]["message"] == change_meeting.GONE
+
+
+@pytest.mark.parametrize("how", ["decline", "cancel"])
+async def test_answers_name_the_version_just_read_and_cancellations_none(box, plan_store, how):
+    """Graph holds an answer to it (P-B1 b); on ``/cancel`` it is unmeasured."""
+    invite(box, 1, 10)
+    invite(box, 2, 11)
+    meeting(box, 3, 12)
+    env = await plan(box, plan_store, how)
+    box.resave(eid(1)), box.resave(eid(2))
+    now = {eid(n): box.events[eid(n)]["@odata.etag"] for n in (1, 2)}
+    done = await carry(box, plan_store, env)
+    assert {s for s, _ in statuses(done)} == {"done"}
+    sent = {w.path.split("/")[3]: w.headers.get("if-match") for w in box.writes}
+    assert sent == ({**now, eid(3): None} if how == "cancel" else now)
 
 
 async def test_an_event_of_your_own_someone_joined_is_never_deleted(box, plan_store):

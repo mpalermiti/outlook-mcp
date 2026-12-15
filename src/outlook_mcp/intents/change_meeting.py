@@ -201,6 +201,7 @@ UNRECORDABLE = (
     "Change it in Outlook."
 )
 GONE = "Already cancelled or deleted: nothing was sent."
+NO_VERSION = "Graph gave this event without its version, so nothing was sent. Try again."
 
 
 # ── Typed input (§3, §12.9) ───────────────────────────────────────────────
@@ -1258,7 +1259,7 @@ _ROWS = {
     "tentative": "respond",
 }
 # 4xx answers that don't say nothing went out: a 408 can follow a write Graph made, and
-# so can a 409 to a POST, which has no precondition to conflict with.
+# so can a 409 to a POST: a stale version is refused with a 412 (P-B1 b), never a 409.
 _POST_UNSURE = frozenset({408, 409})
 _PATCH_UNSURE = frozenset({408})
 
@@ -1460,7 +1461,11 @@ async def write_item(
     graph: IntentGraph, claim: Claim, index: int, item: Mapping[str, Any], live: Live
 ) -> tuple[dict, bool]:
     """One item's one write, after ``settle`` let it through: its ``ItemResult``, and
-    whether the run should stop. Never sent again unless Graph answered 429."""
+    whether the run should stop. Never sent again unless Graph answered 429.
+
+    An answer names the version ``live`` was read with, which Graph holds it to (P-B1 b,
+    live 2026-12-15): one changed since is refused, and no one is told. Not the planned
+    version, which Outlook moves by itself. ``/cancel`` names none: it is unmeasured."""
     event, action, body = item["event"], item["action"], live.body
     path = event_path(event["id"])
     etag = event["etag"]
@@ -1482,8 +1487,12 @@ async def write_item(
         ending = {"recurrence": _ending(body, item["after"]["recurrence_end"])}
         call = lambda: graph.write("PATCH", path, ending, if_match=etag)  # noqa: E731
     elif item["role"] == "attendee":
-        answer = _answer_body(item)
-        call = lambda: graph.write("POST", f"{path}/{_ANSWER_PATH[action]}", answer)  # noqa: E731
+        answer, read = _answer_body(item), private.etag(body.get("@odata.etag"))
+        if read is None:
+            failed = act.item_result_for(claim, index, "failed", "no_version", NO_VERSION)
+            return failed, False
+        to = f"{path}/{_ANSWER_PATH[action]}"
+        call = lambda: graph.write("POST", to, answer, if_match=read)  # noqa: E731
     elif event["attendees"]:
         note = item["agent_wrote"]["note"]
         comment = {} if note is None else {"comment": note}

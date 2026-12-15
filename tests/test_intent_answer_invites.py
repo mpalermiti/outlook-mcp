@@ -885,6 +885,71 @@ async def test_one_changed_while_the_others_went_out_is_left_alone(box, plan_sto
     assert done["outcome"] == "partly_carried_out"
 
 
+async def test_each_answer_names_the_version_read_just_before_it(box, plan_store):
+    """Outlook saved every invitation again after the first answer: the others go out
+    under the versions they have then."""
+    env = await ten(box, plan_store)
+    sent_under = []
+
+    def saved_again(before):
+        row = box.events[event_id(before + 1)]
+        sent_under.append(row["@odata.etag"])
+        for n in range(before + 2, 4):
+            box.resave(event_id(n))
+
+    box.on_write = saved_again
+    done = await carry(box, plan_store, env)
+    assert [s for s, _ in statuses(done)] == ["done"] * 3
+    assert [w.headers.get("if-match") for w in box.writes] == sent_under
+    planned = [item["event"]["etag"] for item in items(plan_store, env)]
+    assert sent_under[0] == planned[0] and not set(sent_under[1:]) & set(planned)
+
+
+async def test_one_changed_between_its_last_read_and_its_answer_sends_nothing(box, plan_store):
+    """Graph refuses that one (412); the others go ahead, and it can be tried again."""
+    env = await ten(box, plan_store)
+    box.on_write = lambda before: before == 1 and box.resave(event_id(2))
+    done = await carry(box, plan_store, env)
+    assert statuses(done) == [("done", None), ("failed", "changed_since"), ("done", None)]
+    assert len(box.told) == 2
+    box.on_write = None
+    again = await carry(box, plan_store, env)
+    assert [s for s, _ in statuses(again)] == ["already_done", "done", "already_done"]
+    assert len(box.told) == 3
+
+
+async def test_a_declined_invitation_is_gone_and_a_rerun_still_says_it_was_done(box, plan_store):
+    """Outlook takes it off the calendar, so a later look at it is a 404. What this plan
+    declined is ``already_done`` on a rerun, never "cancelled", and is not sent again."""
+    env = await ten(box, plan_store, answer="decline")
+    done = await carry(box, plan_store, env, deadline=after(2, box))
+    assert [s for s, _ in statuses(done)] == ["done", "done", "not_attempted"]
+    assert set(box.events) == {event_id(3)}
+    again = await carry(box, plan_store, env)
+    assert [s for s, _ in statuses(again)] == ["already_done", "already_done", "done"]
+    assert len(box.told) == 3 and answered(box) == [event_id(n) for n in (1, 2, 3)]
+
+
+async def test_one_the_person_declined_since_is_not_called_cancelled(box, plan_store):
+    """A 404 can't say which: cancelled, deleted, or declined by hand."""
+    env = await ten(box, plan_store, answer="decline")
+    del box.events[event_id(2)]
+    done = await carry(box, plan_store, env)
+    assert [s for s, _ in statuses(done)] == ["done", "gone", "done"]
+    assert done["items"][1]["message"] == many_events.NOT_ON_CALENDAR
+    assert "declined" in many_events.NOT_ON_CALENDAR
+
+
+async def test_declining_again_by_id_says_why_there_is_nothing_to_answer(box, plan_store):
+    env = await ten(box, plan_store, answer="decline")
+    await carry(box, plan_store, env)
+    ids_ = [event_id(n) for n in (1, 2, 3)]
+    again = await plan(box, plan_store, "decline", event_ids=ids_)
+    assert (again["outcome"], again["plan_id"]) == ("nothing_to_do", None)
+    assert again["understood"]["left_out"] == {"gone": 3}
+    assert "declined" in again["understood"]["by_hand"]["gone"]
+
+
 async def test_one_cancelled_or_answered_meanwhile_is_reported_and_left(box, plan_store):
     env = await ten(box, plan_store, 4)
 

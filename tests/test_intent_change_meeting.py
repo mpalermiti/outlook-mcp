@@ -1872,16 +1872,73 @@ async def test_an_answer_given_since_is_already_so_and_sends_nothing(box, plan_s
 
 
 @pytest.mark.parametrize("case", CASES)
-async def test_if_match_is_on_every_patch_and_on_nothing_else(box, plan_store, case):
-    """Graph enforces it on a PATCH (P-B1a); on an answer or a cancellation it is unproven
-    (P-B1 b), so the read before it is the precondition."""
+async def test_if_match_is_on_every_patch_and_answer_and_on_nothing_else(box, plan_store, case):
+    """Graph enforces it on a PATCH (P-B1a) and on an answer (P-B1 b, live 2026-12-15). It
+    ignores it on a delete (P-B6), and a cancellation is unmeasured: the read before either
+    is the precondition."""
     kind, call, *_ = CASES[case]
     make(box, kind)
     env = await plan(box, plan_store, **call)
     await carry(box, plan_store, env)
     (write,) = writes(box)
     etag = the_item(env)["event"]["etag"]
-    assert write.headers.get("if-match") == (etag if write.method == "PATCH" else None)
+    held = write.method == "PATCH" or write.path.split("/")[-1] in ANSWER_PATHS
+    assert write.headers.get("if-match") == (etag if held else None)
+
+
+ANSWER_PATHS = ("accept", "decline", "tentativelyAccept")
+ANSWERS = {
+    "accept": {},
+    "decline": {},
+    "tentative": {},
+    "propose_time": MOVE,
+    "untold": {"do": "accept", "tell_organizer": False},
+}
+
+
+@pytest.mark.parametrize("case", ANSWERS)
+async def test_an_answer_names_the_version_just_read_not_the_planned_one(box, plan_store, case):
+    """Outlook saves an event again by itself: with nothing a person sees changed, the
+    answer still goes, under the version read just before it."""
+    call = {"do": case, **ANSWERS[case]}
+    make(box, "invited")
+    env = await plan(box, plan_store, **call)
+    planned = the_item(env)["event"]["etag"]
+    box.resave(ONE)
+    now = box.events[ONE]["@odata.etag"]
+    done = await carry(box, plan_store, env)
+    (write,) = writes(box)
+    assert write.headers.get("if-match") == now != planned
+    assert result_of(done)["status"] == "done"
+
+
+@pytest.mark.parametrize("case", ANSWERS)
+async def test_a_change_between_the_read_and_the_answer_sends_nothing(box, plan_store, case):
+    """Moved by its organizer after the last read: Graph refuses the answer (412), and no
+    one is told."""
+    call = {"do": case, **ANSWERS[case]}
+    make(box, "invited")
+    env = await plan(box, plan_store, **call)
+
+    def moved_just_after_the_read(seen, match):
+        box.resave(ONE)
+        return dict(box.calendars[PRIMARY])
+
+    box.graph.on(r"/me/events/([^/]+)/calendar", moved_just_after_the_read)
+    done = await carry(box, plan_store, env)
+    assert (result_of(done)["status"], result_of(done)["code"]) == ("failed", "changed_since")
+    assert len(writes(box)) == 1 and box.told == []
+    assert box.events[ONE]["responseStatus"]["response"] == "none"
+
+
+async def test_an_answer_without_a_version_to_name_is_not_sent(box, plan_store):
+    """Graph's reply left the version out, so nothing could hold the answer to it."""
+    make(box, "invited")
+    env = await plan(box, plan_store, "accept")
+    box.events[ONE]["@odata.etag"] = None
+    done = await carry(box, plan_store, env)
+    assert (result_of(done)["status"], result_of(done)["code"]) == ("failed", "no_version")
+    assert writes(box) == [] and box.told == []
 
 
 @pytest.mark.parametrize("since", ["moved", "handed_over", "unreadable"])

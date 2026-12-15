@@ -242,9 +242,8 @@ def is_meeting_type(row: dict) -> bool:
 def is_meeting_message(row: dict) -> bool:
     """Whether a Sent Items row is a meeting request or response rather than a letter.
 
-    Probe P-SI1 settles how Graph marks these in a personal mailbox's Sent Items.
-    Until it runs, any one of three signals drops the row, so the owner's accept
-    or decline can never make a stranger known:
+    Any one of three signals drops the row, so the owner's accept or decline never
+    makes a stranger known (P-SI1):
 
     - ``@odata.type`` names ``eventMessage`` or a subtype, ignoring case;
     - ``meetingMessageType`` came back, which only meeting messages carry (the
@@ -253,11 +252,10 @@ def is_meeting_message(row: dict) -> bool:
       A letter whose subject happens to start that way is dropped too, which can
       only make someone less known, never more.
 
-    **P-SI1 release gate.** A response with no type annotation, no
-    ``meetingMessageType`` and a localized subject ("Zugesagt: …") is still read as a
-    letter, so accepting a stranger's invitation would make them known. The probe must
-    show that Graph marks responses in a personal mailbox's Sent Items by type or by
-    the cast property before a release
+    Outlook.com types the copies of invitations, cancellations and answers it keeps in
+    Sent Items (P-SI1 a, live 2026-12-15), so the first two hold whatever the language. A
+    response with no type at all and a localized subject ("Zugesagt: …") would still be
+    read as a letter; none has been seen
     (``test_p_si1_gate_a_localized_untyped_accept_does_not_make_a_stranger_known``).
     """
     if is_meeting_type(row):

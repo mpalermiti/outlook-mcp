@@ -600,7 +600,9 @@ class MeetingBox(OutlookComBox):
     master's edited and deleted occurrences, which a read gives only when ``$select`` names
     them. ``told`` lists everyone each write emailed, one entry a write: the attendees of a
     meeting its organizer changes (the old list and the new), or the organizer of one that
-    is answered with a response. What Graph really sends is the live tests' to show."""
+    is answered with a response. An answer with a stale ``If-Match`` is refused, and a
+    declined invitation leaves the calendar, as Outlook.com does both (live, 2026-12-15).
+    What Graph really sends is the live tests' to show."""
 
     told: list[frozenset[str]] = field(default_factory=list)
 
@@ -722,8 +724,15 @@ class MeetingBox(OutlookComBox):
             return error(404, "ErrorItemNotFound")
         if row["isOrganizer"] is True:
             return error(400, "ErrorInvalidRequest", "You can't respond to your own meeting")
+        if self._stale(seen, row):  # held on an answer too (P-B1 b, live 2026-12-15)
+            return error(412, "ErrorIrresolvableConflict")
         if seen.body.get("sendResponse", True):
             self._tell({row["organizer"]["emailAddress"]["address"]})
+        if match.group(2) == "decline":  # it leaves the calendar (live, 2026-12-15)
+            for other in [e for e in self.events.values() if e["seriesMasterId"] == row["id"]]:
+                del self.events[other["id"]]
+            del self.events[row["id"]]
+            return self._answer(seen, (202, None))
         row["responseStatus"] = {"response": _ANSWERS[match.group(2)], "time": utc(0)}
         row["@odata.etag"] = self.etag()
         return self._answer(seen, (202, None))
