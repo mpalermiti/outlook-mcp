@@ -427,6 +427,53 @@ async def test_nothing_found_is_an_answer_not_an_error(fake):
     assert ids_of(env) == []
 
 
+# A mailbox-wide `$search` skips Junk Email and Deleted Items (probe p51, 12-14). The line
+# said "Searched mail in every folder. Complete: nothing matched" of mail sitting in Junk.
+SKIPPED = "in every folder but Junk Email and Deleted Items (pass either as folder)"
+
+
+@pytest.mark.parametrize("kind", ["message", "thread", "file"])
+@pytest.mark.parametrize("words", ["budget", "nothinglikethis"], ids=["found", "nothing"])
+async def test_a_mailbox_wide_search_says_which_folders_it_skips(fake, kind, words):
+    env = await run(fake, kind=kind, words=words)
+    assert SKIPPED in env["coverage"], env["coverage"]
+
+
+async def test_a_search_that_did_not_finish_says_so_too(fake):
+    """The search was the one that skips them, finished or not."""
+    box = mailbox()
+    for n in range(60):
+        box.received.append(
+            received(
+                f"x{n}",
+                "stranger@unknown.example",
+                "Quarterly numbers",
+                conversation=f"conv-x{n}",
+                when="2026-11-19T09:00:00Z",
+            )
+        )
+    env = await run(fake, box, kind="message", words="quarterly")
+    assert "Complete" not in env["coverage"]
+    assert SKIPPED in env["coverage"], env["coverage"]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"kind": "message", "folder": "junkemail"},
+        {"kind": "message", "words": None},
+        {"kind": "message", "words": "<m2@mail.example.com>"},
+        {"kind": "message", "words": "<gone@mail.example.com>"},
+        {"kind": "draft"},
+    ],
+    ids=["one folder", "a listing", "a Message-ID", "a Message-ID not here", "drafts"],
+)
+async def test_a_read_that_skips_nothing_does_not_say_it_did(fake, args):
+    """A folder's own search, a listing and an exact lookup (`$filter`) read it all."""
+    env = await run(fake, **args)
+    assert "but Junk" not in env["coverage"], env["coverage"]
+
+
 async def test_a_graph_failure_is_raised(fake):
     box = mailbox()
     box.install(fake)

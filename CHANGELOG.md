@@ -4,6 +4,11 @@ All notable changes to outlook-graph-mcp are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed (preview)
+- `outlook_find` no longer says it searched every folder when it didn't. Microsoft Graph leaves Junk Email and Deleted Items out of a search over the whole mailbox (measured on a personal account, 2026-12-14), so "Searched mail in every folder. Complete: nothing matched" could be said of a message sitting in Junk. A search by words with no `folder` now says "Searched mail in every folder but Junk Email and Deleted Items (pass either as folder)". A search inside one folder, a listing without words and a lookup by Message-ID are worded as before.
+
 ## [1.37.1] — 2026-12-14
 
 ### Fixed (preview)
