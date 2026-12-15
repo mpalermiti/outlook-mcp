@@ -744,11 +744,14 @@ class ManyBox(MeetingBox):
     """MeetingBox with what a plan over many events reads: a calendar view in start order
     that pages and answers its ``$select``, an event's calendar when ``$expand`` asks for
     it (and only then, unless ``expands`` is False), and the mailbox's working hours.
-    ``on_write`` is called before each write is made, with how many came before it."""
+    ``on_write`` is called before each write is made, with how many came before it. With
+    ``siblings``, moving one occurrence gives its series' others a new version, and
+    nothing else, as a series kept in one item would."""
 
     working_hours: dict | tuple = field(default_factory=lambda: dict(WORKING_HOURS))
     expands: bool = True
     on_write: object = None
+    siblings: bool = False
 
     def fake(self) -> FakeGraph:
         graph = super().fake()
@@ -788,7 +791,13 @@ class ManyBox(MeetingBox):
 
     def _patch_event(self, seen, match):
         self._writing()
-        return super()._patch_event(seen, match)
+        answer = super()._patch_event(seen, match)
+        row = self.events.get(match.group(1), {})
+        if self.siblings and row.get("seriesMasterId"):
+            for other in self.events.values():
+                if other["seriesMasterId"] == row["seriesMasterId"] and other is not row:
+                    other["@odata.etag"] = self.etag()
+        return answer
 
     def _delete_event(self, seen, match):
         self._writing()

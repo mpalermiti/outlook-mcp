@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from outlook_mcp.errors import GraphAPIError, PlanRefusedError
-from outlook_mcp.intents import act, change_meeting, plans
+from outlook_mcp.intents import act, change_meeting, plans, private
 from outlook_mcp.intents.budget import BudgetExhausted
 from outlook_mcp.intents.change_meeting import Live
 from outlook_mcp.intents.draft_summary import (
@@ -337,6 +337,21 @@ def one_change(
     }
 
 
+def _as_read_first(item: Mapping[str, Any], first: Live, again: Live) -> Mapping[str, Any]:
+    """``item`` with its event's version now, when only the version moved since this call
+    first read it: Outlook gives a series' occurrences a new one when another of them is
+    moved, which this run just did. Anything else in it that moved keeps the old version,
+    which refuses the change."""
+
+    def content(live: Live) -> dict:
+        return {k: v for k, v in (live.body or {}).items() if not k.startswith("@odata.")}
+
+    version = private.etag((again.body or {}).get("@odata.etag"))
+    if version is None or content(first) != content(again):
+        return item
+    return {**item, "event": {**item["event"], "etag": version}}
+
+
 def _live(reply: dict | GraphAPIError, primary: str) -> Live | None:
     """An item as read now; ``None`` when it couldn't be."""
     if isinstance(reply, GraphAPIError):
@@ -402,6 +417,7 @@ async def run(
             result(index, status, code, message)
 
     wrote = False
+    changed_series: set[str] = set()
     for index in sorted(ready, key=order):
         live, item = ready[index], changes[index]
         if wrote and deadline.may_start():
@@ -414,6 +430,8 @@ async def run(
             if again is None:
                 result(index, "not_attempted", "not_read", NOT_READ)
                 continue
+            if item["event"]["series_master_id"] in changed_series:
+                item = _as_read_first(item, live, again)
             try:
                 settled = change_meeting.settle(claim, index, item, again)
                 claim.check_live_route({**untouched, index: change_meeting.facts_of(again)})
@@ -430,4 +448,6 @@ async def run(
             continue
         results[index], _ = await change_meeting.write_item(graph, claim, index, item, live)
         wrote = True
+        if item["event"]["series_master_id"] is not None:
+            changed_series.add(item["event"]["series_master_id"])
     return [results[index] for index in range(len(changes))]

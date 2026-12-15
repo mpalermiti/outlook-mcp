@@ -711,7 +711,6 @@ def test_act_ceilings():
     assert plans.TIDY_TARGET_READS == len(tidy.WELL_KNOWN_READ) + 1 + tidy.FOLDER_DEPTH_MAX
     tidy_read = make("tidy", ids=[f"AAMkM{n}" for n in range(100)], action="mark_read")
     assert plans.act_ceiling(tidy_read) == 104
-    assert plans.act_ceiling(make("clear_time", [clear_item(n=n) for n in range(20)])) == 42
     # 7a step 4: a schedule plan reads at most 3 and writes once; undo reads each item
     # (again alone if its batch reply doesn't confirm the id family), an event's calendar,
     # and writes it, plus the default calendar. When mail moves back (review of #299,
@@ -721,6 +720,10 @@ def test_act_ceilings():
     # isn't confirmed, read again before their own write, and written.
     many = [invite_item(send_response=True, n=n) for n in range(20)]
     assert plans.act_ceiling(make("answer_invites", many)) == 84
+    cleared = [clear_item(n=n) for n in range(20)]
+    assert plans.act_ceiling(make("clear_time", cleared)) == 84
+    # A move reads the window it moves things to once more, two pages.
+    assert plans.act_ceiling({**make("clear_time", cleared), "how": "move"}) == 86
     assert plans.act_ceiling(make("undo", [reverse_op()] * 3)) == 16 + plans.TIDY_TARGET_READS
     two_folders = [reverse_op(), reverse_op(to_folder="AAMkReceipts")]
     assert plans.act_ceiling(make("undo", two_folders)) == 12 + 5 + 2 * 11
@@ -752,8 +755,10 @@ def test_a_type_not_built_for_its_route_needs_a_later_version(monkeypatch):
     # §12.8: `BUILT` names the types each route carries out in this version. A type it
     # doesn't name is for review only, and that reason comes first, whatever else is
     # withheld.
-    monkeypatch.setattr(plans, "BUILT", SHIPPED_BUILT)
-    every = frozenset({"tidy", "schedule", "undo", "change_meeting", "answer_invites"})
+    # Every type is built since 7b-2 step 4, so a version without clear_time stands in.
+    without = {route: types - {"clear_time"} for route, types in SHIPPED_BUILT.items()}
+    monkeypatch.setattr(plans, "BUILT", without)
+    every = frozenset(plans.PLAN_TYPES)
     assert SHIPPED_BUILT == {"mailbox": every, "far_reaching": every}
     guest = ("s@example.com",)
     plan = make("clear_time", [clear_item(action="cancel", attendees=guest, notify=guest)])

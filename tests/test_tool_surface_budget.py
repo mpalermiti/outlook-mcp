@@ -631,8 +631,13 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # arguments. The seventeen are 2,986; default + intents 88 / 14,191; `intents` alone
 # 26 / 4,190; all groups 95 / 15,346. Raised by its 205 alone: 2,782 to 2,987, 13,988 to
 # 14,193, and `intents` alone 4,002 to 4,207. The instructions are unchanged.
-INTENT_TOOLS_CEILING = 2_987
-INTENTS_SELECTION_CEILING = 14_193
+# `outlook_clear_time` (§12.11), the same step: 187, a 352-character description, which
+# says what each `how` does to whose events, and a 72 schema, six arguments. The eighteen
+# are 3,173; default + intents 89 / 14,379; `intents` alone 27 / 4,377; all groups
+# 96 / 15,534. Raised by its 187 alone: 2,987 to 3,174, 14,193 to 14,380, and `intents`
+# alone 4,207 to 4,394. The instructions are unchanged: the plan bullet covers both.
+INTENT_TOOLS_CEILING = 3_174
+INTENTS_SELECTION_CEILING = 14_380
 
 # `intents` on its own (the contracts' template selection, §10.7): the intent tools,
 # the follow-up core of seven classic tools their suggestions point to (§10.5) and
@@ -643,8 +648,9 @@ INTENTS_SELECTION_CEILING = 14_193
 # step 2), raised by its 122; 24 / 3,694 on merging 1.36.2 (send 93, carry_out 111 and
 # carry_out_far_reaching 114, one-row descriptions), so step 2's raise is its 114;
 # 25 / 3,985 with change_meeting (7b-2 step 3b), raised by that step's 274; 26 / 4,190
-# with answer_invites (7b-2 step 4), raised by its 205.
-INTENTS_ALONE_CEILING = 4_207
+# with answer_invites (7b-2 step 4), raised by its 205; 27 / 4,377 with clear_time (the
+# same step), raised by its 187.
+INTENTS_ALONE_CEILING = 4_394
 
 
 def test_the_intent_tools_fit_their_own_ceiling_and_leave_the_default_alone():

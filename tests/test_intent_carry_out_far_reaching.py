@@ -617,7 +617,9 @@ async def test_a_rule_plan_is_refused_by_the_mailbox_tool(box, plan_store):
 
 
 def test_built_names_the_plan_types_per_route():
-    every = frozenset({"tidy", "schedule", "undo", "change_meeting", "answer_invites"})
+    every = frozenset(
+        {"tidy", "schedule", "undo", "change_meeting", "answer_invites", "clear_time"}
+    )
     assert plans.BUILT == {"mailbox": every, "far_reaching": every}
 
 
@@ -676,14 +678,14 @@ async def test_both_act_tools_refuse_an_unknown_or_unregistered_type(
     assert requests(box) == 0
 
 
-async def test_clearing_time_is_not_built_on_either_tool(box, plan_store, monkeypatch):
-    """answer_invites and clear_time are step 4's."""
+async def test_a_type_no_version_built_is_refused_by_both_tools(box, plan_store, monkeypatch):
+    """Every type is built since 7b-2 step 4, so a version without clear_time stands in."""
     from tests.intent_plan_fakes import SHIPPED_BUILT, clear_item, make, register_kinds
 
     register_kinds(monkeypatch)
     plan = make("clear_time", [clear_item()])
-    # The stand-ins count every type as built; this version's own table says otherwise.
-    monkeypatch.setattr(plans, "BUILT", SHIPPED_BUILT)
+    without = {route: types - {"clear_time"} for route, types in SHIPPED_BUILT.items()}
+    monkeypatch.setattr(plans, "BUILT", without)
     assert plans.blocked_for(Config(), plan)["later_version"] is True
     with pytest.raises(PlanRefusedError) as refused:
         plan_store.issue(plan)

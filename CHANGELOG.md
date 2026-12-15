@@ -43,6 +43,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   - A series still unanswered is answered once, for every occurrence, and the summary says so. An unanswered occurrence of an answered series is answered alone.
   - Without `mail_send`, the answers are planned without telling the organizers, and the summary says so; with a `note`, the plan comes back for review only.
   - Carrying out reads every invitation again. One that moved, was renamed, or has another organizer or calendar refuses the plan, before anything is sent. Then each answer is its own write, read once more just before it: one that changed meanwhile is left alone. A failed answer stops none of the others, and one whose outcome Graph didn't give is reported as `unknown_outcome` and never sent again.
+- `outlook_clear_time` plans freeing a window of time, for you to approve (7b-2 step 4). Tools: 95 to 96; still 71 by default.
+  - `window` is up to 14 days of your primary calendar, at most 20 events. Events shown as free, declined or cancelled take no time and aren't touched; all-day events and those already begun are left alone.
+  - `how` is `decline` or `tentative` (the invitations; your own events stay), `cancel` (invitations declined, your meetings cancelled, your events nobody else is on deleted) or `move` (your own events, to `move_to`; the invitations stay).
+  - The summary gives each kind of effect its own line and counts everyone it could email: "Can't be undone: cancel 2 meetings, emailing 7 people". It names the meetings it cancels, in order, and ends "and 3 more, listed in the answer" when they don't all fit. Each meeting it moves has a line with its new time; a plan whose meetings don't all fit is refused.
+  - A moved event goes to the earliest free slot of its own length in `move_to`, inside the working hours set in your mailbox (Monday to Friday, 09:00 to 17:00, when they can't be read; the summary says which). Other people's free time isn't checked, and the summary says so.
+  - A stranger's invitation is never answered, as in `outlook_answer_invites`. Without `mail_send`, invitations are answered without telling the organizers; a cancellation, a move or a note that would email someone comes back for review only.
+  - Carrying out is as for `outlook_answer_invites`: everything is read again first, each event is its own write, checked once more just before it, sent once, and one that fails stops none of the others. Events nobody else is on go first. A new time taken since leaves that event where it was.
+  - An event of your own that was moved can be undone; a meeting that emailed people, and anything deleted, can't.
 - `outlook_schedule` points to `outlook_change_meeting` when its `key` is an event's id, or names a meeting someone else organizes.
 
 ### Fixed (preview)

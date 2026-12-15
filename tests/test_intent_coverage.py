@@ -589,6 +589,7 @@ def test_descriptions_claim_no_more_than_the_answer_holds():
         "outlook_schedule",
         "outlook_change_meeting",
         "outlook_answer_invites",
+        "outlook_clear_time",
         "outlook_undo",
     }
     intent = [

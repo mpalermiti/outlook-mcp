@@ -124,6 +124,7 @@ EXPECTED_TOOLS = [
     "outlook_schedule",
     "outlook_change_meeting",
     "outlook_answer_invites",
+    "outlook_clear_time",
     "outlook_undo",
     "outlook_carry_out",
     "outlook_carry_out_far_reaching",

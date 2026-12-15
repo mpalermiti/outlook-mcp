@@ -46,6 +46,7 @@ from outlook_mcp.intents import brief as intent_brief
 from outlook_mcp.intents import capture_task as intent_capture_task
 from outlook_mcp.intents import catch_up as intent_catch_up
 from outlook_mcp.intents import change_meeting as intent_change_meeting
+from outlook_mcp.intents import clear_time as intent_clear_time
 from outlook_mcp.intents import compose as intent_compose
 from outlook_mcp.intents import envelope as intent_envelope
 from outlook_mcp.intents import exact as intent_exact
@@ -2733,6 +2734,34 @@ async def outlook_answer_invites(
         all_known=all_known,
         note=note,
         unless_clash=unless_clash,
+        tell_organizer=tell_organizer,
+        config=_get_config(ctx),
+        signed_in=auth.saved_username(),
+        loaded_tools=LOADED_TOOLS,
+    )
+
+
+@mcp.tool()
+@_compact_answer
+@_wrap_tool_errors
+async def outlook_clear_time(
+    ctx: Context,
+    window: str,
+    how: Literal["decline", "tentative", "cancel", "move"],
+    move_to: str | None = None,
+    note: str | None = None,
+    tell_organizer: bool = True,
+) -> dict:
+    """Plan freeing a window (up to 14 days, 20 events). Changes nothing: returns `says` to
+    approve and a plan_id. decline or tentative: answers invitations, leaves your own events.
+    cancel: declines invitations, cancels your meetings, deletes your other events. move: puts
+    your events in free working hours of move_to (a window). Strangers are never answered."""
+    return await intent_clear_time.plan_clear(
+        _get_graph_client(ctx),
+        window=window,
+        how=how,
+        move_to=move_to,
+        note=note,
         tell_organizer=tell_organizer,
         config=_get_config(ctx),
         signed_in=auth.saved_username(),

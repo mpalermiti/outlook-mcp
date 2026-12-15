@@ -73,8 +73,10 @@ ROUTE_OF_TOOL = {tool: route for route, tool in ACT_TOOLS.items()}
 # checked three times, each failing closed: when planning (`blocked_for`), by
 # `store.issue`, and by both act tools before any request (`plan_not_built`).
 # 7b step 2 added tidy and undo on the far-reaching route, step 3 schedule and
-# change_meeting (on both), and step 4 answer_invites.
-_BUILT_TYPES = frozenset({"tidy", "schedule", "undo", "change_meeting", "answer_invites"})
+# change_meeting (on both), and step 4 answer_invites and clear_time: every plan type.
+_BUILT_TYPES = frozenset(
+    {"tidy", "schedule", "undo", "change_meeting", "answer_invites", "clear_time"}
+)
 BUILT: dict[str, frozenset[str]] = {MAILBOX: _BUILT_TYPES, FAR_REACHING: _BUILT_TYPES}
 # A tidy rule's actions that stay unbuilt whatever `BUILT` says of tidy (§12.12): a
 # rule that marks new mail read, or deletes it unread, could answer read-receipt
@@ -910,7 +912,8 @@ CHANGE_MEETING_ACT_REQUESTS = 6
 # A plan over many events (§12.10, §12.11) reads each one with the rest, again alone when
 # the batch doesn't confirm the id family, and again just before its own write, then writes
 # it: 4 an event, and 4 for the primary calendar's id, with room.
-MANY_EVENTS = frozenset({"answer_invites"})
+MANY_EVENTS = frozenset({"answer_invites", "clear_time"})
+MOVE_VIEW_READS = 2  # a move reads the window it moves things to again
 
 
 # A tidy that keeps acting (§12.8): a rule's first page of the rules listing read before
@@ -933,7 +936,7 @@ def act_ceiling(plan: Mapping[str, Any]) -> int:
     is read as change_meeting reads it), and when mail moves, the well-known folders' ids
     and each folder mail goes back to with its parents (review of #299, R1), and when a
     rule is deleted, the inbox rules listing (``UNDO_RULE_LISTING_READS``); a plan over
-    many events 4 per event + 4; the others 2 per item + 2."""
+    many events 4 per event + 4, and a move's window again; the others 2 per item + 2."""
     count = item_count(plan)
     if plan["type"] == "tidy":
         reads = TIDY_TARGET_READS if plan.get("action") in _TIDY_MOVES else 0
@@ -954,5 +957,5 @@ def act_ceiling(plan: Mapping[str, Any]) -> int:
             reads += UNDO_RULE_LISTING_READS
         return 4 + 4 * count + reads
     if plan["type"] in MANY_EVENTS:
-        return 4 + 4 * count
+        return 4 + 4 * count + (MOVE_VIEW_READS if plan.get("how") == "move" else 0)
     return 2 + 2 * count
