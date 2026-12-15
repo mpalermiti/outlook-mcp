@@ -32,6 +32,7 @@ from outlook_mcp.intents.reading import event_span, read_view
 from outlook_mcp.intents.resolver import open_lookup
 from outlook_mcp.intents.store import PlanStore
 from outlook_mcp.intents.transport import IntentGraph
+from tests import live_change_meeting as live
 
 pytestmark = [pytest.mark.live, pytest.mark.asyncio]
 
@@ -50,13 +51,17 @@ async def lookup(real_graph_client):
 
 
 async def _first_events(lookup, view: str, days: int) -> list[dict]:
-    """The first event of a calendar's view, and the first series, each read by its id as
-    the tools read one."""
+    """The first event of a calendar's view, the first day of a series, and that series,
+    each read by its id as the tools read one."""
     now = datetime.now(timezone.utc)
     around = now - timedelta(days=days), now + timedelta(days=days)
     rows, _ = await read_view(lookup, view, *around, change_meeting.EVENT_SELECT, pages=1)
+    repeats = next((r for r in rows if r.get("seriesMasterId")), None)
     named = [r["id"] for r in rows[:1]]
-    named += [r["seriesMasterId"] for r in rows if r.get("seriesMasterId")][:1]
+    if repeats:
+        named = list(dict.fromkeys([*named, repeats["id"], repeats["seriesMasterId"]]))
+    else:
+        live.observe("no series in the days read: no day of one was looked for by its id")
     replies = await lookup.graph.get_many([many_events.event_read(ref) for ref in named])
     for reply in replies:
         assert isinstance(reply, dict), f"refused: {getattr(reply, 'status_code', reply)}"

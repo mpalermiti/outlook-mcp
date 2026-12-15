@@ -154,28 +154,41 @@ async def purge_deleted(client, event_id: str) -> None:
             raise
 
 
-async def calendar_is_told(client, config, marker: str) -> None:
+async def calendar_is_told(client, config, marker: str, *, daily: bool = False) -> None:
     """Fail here, before anything is sent, if an event named by its id isn't found on the
     default calendar: no plan by id, and no carry-out, would go ahead. One marked event
-    nobody else is on, made, read as the tools read it, and removed."""
-    start = slot(6)
+    nobody else is on, made, read as the tools read it, and removed. With ``daily`` it is a
+    series of two days, and each day is named by its own id too."""
+    start, title, days = slot(6), f"{marker} placed", 2 if daily else 0
+    series = {
+        "pattern": {"type": "daily", "interval": 1},
+        "range": {
+            "type": "numbered",
+            "startDate": start.date().isoformat(),
+            "numberOfOccurrences": days,
+        },
+    }
     made = await create_event(
         client.sdk_client,
-        subject=f"{marker} placed",
+        subject=title,
         start=f"{typed(start)}:00",
         end=f"{typed(start + timedelta(minutes=30))}:00",
         timezone="UTC",
         body=BODY,
+        recurrence=series if daily else None,
         config=config,
     )
     try:
         for _ in range(PLACE_TRIES):
+            named = [made["event_id"]]
+            if daily:
+                named += [row["id"] for row in await events_titled(client, title, start, days)]
             async with IntentGraph(client.credential, RequestBudget(40)) as graph:
-                path, query = many_events.event_read(made["event_id"])
-                row = await graph.get(path, query)
-                planning = await event_calendars(graph, [row])
-                carrying = await still_on(graph, [(row, None)])
-            if (planning, carrying) == ([(True, None)], [True]):
+                rows = [await graph.get(*many_events.event_read(ref)) for ref in named]
+                planning = await event_calendars(graph, rows)
+                carrying = await still_on(graph, [(row, None) for row in rows])
+            found = planning == [(True, None)] * len(rows) and all(carrying)
+            if found and len(named) == 1 + days:
                 return
             await asyncio.sleep(5)
         pytest.fail("an event of the account's own was not found on its default calendar")

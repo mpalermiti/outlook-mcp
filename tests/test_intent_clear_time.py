@@ -1104,6 +1104,19 @@ async def test_an_unrelated_event_with_a_new_version_is_left_alone(box, plan_sto
     assert writes(box) == [("PATCH", f"{EVENT}{eid(1)}")]
 
 
+async def test_an_unrelated_event_saved_between_two_calls_is_not_moved(box, plan_store):
+    """Across calls too: the first moved another meeting, which explains nothing here."""
+    meeting(box, 1, 10)
+    meeting(box, 2, 11)
+    env = await plan(box, plan_store, "move")
+    done = await carry(box, plan_store, env, deadline=after(1, box))
+    assert statuses(done) == [("done", None), ("not_attempted", "deadline")]
+    box.events[eid(2)]["@odata.etag"] = box.etag()
+    with pytest.raises(PlanRefusedError, match="edited"):
+        await carry(box, plan_store, env)
+    assert writes(box) == [("PATCH", f"{EVENT}{eid(1)}")]
+
+
 async def test_a_slot_taken_since_leaves_that_one_where_it_is(box, plan_store):
     """Not moved there, nor anywhere the person didn't approve; the other still goes."""
     own(box, 1, 10, subject="First")
