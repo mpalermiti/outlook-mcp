@@ -1,6 +1,6 @@
-"""The people a calendar plan invites: for ``outlook_schedule``, and for
-``outlook_change_meeting`` when it lands (contracts, "What every 7b page holds to",
-§9.3, §12.12).
+"""The people a calendar plan invites: for ``outlook_schedule`` and
+``outlook_change_meeting`` (contracts, "What every 7b page holds to", §9.3, §12.9,
+§12.12).
 
 - **Each new invitee is named in full** by address, with the mark ``outlook_send``
   gives it: "(first time)", or "(lookalike)" and its two lines (``draft_summary``). One
