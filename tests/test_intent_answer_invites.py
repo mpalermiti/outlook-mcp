@@ -601,6 +601,16 @@ async def test_a_series_named_by_id_shows_its_next_occurrence(
     assert rows(env)[0]["start"] == item["next"]["utc"] > shapes.utc(NOW)
 
 
+async def test_a_series_yet_to_begin_is_looked_for_from_its_first_date(box, plan_store):
+    """One look, at its first month. From now on, it would take the month with nothing in
+    it and then both pages of the 150."""
+    box.series(10, host=HOST, first=120 + 50 * DAY, count=150)
+    env = await plan(box, plan_store, event_ids=[event_id(10)])
+    looks = [r.params for r in box.graph.operations if r.path.endswith("/instances")]
+    assert [p["startDateTime"][:10] for p in looks if p["$top"] == "100"] == ["2027-01-22"]
+    assert env["outcome"] == "planned"
+
+
 def skipped_a_while(box) -> None:
     """Daily since last week, its next six weeks deleted, and 250 days of it after that."""
     master = box.series(10, host=HOST, first=120 - 7 * DAY, count=0)
