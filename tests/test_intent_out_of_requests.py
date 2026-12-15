@@ -283,6 +283,25 @@ async def test_what_the_person_left_out_stays_left_out(box, plan_store, monkeypa
     assert len(writes(box)) == 2
 
 
+async def test_an_undo_leaves_one_out_and_finishes_after_the_deadline(box, plan_store, monkeypatch):
+    """An event the person left out, or one already put back, isn't read again, and that
+    once refused the rest."""
+    env = await undone(box, plan_store)
+    before = len(writes(box))
+    with monkeypatch.context() as slow:
+        slow.setattr(plans.ActDeadline, "may_start", lambda self: len(writes(box)) == before)
+        done = await carry(box, plan_store, env, skip=[1])
+    left = ("not_attempted", "deadline")
+    assert statuses(done) == [("skipped_by_request", None), ("done", None), left]
+    done = await carry(box, plan_store, env)
+    assert [row["status"] for row in done["items"]] == [
+        "skipped_by_request",
+        "already_done",
+        "done",
+    ]
+    assert len(writes(box)) == before + 2
+
+
 # ── Through the real ceilings ─────────────────────────────────────────────
 
 

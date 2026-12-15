@@ -1160,7 +1160,7 @@ skip: list[string] | None
    - The store's run state is updated after every item or batch.
 6. **Deadline.** No new batch or action starts after 45 s. The rest are `not_attempted`, and the state becomes `partly`. A 401 or 403 on the first write stops the run.
    - **The request ceiling** (§1.8; as built in 7b-2 step 4) ends a run the same way, wherever it is reached: while the plan is checked, at an item's reads, or at its write. What wasn't written is `not_attempted`, code `out_of_requests`, and every item has its result. A request is counted before it leaves, so a write the ceiling refuses was never sent: it is put back to do, never `unknown_outcome`. The same call again goes on from there. When no call has written anything yet, a later refusal doesn't say that an earlier one carried out part of the plan. All plan types share this (`act.send_one`, `send_batches`, `carry_out`); tidy's reads are all bounded, so only a plan that looks an event up on a very full calendar can get there.
-   - An undo's rerun counts an event an earlier call put back, or one left out, as nothing to write. Until step 4 it counted as "not read", which refused the rest.
+   - An undo counts an event left out by `skip`, or put back by an earlier call, as nothing to write. Until step 4 it counted as "not read", which refused the whole plan.
 7. **Return:**
    - `outcome` is `carried_out`, or `partly_carried_out`;
    - `items` is a list of ItemResult;
