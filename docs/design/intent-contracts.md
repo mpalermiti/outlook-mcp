@@ -2101,6 +2101,7 @@ Maximum **23**, under a ceiling of 30. As built since step 7a step 0, a mail sea
 - **`tab`** (`focused` or `other`, kind message): the Inbox's Focused or Other mail, §4.1's `focused`. With no folder it is the Inbox; another folder is refused. A listing sends it as the `inferenceClassification` clause. With words it is checked on what the search returned, like the sender and the dates: KQL can't name it.
 - **The coverage line:**
   - Read clause: "Listed mail in that folder, newest first." Also "mail in every folder", "the Inbox's Other mail" or "every Inbox rule".
+  - A search by words over all mail says "mail in every folder but Junk Email and Deleted Items (pass either as folder)": Graph's `$search` on `/me/messages` skips both (P-SC1, probe p51, 2026-12-14, personal account). A listing and a Message-ID lookup use `$filter` and `$orderby`, which read both (probe p52, same day), so they still say "every folder".
   - Past the cap: "Shown in part: matches lists 25 of 143 (call again with before=…)". When `limit` is lower, "raise limit, up to 25, or" comes first.
   - Empty: "Complete: nothing is there." With any filter, "… that fits"; for rules, "there are no Inbox rules".
   - Rules: "Complete: every Inbox rule is listed, by name only", with "(outlook_list_rules shows what each does)" when it is loaded. A rule item is its name, state and place, not what it does (review N4).

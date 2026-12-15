@@ -46,7 +46,8 @@ fake = agenda_t.fake  # the same FakeGraph fixture every intent test uses
 # hold two calendars and one To Do list, where the test account holds three and
 # four, so the request saving here is the floor of it.
 SCENARIOS = {
-    "find message": (lambda f: find_t.run(f, kind="message", words="invoice"), 600, 1, 2),
+    # 600 until the line said which folders a search skips (+57, p51): "every folder" was untrue.
+    "find message": (lambda f: find_t.run(f, kind="message", words="invoice"), 657, 1, 2),
     "find person": (lambda f: find_t.run(f, kind="person", words="sam"), 1818, 6, 9),
     "find event": (
         lambda f: find_t.run(f, kind="event", words="standup", window="+7d"),

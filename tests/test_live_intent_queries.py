@@ -313,6 +313,24 @@ async def test_search_ids_are_regular_until_translated_to_the_list_ids(lookup):
     assert lookup.graph.id_family.family == "immutable"
 
 
+async def test_a_mailbox_wide_search_skips_deleted_mail_and_the_folder_finds_it(lookup):
+    """What find's coverage line says (probe p51, 12-14): `$search` over all mail leaves
+    Deleted Items and Junk Email out, and the folder's own search reads them. If Graph ever
+    includes them, the last assertion says so and the line should stop excluding them."""
+    folder = await lookup.graph.get("/me/mailFolders/deleteditems", {"$select": "id"}, ids=False)
+    path = "/me/mailFolders/deleteditems/messages"
+    recent = await lookup.graph.get(path, {"$select": "id,subject", "$top": 50})
+    words = dict.fromkeys(_word_of(r.get("subject")) for r in recent.get("value") or [])
+    query = {"$select": "id,parentFolderId", "$top": resolver.SEARCH_TOP}
+    for word in [w for w in words if w][:5]:
+        if (await lookup.graph.get(path, {"$search": f'"{word}"', **query})).get("value"):
+            break
+    else:
+        pytest.skip("no deleted message that a search of Deleted Items finds")
+    everywhere = await lookup.graph.get("/me/messages", {"$search": f'"{word}"', **query})
+    assert folder["id"] not in {r.get("parentFolderId") for r in everywhere.get("value") or []}
+
+
 async def test_a_search_with_a_sender_returns_only_their_mail(lookup):
     for row in await _received(lookup):
         word = _word_of(row.get("subject"))

@@ -668,6 +668,9 @@ _FIND_READ = {
     "rule": "every Inbox rule",
     "folder": "every mail folder",
 }
+# A `$search` over all mail leaves these two out (probe p51, 12-14); a listing, an exact
+# lookup (both `$filter`) and a folder's own search don't.
+_SEARCH_READS = "every folder but Junk Email and Deleted Items (pass either as folder)"
 _FIND_NARROW = {
     "message": "add words, sender, after, before or folder",
     "thread": "add words, sender, after, before or folder",
@@ -731,6 +734,8 @@ def find(
         where = _FIND_READ.get(kind, kind or "")
         if filters.get("folder") and kind in _MAIL_KINDS:
             where = where.replace("every folder", "that folder")
+        elif "selection" in u and kind in _MAIL_KINDS:  # echoed by a search alone
+            where = where.replace("every folder", _SEARCH_READS)
         facts.reads.append((where, ("matches",)))
     if u.get("not_searched") and env["sections"][0]["status"] == "ok":
         n = len(u["not_searched"])
