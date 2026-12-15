@@ -146,8 +146,9 @@ PLAN_SCENARIOS = {
     # 7b-2 step 4: 20 invitations planned and 50 strangers' listed, with ids as long as
     # Outlook.com's; the view, the sent table and five searches.
     "answer_invites 20 and 50 strangers": (17490, 7),
-    # A window holding 20 meetings of 10 people, all cancelled, and 50 events left out.
-    "clear_time 20 and 50 left out": (17147, 1),
+    # A window holding 20 meetings of 10 people, all cancelled, and 50 events left out: the
+    # view, then the sent table and five searches for how many are new to the user.
+    "clear_time 20 and 50 left out": (17347, 7),
     "undo 100 moves": (20012, 106),
     "undo 100 already undone": (20940, 105),
 }

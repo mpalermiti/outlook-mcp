@@ -546,6 +546,11 @@ def _left_alone(row: Mapping[str, Any], how: str, span: Span | None, now: dateti
     return "begun" if span[0] <= now else None
 
 
+def _told(row: Mapping[str, Any], account: str) -> list[str]:
+    """Everyone a change to a meeting of the user's could email."""
+    return invitees.told([], events.attendee_addresses(row), account)
+
+
 def _item(row: Mapping[str, Any], how: str, tell: bool, account: str) -> dict[str, Any]:
     """One event as the plan acts on it. ``ValueError`` for one nobody can read whole."""
     event = events.event_ref_of(row, own_calendar=True, account=account)
@@ -599,6 +604,7 @@ async def plan_clear(
 
     spent = RequestBudget(budget.CEILINGS[TOOL])
     hours = taken = known = None
+    new: frozenset[str] = frozenset()
     async with IntentGraph(graph_client.credential, spent) as graph:
         lookup = Lookup(
             graph=graph,
@@ -636,6 +642,9 @@ async def plan_clear(
             invitations = [row for row, _ in found if row["isOrganizer"] is False]
             if invitations:
                 known = await many_events.written_to(lookup, invitations)
+            mine = [row for row, _ in found if row["isOrganizer"] is True]
+            if people := {a for row in mine for a in _told(row, account)}:
+                new = await many_events.never_written_to(lookup, people)
             if asked.move_to is not None and found:
                 hours = await _working_hours(graph, zone)
                 taken = await _taken(graph, asked.move_to, tz)
@@ -720,6 +729,8 @@ async def plan_clear(
         )
     if free:
         understood["already_free"] = free
+    if emailed := {a.lower() for item in items for a in item["notify"]}:
+        understood["new_to_you"] = len(emailed & new)
     if withheld and any(item["role"] == "attendee" for item in items):
         understood["told"] = "allow_categories withholds mail_send"
     if known is not None and known.unsearched:

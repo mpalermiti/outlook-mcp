@@ -52,10 +52,12 @@ CEILINGS = {
     "outlook_change_meeting": 25,
     # answer_invites reads 20 invitations and the primary calendar's id, or two pages of
     # the calendar view and at most 20 series; the sent table (3 pages), five searches of
-    # older sent mail and, for clashes, two pages of the view: 31, with room (§12.10).
-    "outlook_answer_invites": 40,
-    # clear_time reads two pages of the window's view, the sent table (3) and five
-    # searches; a move, the working hours and two pages of where things go: 13 (§12.11).
+    # older sent mail and, for clashes, two pages of the view: 31. A series named by its id
+    # is looked up for its next occurrence, twice at most: 69 for 20 of them (§12.10).
+    "outlook_answer_invites": 75,
+    # clear_time reads two pages of the window's view, the sent table (3), five searches
+    # for organizers and five for the people on the user's meetings: 15. A move answers no
+    # one, and reads the working hours and two pages of where things go: 13 (§12.11).
     "outlook_clear_time": 30,
     # undo reads each item a receipt names once, in `$batch`es (a sub-response that
     # doesn't confirm its id family is read again alone), which calendar lists an event

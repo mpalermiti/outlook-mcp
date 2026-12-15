@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -39,6 +40,7 @@ from outlook_mcp.intents import (
     many_events,
     plans,
     receipts,
+    shapes,
     store,
     transport,
 )
@@ -46,7 +48,7 @@ from outlook_mcp.intents.ids import IdFamily
 from outlook_mcp.intents.says import PROMPT_WIDTH, SAYS_MAX_LINES, display_width
 from outlook_mcp.intents.undo import plan_undo
 from outlook_mcp.permissions import CATEGORY_CALENDAR_WRITE, CATEGORY_MAIL_SEND
-from tests.intent_fakes import error, letter
+from tests.intent_fakes import error, letter, page
 from tests.intent_schedule_fakes import HOST, KIDS, SHARED, ManyBox, utc
 from tests.intent_tidy_fakes import ACCOUNT, NOW, ZONE
 
@@ -403,7 +405,8 @@ async def test_every_other_reason_one_is_left_out(box, plan_store):
     box.all_day(invite(box, 5)) if hasattr(box, "all_day") else invite(box, 5).update(isAllDay=True)
     del invite(box, 6)["@odata.etag"]
     invite(box, 7)
-    ids_ = [event_id(n) for n in range(1, 8)] + ["AAMkNone"]
+    invite(box, 8, start=-10)
+    ids_ = [event_id(n) for n in range(1, 9)] + ["AAMkNone"]
     env = await plan(box, plan_store, event_ids=ids_)
     assert left_out(env) == {
         event_id(1): "yours",
@@ -412,6 +415,7 @@ async def test_every_other_reason_one_is_left_out(box, plan_store):
         event_id(4): "gone",
         event_id(5): "all_day",
         event_id(6): "unreadable",
+        event_id(8): "begun",
         "AAMkNone": "gone",
     }
     assert [i["event"]["id"] for i in items(plan_store, env)] == [event_id(7)]
@@ -543,6 +547,63 @@ async def test_a_series_and_its_own_occurrence_are_not_answered_together(box, pl
         await plan(box, plan_store, event_ids=[event_id(10), event_id(12)])
 
 
+def seldom(box, n: int) -> None:
+    """A series that began two weeks ago and next takes place in seven weeks."""
+    box.series(n, host=HOST, first=120 - 14 * DAY, count=12)
+    for later in range(2, 9):
+        del box.events[event_id(n + 1 + later)]
+
+
+NEXT = {
+    "weekly, for ten weeks": (120 - 70 * DAY, 14, "On Thu 3 Dec 2026"),
+    # The one that began half an hour ago is not the next.
+    "one under way": (-30, 3, "On Thu 10 Dec 2026"),
+    # More ahead than one page holds, and none of them in the next month.
+    "from seven weeks on": (120 + 50 * DAY, 150, "On Fri 22 Jan 2027"),
+    "seldom": (None, None, "On Thu 21 Jan 2027"),
+}
+
+
+@pytest.mark.parametrize("backwards", [False, True])
+@pytest.mark.parametrize(("first", "count", "shown"), NEXT.values(), ids=NEXT)
+async def test_a_series_named_by_id_shows_its_next_occurrence(
+    box, plan_store, first, count, shown, backwards
+):
+    """Not the day it first began. Nothing says Graph gives occurrences in order."""
+    if first is None:
+        seldom(box, 10)
+    else:
+        box.series(10, host=HOST, first=first, count=count)
+    if backwards:
+
+        def reversed_(seen, match):
+            top, seen.params["$top"] = int(seen.params["$top"]), "1000"
+            rows = type(box)._instances(box, seen, match)["value"]
+            return page(rows[::-1][:top])
+
+        box.graph.on(r"/me/events/([^/]+)/instances", reversed_)
+    env = await plan(box, plan_store, event_ids=[event_id(10)])
+    assert env["plan"]["says"][3] == f"{shown}, and later (America/Los_Angeles)"
+    (item,) = items(plan_store, env)
+    assert (item["event"]["id"], item["event"]["type"]) == (event_id(10), "seriesMaster")
+    assert rows(env)[0]["start"] == item["next"]["utc"] > shapes.utc(NOW)
+
+
+async def test_a_series_with_nothing_ahead_is_not_answered(box, plan_store):
+    box.series(10, host=HOST, first=-60 * DAY, count=2)
+    env = await plan(box, plan_store, event_ids=[event_id(10)])
+    assert (env["outcome"], left_out(env)) == ("nothing_to_do", {event_id(10): "begun"})
+
+
+async def test_a_series_whose_occurrences_can_t_be_read_is_left_out(box, plan_store):
+    box.series(10, host=HOST)
+    box.graph.on(
+        r"/me/events/([^/]+)/instances", lambda seen, match: error(500, "InternalServerError")
+    )
+    env = await plan(box, plan_store, event_ids=[event_id(10)])
+    assert left_out(env) == {event_id(10): "unreadable"}
+
+
 async def test_a_series_that_ends_by_the_last_date_shown_has_no_later(box, plan_store):
     """Its range, in the person's zone, is over by then; one kept in another zone can
     still fall a day later, so it says "and later"."""
@@ -584,11 +645,12 @@ async def test_what_takes_no_time_is_no_clash(box, plan_store):
 
 
 async def test_an_invitation_s_own_block_is_no_clash(box, plan_store):
-    """Its own block and, for a series, its own occurrences, whatever they show."""
+    """Whatever it shows, an occurrence answered alone included."""
     invite(box, 1, show_as="busy")
     box.series(10, host=HOST, first=600, show_as="busy")
-    env = await plan(box, plan_store, unless_clash=True)
-    assert [i["event"]["id"] for i in items(plan_store, env)] == [event_id(1), event_id(10)]
+    chosen = [event_id(1), event_id(11)]
+    env = await plan(box, plan_store, unless_clash=True, event_ids=chosen)
+    assert [i["event"]["id"] for i in items(plan_store, env)] == chosen
 
 
 async def test_of_two_planned_that_overlap_the_later_is_left_out(box, plan_store):
@@ -607,11 +669,33 @@ async def test_without_unless_clash_overlaps_are_answered(box, plan_store):
     assert len(items(plan_store, env)) == 2
 
 
-async def test_any_occurrence_in_view_that_clashes_leaves_the_series_out(box, plan_store):
-    box.series(10, host=HOST, first=120)
-    box.event(30, start=120 + 14 * DAY)  # on the third
+@pytest.mark.parametrize(
+    "chosen", [{"all_known": True}, {"from_": HOST}, {"event_ids": [event_id(10), event_id(1)]}]
+)
+async def test_unless_clash_leaves_a_whole_series_out(box, plan_store, chosen):
+    """Every occurrence read is free, the sixth week's, past what is read, is not. Answering
+    the series would answer that one too."""
+    box.series(10, host=HOST, count=8, first=200)
+    invite(box, 1)
+    box.event(30, start=200 + 35 * DAY)
+    env = await plan(box, plan_store, unless_clash=True, **chosen)
+    assert left_out(env) == {event_id(10): "series_unchecked"}
+    assert [i["event"]["id"] for i in items(plan_store, env)] == [event_id(1)]
+    assert env["plan"]["says"][-1] == "Left out: 1 series not fully checked"
+    assert "past what was read" in env["understood"]["by_hand"]["series_unchecked"]
+
+
+async def test_an_exception_answered_alone_is_still_checked(box, plan_store):
+    """Two occurrences of an answered series ask again, and one overlaps something."""
+    box.series(10, host=HOST, response="accepted")
+    for n in (12, 13):
+        box.events[event_id(n)].update(
+            type="exception", responseStatus={"response": "notResponded"}
+        )
+    box.event(30, start=120 + 14 * DAY)  # on the second of them
     env = await plan(box, plan_store, unless_clash=True)
-    assert left_out(env) == {event_id(10): "clash"}
+    assert left_out(env) == {event_id(13): "clash"}
+    assert [i["event"]["id"] for i in items(plan_store, env)] == [event_id(12)]
 
 
 async def test_unless_clash_with_ids_reads_the_calendar_they_span(box, plan_store):
@@ -630,12 +714,6 @@ async def test_unless_clash_with_ids_too_far_apart_is_refused(box, plan_store):
     with pytest.raises(ValueError, match="31 days at once"):
         await plan(box, plan_store, event_ids=ids_, unless_clash=True)
     assert (await plan(box, plan_store, event_ids=ids_))["outcome"] == "planned"
-
-
-async def test_unless_clash_with_a_series_id_is_refused(box, plan_store):
-    box.series(10, host=HOST)
-    with pytest.raises(ValueError, match="every occurrence of a series"):
-        await plan(box, plan_store, event_ids=[event_id(10)], unless_clash=True)
 
 
 async def test_one_past_the_200_events_read_is_not_called_free(box, plan_store):
@@ -1031,6 +1109,52 @@ async def test_one_cancelled_or_answered_meanwhile_is_reported_and_left(box, pla
     assert [s for s, _ in statuses(done)] == ["done", "gone", "already_so", "done"]
 
 
+async def test_one_begun_since_is_left_alone(box):
+    """Planned five minutes before it starts, approved nine minutes into it: it is never
+    answered, and the next one is."""
+    clock = [NOW]
+    plan_store = store.PlanStore(clock=lambda: clock[0])
+    invite(box, 1, start=5)
+    invite(box, 2)
+    env = await plan(box, plan_store)
+    assert len(items(plan_store, env)) == 2
+    clock[0] = NOW + timedelta(minutes=14)
+    done = await carry(box, plan_store, env)
+    assert answered(box) == [event_id(2)]
+    assert statuses(done) == [("failed", "begun"), ("done", None)]
+    assert "Nothing was sent" in done["items"][0]["message"]
+
+
+async def test_one_that_begins_while_the_others_go_out_is_left_alone(box):
+    """The time is asked just before each write, not once for the run."""
+    clock = [NOW]
+    plan_store = store.PlanStore(clock=lambda: clock[0])
+    for n, start in ((1, 10), (2, 12), (3, 300)):
+        invite(box, n, start=start)
+    env = await plan(box, plan_store)
+    box.on_write = lambda before: clock.__setitem__(0, NOW + timedelta(minutes=12))
+    done = await carry(box, plan_store, env)
+    assert answered(box) == [event_id(1), event_id(3)]
+    assert statuses(done)[1] == ("failed", "begun")
+
+
+async def test_a_series_whose_next_occurrence_began_since_is_left_alone(box):
+    """The date the person approved is the next occurrence's: the series' own start is
+    long past, and is never what counts."""
+    clock = [NOW]
+    plan_store = store.PlanStore(clock=lambda: clock[0])
+    box.series(10, host=HOST, first=5 - 70 * DAY, count=14)
+    env = await plan(box, plan_store, event_ids=[event_id(10)])
+    clock[0] = NOW + timedelta(minutes=4)
+    assert statuses(await carry(box, plan_store, env)) == [("done", None)]
+    box.events[event_id(10)]["responseStatus"] = {"response": "none"}
+    env = await plan(box, plan_store, "tentative", event_ids=[event_id(10)])
+    clock[0] = NOW + timedelta(minutes=6)
+    done = await carry(box, plan_store, env)
+    assert (statuses(done), len(writes(box))) == ([("failed", "begun")], 1)
+    assert "Plan it again" in done["items"][0]["message"]
+
+
 async def test_one_that_can_t_be_read_again_is_left_for_later(box, plan_store):
     """Unread before its write, it is not answered, and stays to be done."""
     env = await ten(box, plan_store)
@@ -1189,6 +1313,18 @@ async def test_planning_stays_under_its_ceiling(box, plan_store):
     assert env["graph_requests"] <= 31 <= budget.CEILINGS[TOOL]
 
 
+async def test_planning_20_series_by_id_stays_under_its_ceiling(box, plan_store):
+    """Each is looked for twice, its next occurrence being more than a month away."""
+    box.sent = [letter([HOST], sender=ACCOUNT) for _ in range(400)]
+    for n in range(20):
+        seldom(box, 100 + 20 * n)
+    ids_ = [event_id(100 + 20 * n) for n in range(20)]
+    env = await plan(box, plan_store, event_ids=ids_)
+    assert len(items(plan_store, env)) == 20
+    # And at most two more pages of the sent table, and five searches.
+    assert env["graph_requests"] == 62 <= budget.CEILINGS[TOOL] - 7
+
+
 async def test_an_untold_plan_whose_invitation_is_now_yours_never_writes(box, plan_store):
     """The route is judged again on what is read before each write too."""
     env = await ten(box, plan_store, 2, tell_organizer=False)
@@ -1262,6 +1398,14 @@ TAMPERED = {
     "someone else's note": lambda p: p["agent_wrote"].update(title="Hi"),
     "a series field on one event": lambda p: p["items"][0].update(last_day=None),
 }
+
+
+async def test_a_series_is_never_stored_as_checked_for_clashes(box, plan_store):
+    box.series(10, host=HOST)
+    good = stored(plan_store, await plan(box, plan_store))
+    plans.validate_plan(good)
+    with pytest.raises(ValueError, match="clash"):
+        plans.validate_plan({**good, "unless_clash": True})
 
 
 @pytest.mark.parametrize("change", TAMPERED.values(), ids=TAMPERED)

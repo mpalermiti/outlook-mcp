@@ -16,7 +16,8 @@ summary and listed in the answer.
 
 **A series.** The calendar view gives occurrences. When the series itself is unanswered,
 its occurrences are one item, the series, and answering it answers every one, as the
-summary says. When it is answered, an unanswered occurrence is answered alone.
+summary says. When it is answered, an unanswered occurrence is answered alone. With
+``unless_clash`` a whole series is left out: its later occurrences can't be checked.
 
 **Who is told.** Each invitation's organizer, once, unless ``tell_organizer`` is false or
 ``mail_send`` is withheld (D5), and then nobody: such a plan is ``outlook_carry_out``'s.
@@ -63,6 +64,10 @@ TOOL = "outlook_answer_invites"
 ANSWERS = ("accept", "decline", "tentative")
 AHEAD = timedelta(days=30)  # the window catch_up's invites come from
 CLASH_SPAN = timedelta(days=31)
+# Where a series' next occurrence is looked for, from now or from its first date if that is
+# later. Every one in the first stretch fits one page, a series being at most daily. One
+# with none there is seldom enough for the rest to fit one too.
+NEXT_IN = (timedelta(days=0), timedelta(days=31), timedelta(days=change_meeting.LATER_DAYS))
 Span = tuple[datetime, datetime]
 
 CHOOSE_ONE = (
@@ -75,10 +80,6 @@ NOT_AN_ADDRESS = (
     'outlook_find(kind="person") finds it.'
 )
 CLASH_ON_DECLINE = "unless_clash goes with accept or tentative: declining takes no time."
-CLASH_ON_SERIES = (
-    "unless_clash can't check every occurrence of a series. Pass the ids of the occurrences "
-    "to answer, or leave out unless_clash."
-)
 CLASH_TOO_FAR = "With unless_clash, answer invitations within 31 days at once."
 SERIES_AND_OCCURRENCE = (
     "event_ids names a series and one of its occurrences, and answering the series answers "
@@ -143,15 +144,15 @@ def _ask(
 
 @dataclass(frozen=True)
 class Invite:
-    """One invitation that may be answered: the event an answer names, and the times it
-    takes as read (a series', those of its unanswered occurrences in the view)."""
+    """One invitation that may be answered: the event an answer names, and when it takes
+    place (a series', its next unanswered occurrence)."""
 
     row: dict
-    spans: list[Span]
+    span: Span
 
     @property
     def start(self) -> datetime:
-        return self.spans[0][0]
+        return self.span[0]
 
 
 def _span(row: Mapping[str, Any], tz: ZoneInfo) -> Span | None:
@@ -170,11 +171,40 @@ def _barred(row: Mapping[str, Any]) -> str | None:
     return None if row.get("isOrganizer") is False else "unreadable"
 
 
+async def _next_occurrences(
+    graph: IntentGraph, series: list[Invite], tz: ZoneInfo, now: datetime
+) -> dict[str, Span | None]:
+    """When each series next takes place after ``now``: the earliest occurrence Graph gives,
+    whatever order it gives them in. ``None`` for one with none ahead; one that couldn't be
+    read is left out."""
+    begins = {i.row["id"]: max(now, i.start) for i in series}
+    found: dict[str, Span | None] = dict.fromkeys(begins)
+    for since, until in zip(NEXT_IN, NEXT_IN[1:], strict=False):
+        wanted = [ref for ref, span in found.items() if span is None]
+        reads = []
+        for ref in wanted:
+            window = {
+                "startDateTime": shapes.utc(begins[ref] + since),
+                "endDateTime": shapes.utc(begins[ref] + until),
+            }
+            query = {**window, "$select": "id,start,end,isAllDay,isCancelled", "$top": 100}
+            reads.append((f"{change_meeting.event_path(ref)}/instances", query))
+        replies = await graph.get_many(reads)
+        for ref, reply in zip(wanted, replies, strict=True):
+            if isinstance(reply, GraphAPIError):
+                del found[ref]
+                continue
+            rows = [r for r in reply.get("value") or [] if r.get("isCancelled") is not True]
+            ahead = [span for r in rows if (span := _span(r, tz)) and span[0] > now]
+            found[ref] = min(ahead, default=None)
+    return found
+
+
 async def _from_ids(
-    lookup: Lookup, asked: Asked, tz: ZoneInfo, left: Left
+    lookup: Lookup, asked: Asked, tz: ZoneInfo, now: datetime, left: Left
 ) -> tuple[list[Invite], Known]:
     """The invitations ``event_ids`` names, each as it is: an occurrence's id answers that
-    occurrence, a master's the whole series."""
+    occurrence, a master's the whole series, from its next occurrence on."""
     graph = lookup.graph
     primary = await many_events.primary_id(graph)
     reads = [many_events.event_read(event_id) for event_id in asked.event_ids]
@@ -193,17 +223,31 @@ async def _from_ids(
         span = _span(row, tz)
         reason = None if many_events.on_primary(row, primary) else "not_your_calendar"
         reason = reason or _barred(row) or (None if span else "unreadable")
+        if reason is None and row.get("type") != "seriesMaster" and span[0] <= now:
+            reason = "begun"  # it would be left alone when its turn came
         if reason is not None:
             left.add(row["id"], reason, row, span and span[0])
         else:
-            named.append(Invite(row, [span]))
+            named.append(Invite(row, span))
     masters = {i.row["id"] for i in named if i.row.get("type") == "seriesMaster"}
     if any(i.row.get("seriesMasterId") in masters for i in named):
         raise ValueError(SERIES_AND_OCCURRENCE)
-    if masters and asked.unless_clash:
-        raise ValueError(CLASH_ON_SERIES)
     known = await many_events.written_to(lookup, [i.row for i in named])
-    return _answerable(named, known, RESPONSE[asked.answer], left), known
+    named = _answerable(named, known, RESPONSE[asked.answer], left)
+    found = [i for i in named if i.row["id"] not in masters]
+    series = [i for i in named if i.row["id"] in masters]
+    if asked.unless_clash:
+        for invite in series:
+            left.add(invite.row["id"], "series_unchecked", invite.row)
+        return found, known
+    ahead = await _next_occurrences(graph, series, tz, now)
+    for invite in series:
+        ref = invite.row["id"]
+        if span := ahead.get(ref):
+            found.append(Invite(invite.row, span))
+        else:
+            left.add(ref, "begun" if ref in ahead else "unreadable", invite.row)
+    return found, known
 
 
 def _answerable(invites: list[Invite], known: Known, response: str, left: Left) -> list[Invite]:
@@ -246,7 +290,7 @@ async def _from_view(
         if reason is not None:
             left.add(key, reason, first, span[0])
         elif key == first["id"]:
-            found.append(Invite(first, [span]))
+            found.append(Invite(first, span))
         elif len(series) == EVENTS_MAX:
             # One read of the series there is room for: the ones after it are past 20.
             left.add(key, "over_cap", first, span[0])
@@ -263,10 +307,12 @@ async def _from_view(
         reason = _barred(master) or many_events.held_back(master, known)
         if reason is not None or master.get("type") != "seriesMaster":
             left.add(key, reason or "unreadable", first, span[0])
-        elif response_of(master) in ("none", "notResponded"):
-            found.append(Invite(master, [span for _, span in group]))
+        elif response_of(master) not in ("none", "notResponded"):
+            found += [Invite(row, span) for row, span in group]
+        elif asked.unless_clash:
+            left.add(key, "series_unchecked", first, span[0])
         else:
-            found += [Invite(row, [span]) for row, span in group]
+            found.append(Invite(master, span))
     return found, known
 
 
@@ -282,30 +328,29 @@ def _takes_time(row: dict) -> bool:
     return shown != "free" and not (shown == "tentative" and is_open_invite(row))
 
 
-def _overlap(some: list[Span], others: list[Span]) -> bool:
-    return any(a[0] < b[1] and b[0] < a[1] for a in some for b in others)
+def _overlap(a: Span, b: Span) -> bool:
+    return a[0] < b[1] and b[0] < a[1]
 
 
 def _without_clashes(
     invites: list[Invite], rows: list[dict], more: bool, tz: ZoneInfo, left: Left
 ) -> list[Invite]:
     """The invitations that overlap nothing the user is busy with, nor an earlier one kept
-    here. ``more``: the view held more than was read, so one that ends after the last start
-    read can't be checked, and is left out."""
+    here. A whole series is never among them: it can't be checked past what was read, and
+    was left out (``series_unchecked``). ``more``: the view held more than was read, so one
+    that ends after the last start read can't be checked either, and is left out."""
     blocks = [(row, span) for row in rows if _takes_time(row) and (span := _span(row, tz))]
     read_to = _span(rows[-1], tz) if more and rows else None
     kept: list[Invite] = []
     for invite in invites:
         ref = invite.row["id"]
         found = [
-            row["id"]
-            for row, span in blocks
-            if ref not in (row["id"], row.get("seriesMasterId")) and _overlap([span], invite.spans)
+            row["id"] for row, span in blocks if row["id"] != ref and _overlap(span, invite.span)
         ]
-        found += [k.row["id"] for k in kept if _overlap(k.spans, invite.spans)]
+        found += [k.row["id"] for k in kept if _overlap(k.span, invite.span)]
         if found:
             left.add(ref, "clash", invite.row, invite.start, clashes_with=found[:5])
-        elif more and (read_to is None or max(end for _, end in invite.spans) > read_to[0]):
+        elif more and (read_to is None or invite.span[1] > read_to[0]):
             left.add(ref, "unreadable", invite.row, invite.start)
         else:
             kept.append(invite)
@@ -323,9 +368,11 @@ LEFT_WORDS = {
     "already_so": "{n} already answered",
     "yours": "{n} yours",
     "not_your_calendar": "{n} on other calendars",
+    "series_unchecked": "{n} series not fully checked",
     "clash": "{n} clashing",
     "all_day": "{n} all day",
     "gone": "{n} cancelled or gone",
+    "begun": "{n} already begun",
     "unreadable": "{n} unreadable",
     "over_cap": "{n} past 20",
 }
@@ -450,6 +497,7 @@ def check(plan: Mapping[str, Any]) -> None:
     _must(note is None or told, "only a response carries a note")
     _must(not (plan["unless_clash"] and answer == "decline"), "declining takes no time")
     masters = {i["event"]["id"] for i in plan["items"] if i["event"]["type"] == "seriesMaster"}
+    _must(not (plan["unless_clash"] and masters), "a series can't be checked for every clash")
     for item in plan["items"]:
         event, organizer = item["event"], item["organizer"]
         series = event["type"] == "seriesMaster"
@@ -571,10 +619,10 @@ async def plan_answers(
         )
         try:
             if asked.event_ids:
-                found, known = await _from_ids(lookup, asked, tz, left)
+                found, known = await _from_ids(lookup, asked, tz, moment, left)
                 found.sort(key=lambda invite: (invite.start, invite.row["id"]))
                 if asked.unless_clash and found:
-                    first, last = found[0].start, max(i.spans[-1][1] for i in found)
+                    first, last = found[0].start, max(i.span[1] for i in found)
                     if last - first > CLASH_SPAN:
                         raise ValueError(CLASH_TOO_FAR)
                     rows, more = await _view(lookup, first, last)
@@ -681,6 +729,7 @@ async def run_answer_invites(
             item["notify"],
             send_response=item["send_response"],
             note=note,
+            starts=item.get("next"),
         )
         for item in claim.plan["items"]
     ]

@@ -121,6 +121,8 @@ class _Entry:
     outcome: str | None = None
     results: list[dict] | None = field(default=None, repr=False)
     receipts: list[dict] | None = field(default=None, repr=False)
+    # What an item's event held when a run first read it as planned: a digest, no content.
+    seen: dict[int, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)
@@ -487,6 +489,20 @@ class Claim:
         for one an earlier run skipped (never run later)."""
         with self._store._lock:
             return {i: _EARLIER[s] for i, s in enumerate(self._entry.units) if s != PENDING}
+
+    def now(self) -> datetime:
+        """The time as the store tells it, at the moment of asking."""
+        return self._store._clock()
+
+    def saw(self, index: int, digest: str) -> None:
+        """Keep what an item read as, for a later run of this plan (``seen``)."""
+        with self._store._lock:
+            self._holding()
+            self._entry.seen[index] = digest
+
+    def seen(self, index: int) -> str | None:
+        with self._store._lock:
+            return self._entry.seen.get(index)
 
     def check_live_route(self, live: plans.LiveFacts) -> None:
         """§5.10 step 4: refuse when live state makes the route stricter than this tool's."""

@@ -758,6 +758,24 @@ async def test_only_the_user_s_own_events_go_on_the_mailbox_route(box, plan_stor
     assert box.told == [] and len(writes(box)) == 1
 
 
+@pytest.mark.parametrize("how", ["cancel", "move"])
+async def test_it_says_how_many_it_emails_are_new_to_the_person(box, plan_store, how):
+    """Each once, whoever else is on the meetings; someone an older letter went to isn't."""
+    meeting(box, 1, 10, SAM, "new@example.net", "Newer@example.net")
+    meeting(box, 2, 11, "new@example.net", "old@example.net")
+    box.sent = [letter([SAM], sender=ACCOUNT) for _ in range(300)]
+    box.sent.append(letter(["old@example.net"], sender=ACCOUNT, sent="2019-01-01T10:00:00Z"))
+    env = await plan(box, plan_store, how)
+    assert env["understood"]["new_to_you"] == 2
+    meeting(box, 1, 10, SAM)
+    del box.events[eid(2)]
+    env = await plan(box, plan_store, how)
+    assert env["understood"]["new_to_you"] == 0
+    box.events[eid(1)]["attendees"] = []
+    env = await plan(box, plan_store, how)
+    assert "new_to_you" not in env["understood"]
+
+
 async def test_anything_that_emails_goes_on_the_far_reaching_route(box, plan_store):
     a_friday(box)
     env = await plan(box, plan_store)
@@ -906,6 +924,41 @@ async def test_a_window_cleared_in_two_runs_reports_what_the_first_did(box, plan
     assert len(box.told) == len(box.writes) == 3
 
 
+THURSDAY = "2026-12-03T09:00:00/2026-12-03T17:00:00"  # today, from NOW
+
+
+def soon(box, how: str) -> None:
+    """Two events ``how`` acts on: one that starts in five minutes, one in two hours."""
+    for n, start in ((1, 5), (2, 120)):
+        if how in ("decline", "tentative"):
+            box.invitation(n, host=HOST, start=start, show_as="tentative")
+        else:
+            box.event(n, start=start, attendees=(SAM,) if how != "delete" else ())
+
+
+@pytest.mark.parametrize("how", ["decline", "tentative", "cancel", "delete", "move"])
+async def test_one_begun_since_is_left_alone(box, how):
+    """Planned five minutes before it starts, approved nine minutes into it: the people
+    in it hear nothing, and the next event still goes."""
+    clock = [NOW]
+    plan_store = store.PlanStore(clock=lambda: clock[0])
+    soon(box, how)
+    asked = "cancel" if how == "delete" else how
+    env = await plan(box, plan_store, asked, window=THURSDAY)
+    assert len(items(plan_store, env)) == 2
+    clock[0] = NOW + timedelta(minutes=14)
+    done = await carry(box, plan_store, env)
+    assert statuses(done) == [("failed", "begun"), ("done", None)]
+    assert [path.split("/")[3] for _, path in writes(box)] == [eid(2)]
+
+
+async def test_one_about_to_begin_is_still_reached(box, plan_store):
+    """Clearing the next hour must reach a meeting that starts in five minutes."""
+    soon(box, "cancel")
+    env = await plan(box, plan_store, window=THURSDAY)
+    assert statuses(await carry(box, plan_store, env)) == [("done", None)] * 2
+
+
 async def test_one_gone_since_says_what_it_may_have_been(box, plan_store):
     """An invitation may have been declined by hand; a meeting of the user's own can't be."""
     invite(box, 1, 10)
@@ -957,6 +1010,66 @@ async def test_two_occurrences_of_a_series_both_move(box, plan_store):
     env = await plan(box, plan_store, "move")
     done = await carry(box, plan_store, env)
     assert statuses(done) == [("done", None), ("done", None)]
+
+
+def after(n: int, box) -> plans.ActDeadline:
+    """A deadline that passes once ``n`` writes were made."""
+
+    class Deadline(plans.ActDeadline):
+        def may_start(self) -> bool:
+            return len(box.writes) < n
+
+    return Deadline()
+
+
+def two_of_a_series(box) -> None:
+    """Two occurrences of one series on Friday; moving one gives the other a new version."""
+    box.series(10, first=friday(10), attendees=(SAM,), subject="Standup")
+    box.events[eid(12)].update(
+        start={"dateTime": utc(friday(14)), "timeZone": "UTC"},
+        end={"dateTime": utc(friday(15)), "timeZone": "UTC"},
+    )
+    box.siblings = True
+
+
+@pytest.mark.parametrize("first", ["done", "unknown_outcome"])
+async def test_a_move_cut_short_is_finished_by_the_next_call(box, plan_store, first):
+    """The first call moved one occurrence, or may have, and ran out of time. The other's
+    new version is this plan's own doing: the next call moves it, and the first never
+    twice."""
+    two_of_a_series(box)
+    env = await plan(box, plan_store, "move")
+    if first != "done":
+        box.lost["PATCH", f"{EVENT}{eid(11)}"] = error(503, "ServiceUnavailable")
+    done = await carry(box, plan_store, env, deadline=after(1, box))
+    assert statuses(done)[1] == ("not_attempted", "deadline")
+    done = await carry(box, plan_store, env)
+    ended = "already_done" if first == "done" else first
+    assert [s for s, _ in statuses(done)] == [ended, "done"]
+    assert writes(box) == [("PATCH", f"{EVENT}{eid(n)}") for n in (11, 12)]
+
+
+@pytest.mark.parametrize("why", ["edited", "never read"])
+async def test_a_move_cut_short_leaves_one_someone_else_changed(box, plan_store, why):
+    """Between the two calls the other occurrence was edited; or the first call never read
+    it, so nothing says its version alone moved. The next call refuses, and moves nothing."""
+    two_of_a_series(box)
+    env = await plan(box, plan_store, "move")
+    read, broken = type(box)._get_event, [why == "never read"]
+
+    def failing(seen, match):
+        if broken[0] and match.group(1) == eid(12):
+            return error(500, "InternalServerError")
+        return read(box, seen, match)
+
+    box.graph.on(r"/me/events/([^/]+)", failing)
+    await carry(box, plan_store, env, deadline=after(1, box))
+    broken[0] = False
+    if why == "edited":
+        box.events[eid(12)]["location"] = {"displayName": "Room 2"}
+    with pytest.raises(PlanRefusedError, match="edited"):
+        await carry(box, plan_store, env)
+    assert writes(box) == [("PATCH", f"{EVENT}{eid(11)}")]
 
 
 async def test_another_occurrence_changed_by_someone_is_still_left_alone(box, plan_store):
@@ -1134,6 +1247,24 @@ async def test_planning_invitations_stays_under_its_ceiling(box, plan_store):
     env = await plan(box, plan_store, "decline")
     assert env["graph_requests"] <= 13 <= budget.CEILINGS[TOOL]
     assert env["understood"]["strangers_not_searched"] == 4
+
+
+@pytest.mark.parametrize(("how", "most"), [("cancel", 13), ("move", 11)])
+async def test_the_most_planning_asks_for(box, plan_store, how, most):
+    """Two pages of each view, and five searches for each kind of unknown person: the
+    organizers, and the people on the user's own meetings. The sent table is one page
+    here, and two more at most."""
+    box.sent = [letter([HOST], sender=ACCOUNT) for _ in range(400)]
+    for n in range(1, 7):
+        invite(box, n, 8 + n, host=f"s{n}@example.net")
+    meeting(box, 7, 15, *(f"p{n}@example.net" for n in range(6)))
+    for n in range(101):  # the rest of each window, shown as free
+        own(box, 100 + n, 16, minutes=5, show_as="free")
+        box.event(300 + n, start=friday(16) + 3 * 24 * 60, minutes=5, show_as="free")
+    env = await plan(box, plan_store, how)
+    assert (env["outcome"], env["graph_requests"]) == ("planned", most)
+    assert most + 2 <= budget.CEILINGS[TOOL]
+    assert env["understood"]["new_to_you"] == 6
 
 
 # ── The plan type's own check ─────────────────────────────────────────────

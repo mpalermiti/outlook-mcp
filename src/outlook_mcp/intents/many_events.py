@@ -14,13 +14,16 @@ meeting is answered, cancelled or moved the same way whichever tool planned it:
 2. Each item is its own write, marked in flight first. Once one has been written, the next
    is read again just before its own write, and one that changed meanwhile is reported
    ``failed`` and left alone: the plan's other writes take time. An answer also names the
-   version just read, which Graph holds it to; a cancellation has only the read.
+   version just read, which Graph holds it to; a cancellation has only the read. One that
+   has begun by then is left alone too: a plan can be approved after it starts.
 3. An item that fails never stops or repeats another: each has its own result, and a write
    whose outcome Graph never gave is never sent again.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -30,7 +33,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from outlook_mcp.errors import GraphAPIError, PlanRefusedError
-from outlook_mcp.intents import act, change_meeting, plans, private
+from outlook_mcp.intents import act, change_meeting, plans, private, shapes
 from outlook_mcp.intents.budget import BudgetExhausted
 from outlook_mcp.intents.change_meeting import Live
 from outlook_mcp.intents.draft_summary import (
@@ -75,6 +78,10 @@ BY_HAND = {
     "gone": (
         "Not on your calendar any more: cancelled, deleted, or already declined, since Outlook "
         "takes a declined invitation off."
+    ),
+    "series_unchecked": (
+        "unless_clash can't check a series past what was read, and answering it answers every "
+        "occurrence. Answer it without unless_clash, or pass the ids of its occurrences."
     ),
     "unreadable": "Graph didn't return what this plan needs to know. Try again, or use Outlook.",
 }
@@ -147,6 +154,16 @@ async def written_to(lookup: Lookup, rows: Iterable[Mapping[str, Any]]) -> Known
         unsearched=unknown[LETTERS_CHECKED:],
         table=table,
     )
+
+
+async def never_written_to(lookup: Lookup, addresses: Iterable[str]) -> frozenset[str]:
+    """Which of these people Sent Items holds no letter to, in lower case: the sent table,
+    then a search for each of the first five it doesn't hold, as ``invitees.look_up``."""
+    table = await lookup.sent_table()
+    unknown = unknown_recipients({a.lower() for a in addresses}, table)
+    unknown = [a for a in unknown if a not in table.me]
+    letters = await letters_to(lookup.graph, unknown[:LETTERS_CHECKED])
+    return frozenset(a for a in unknown if a not in letters)
 
 
 def held_back(row: Mapping[str, Any], known: Known) -> str | None:
@@ -312,6 +329,11 @@ NOT_READ = "It couldn't be read again before its write, so it was left alone."
 NOT_ON_CALENDAR = (
     "No longer on your calendar: cancelled, deleted, or already declined. Nothing was sent now."
 )
+BEGUN = "It had begun by the time its turn came, so it was left alone. Nothing was sent for it."
+SERIES_BEGUN = (
+    "Its next occurrence had begun by the time its turn came, so it was left alone. Nothing was "
+    "sent for it. Plan it again to answer the rest."
+)
 CHANGED_SINCE = "It changed while the others were being done, so it was left alone ({what})."
 # What an item ends as before any write: its status, code and message.
 Held = Mapping[int, tuple[str, str, str]]
@@ -326,8 +348,11 @@ def one_change(
     send_response: bool,
     note: str | None,
     move_to: Mapping[str, Any] | None = None,
+    starts: Mapping[str, Any] | None = None,
 ) -> dict:
-    """One item as change_meeting's plan holds it, for its ``settle`` and ``write_item``."""
+    """One item as change_meeting's plan holds it, for its ``settle`` and ``write_item``.
+    ``starts`` is when it starts for the person, when that isn't the event's own start: a
+    series' next occurrence."""
     series = event["type"] == "seriesMaster"
     return {
         "event": event,
@@ -342,20 +367,28 @@ def one_change(
         "send_response": send_response,
         "agent_wrote": {"note": note, "title": None},
         "proposed": None,
+        "starts": (starts or event["start"])["utc"],
     }
 
 
-def _as_read_first(item: Mapping[str, Any], first: Live, again: Live) -> Mapping[str, Any]:
-    """``item`` with its event's version now, when only the version moved since this call
-    first read it: Outlook gives a series' occurrences a new one when another of them is
-    moved, which this run just did. Anything else in it that moved keeps the old version,
-    which refuses the change."""
+def _series(item: Mapping[str, Any]) -> str:
+    """The series an item is one of, or its own id."""
+    return item["event"]["series_master_id"] or item["event"]["id"]
 
-    def content(live: Live) -> dict:
-        return {k: v for k, v in (live.body or {}).items() if not k.startswith("@odata.")}
 
+def _digest(live: Live) -> str:
+    """All an event read as but its version, as a digest."""
+    content = {k: v for k, v in (live.body or {}).items() if not k.startswith("@odata.")}
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+
+
+def _as_read_first(item: Mapping[str, Any], first: str | None, again: Live) -> Mapping[str, Any]:
+    """``item`` with its event's version now, when only the version moved since this plan
+    first read it (``first``, its digest then): Outlook gives a series' occurrences a new
+    one when another of them is moved, which this plan did. Anything else in it that moved
+    keeps the old version, which refuses the change; so does one never read as planned."""
     version = private.etag((again.body or {}).get("@odata.etag"))
-    if version is None or content(first) != content(again):
+    if version is None or first != _digest(again):
         return item
     return {**item, "event": {**item["event"], "etag": version}}
 
@@ -388,11 +421,16 @@ async def run(
     ``ItemResult`` an item, in the plan's order. ``hold`` is asked once, after every item
     was read and before any write, which must not go ahead after all."""
     results: dict[int, dict] = {}
+    changes = list(changes)
 
     def result(index: int, status: str, code: str | None = None, message: str | None = None):
         results[index] = act.item_result_for(claim, index, status, code, message)
 
+    # The series one of whose occurrences this plan changed, or may have.
+    changed_series: set[str] = set()
     for index, earlier in claim.earlier().items():
+        if earlier in ("already_done", "unknown_outcome"):
+            changed_series.add(_series(changes[index]))
         if earlier == "unknown_outcome":
             # An earlier call was cut short during its write: never sent again.
             results[index] = change_meeting.outcome_unknown(claim, index, changes[index])
@@ -413,6 +451,8 @@ async def run(
         if live is None:
             result(index, "not_attempted", "not_read", NOT_READ)
             continue
+        if _series(changes[index]) in changed_series:
+            changes[index] = _as_read_first(changes[index], claim.seen(index), live)
         try:
             settled = _settle(claim, index, changes[index], live)
         except PlanRefusedError as refusal:
@@ -422,6 +462,7 @@ async def run(
             results[index] = settled
         else:
             ready[index] = live
+            claim.saw(index, _digest(live))
     if changed:
         more = f"; and {len(changed) - 10} more" if len(changed) > 10 else ""
         raise PlanRefusedError("plan_changed", changes="; ".join(changed[:10]) + more)
@@ -433,7 +474,6 @@ async def run(
             result(index, status, code, message)
 
     wrote = False
-    changed_series: set[str] = set()
     for index in sorted(ready, key=order):
         live, item = ready[index], changes[index]
         if wrote and deadline.may_start():
@@ -446,8 +486,8 @@ async def run(
             if again is None:
                 result(index, "not_attempted", "not_read", NOT_READ)
                 continue
-            if item["event"]["series_master_id"] in changed_series:
-                item = _as_read_first(item, live, again)
+            if _series(item) in changed_series:
+                item = _as_read_first(item, claim.seen(index), again)
             try:
                 settled = _settle(claim, index, item, again)
                 claim.check_live_route({**untouched, index: change_meeting.facts_of(again)})
@@ -462,8 +502,12 @@ async def run(
         if not deadline.may_start():
             result(index, "not_attempted", "deadline")
             continue
+        if shapes.check_utc(item["starts"]) <= claim.now():
+            # Planned while it was still ahead: now there are people in it.
+            begun = SERIES_BEGUN if item["event"]["type"] == "seriesMaster" else BEGUN
+            result(index, "failed", "begun", begun)
+            continue
         results[index], _ = await change_meeting.write_item(graph, claim, index, item, live)
         wrote = True
-        if item["event"]["series_master_id"] is not None:
-            changed_series.add(item["event"]["series_master_id"])
+        changed_series.add(_series(item))
     return [results[index] for index in range(len(changes))]
