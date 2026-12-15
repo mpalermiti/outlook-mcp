@@ -39,7 +39,7 @@ from outlook_mcp.intents.people import build_sent_table
 from outlook_mcp.intents.says import PROMPT_WIDTH, SAYS_MAX_LINES, display_width
 from outlook_mcp.intents.undo import plan_undo
 from outlook_mcp.permissions import CATEGORY_CALENDAR_WRITE, CATEGORY_MAIL_SEND
-from tests.intent_fakes import letter
+from tests.intent_fakes import error, letter
 from tests.intent_schedule_fakes import KIDS, SHARED, OwnBox, utc
 from tests.intent_tidy_fakes import ACCOUNT, NOW, ZONE
 
@@ -53,6 +53,7 @@ SLOT = 24 * 60 + 6 * 60  # 2026-12-04T23:00Z, the plan's default 15:00 to 16:00 
 PLAN_PROP = "String {51f1f359-76ee-427e-ac52-22691bf5b2f8} Name IntentPlan"
 SENT = "/me/mailFolders/sentitems/messages"
 RECEIVED = receipts.CANNOT_UNDO["received"]
+THEIRS = receipts.CANNOT_UNDO["others_calendar"]
 
 
 @pytest.fixture
@@ -476,6 +477,16 @@ async def test_a_change_to_a_meeting_counts_its_people_and_names_none(box, plan_
     assert env["next"][0]["tool"] == FAR
 
 
+async def test_a_meeting_with_only_you_on_it_still_says_it_may_email(box, plan_store):
+    """Graph may mail whoever is on the event, so a plan that may email never says nobody."""
+    box.event(1, subject="Lunch", start=24 * 60, key="bk:9", attendees=(ACCOUNT,))
+    env = await plan(box, plan_store, key="bk:9")
+    assert env["plan"]["says"][0] == "Can't be undone: email this change to 1 person"
+    assert env["plan"]["items"][0]["notify"] == [ACCOUNT]
+    result = await carry(box, plan_store, env)
+    assert result["receipt"]["cannot_undo"] == [{"what": RECEIVED, "ref": "AAMkEvent001"}]
+
+
 async def test_people_already_on_the_event_are_not_invited_again(box, plan_store):
     box.event(1, subject="Lunch", start=SLOT, key="bk:9", attendees=("Sam@Example.com",))
     env = await plan(box, plan_store, key="bk:9", people=["sam@example.com", "kim@example.org"])
@@ -524,7 +535,22 @@ async def test_someone_elses_calendar_says_its_owner_sees_it(box, plan_store):
     assert result["outcome"] == "carried_out"
     assert box.posted[0].path == f"/me/calendars/{SHARED}/events"
     assert "attendees" not in box.posted[0].body
-    assert result["receipt"]["cannot_undo"] == []
+    (event,) = box.events.values()
+    # Line 1 said it can't be undone, so the receipt says so too.
+    assert result["receipt"]["cannot_undo"] == [{"what": THEIRS, "ref": event["id"]}]
+
+
+async def test_inviting_people_from_someone_elses_calendar_says_both(box, plan_store):
+    env = await plan(box, plan_store, calendar="Team", people=["sam@example.com"])
+    assert env["plan"]["says"][0] == "Can't be undone: invite 1 person to «Lunch»"
+    result = await carry(box, plan_store, env)
+    assert [e["what"] for e in result["receipt"]["cannot_undo"]] == [RECEIVED, THEIRS]
+
+
+async def test_an_event_of_your_own_with_nobody_on_it_has_nothing_to_say(box, plan_store):
+    env = await plan(box, plan_store, calendar="Kids")
+    result = await carry(box, plan_store, env, tool=CARRY_OUT)
+    assert result["outcome"] == "carried_out" and result["receipt"]["cannot_undo"] == []
 
 
 async def test_changing_an_event_on_someone_elses_calendar(box, plan_store):
@@ -537,6 +563,7 @@ async def test_changing_an_event_on_someone_elses_calendar(box, plan_store):
     assert "On someone else's calendar: its owner sees it" in env["plan"]["says"]
     result = await carry(box, plan_store, env)
     assert result["outcome"] == "carried_out" and len(patches(box)) == 1
+    assert result["receipt"]["cannot_undo"] == [{"what": THEIRS, "ref": "AAMkEvent001"}]
 
 
 # ── The gates ─────────────────────────────────────────────────────────────
@@ -661,7 +688,8 @@ async def test_a_change_of_owner_refuses_before_the_write(box, plan_store):
 
 
 async def test_only_the_people_go_in_the_patch_when_only_they_change(box, plan_store):
-    """Graph mails a PATCH of ``attendees`` alone to the people it adds (§13, B1)."""
+    """Microsoft documents that a PATCH of ``attendees`` alone mails only the people it
+    adds (§13, B1)."""
     row = box.event(1, subject="Lunch", start=SLOT, key="bk:9", attendees=("sam@example.com",))
     row["attendees"][0].update(type="optional", status={"response": "accepted"})
     row["attendees"][0]["emailAddress"]["name"] = "Sam Lee"
@@ -705,8 +733,26 @@ async def test_a_move_that_adds_people_is_one_patch(box, plan_store):
     assert addresses(patch.body["attendees"]) == ["sam@example.com", "kim@example.org"]
 
 
+async def test_a_place_that_stays_the_same_is_left_out_of_a_meetings_patch(box, plan_store):
+    box.event(
+        1,
+        subject="Lunch",
+        start=24 * 60,
+        key="bk:9",
+        attendees=("sam@example.com",),
+        location="Cafe",
+    )
+    await carry(box, plan_store, await plan(box, plan_store, key="bk:9", place="Cafe"))
+    (patch,) = patches(box)
+    assert set(patch.body) == {"start", "end"}
+    moved = await plan(box, plan_store, key="bk:9", place="Hall")
+    await carry(box, plan_store, moved)
+    assert patches(box)[-1].body == {"location": {"displayName": "Hall"}}
+
+
 @pytest.mark.parametrize(
-    "change", ["edited", "added", "removed", "deleted", "not_yours", "unreadable", "owner"]
+    "change",
+    ["edited", "added", "removed", "deleted", "not_yours", "cancelled", "unreadable", "owner"],
 )
 async def test_a_meeting_changed_since_the_plan_is_never_patched(box, plan_store, change):
     row = box.event(1, start=24 * 60, key="bk:9", attendees=("sam@example.com",), cal=KIDS)
@@ -721,6 +767,8 @@ async def test_a_meeting_changed_since_the_plan_is_never_patched(box, plan_store
         del box.events[row["id"]]
     elif change == "not_yours":
         row["isOrganizer"] = False
+    elif change == "cancelled":
+        row["isCancelled"] = True
     elif change == "unreadable":
         row["attendees"] = None
     else:
@@ -742,12 +790,23 @@ async def test_people_added_by_hand_since_the_plan_are_already_so(box, plan_stor
 
 
 async def test_a_change_made_between_the_read_and_the_write_is_held_by_if_match(box, plan_store):
-    box.event(1, start=24 * 60, key="bk:9", attendees=("sam@example.com",))
+    """Someone edits the event after the carry-out read it: Graph's own check of the
+    ``If-Match`` refuses the PATCH, and nothing is written or emailed."""
+    row = box.event(1, start=24 * 60, key="bk:9", attendees=("sam@example.com",))
     env = await plan(box, plan_store, key="bk:9")
-    box.fail[("PATCH", "/me/events/AAMkEvent001")] = reply(412)
+
+    def edited_just_after_the_read(seen, match):
+        # The calendar is read after the event and before the PATCH.
+        row["subject"], row["@odata.etag"] = "Edited", box.etag()
+        return dict(box.calendars[row["_calendar"]])
+
+    box.graph.on(r"/me/events/([^/]+)/calendar", edited_just_after_the_read)
     result = await carry(box, plan_store, env)
     assert result["items"][0]["status"] == "failed"
     assert result["items"][0]["code"] == "changed_since"
+    (patch,) = patches(box)
+    assert patch.headers["if-match"] != row["@odata.etag"]
+    assert row["subject"] == "Edited" and row["start"]["dateTime"] == utc(24 * 60)
 
 
 # ── Never sent twice ──────────────────────────────────────────────────────
@@ -773,6 +832,32 @@ async def test_a_create_whose_answer_is_lost_is_found_by_its_marker(
     entries = [{"what": RECEIVED, "ref": event["id"]}] if people else []
     assert result["receipt"]["cannot_undo"] == entries
     assert len(box.posted) == 1 and result["graph_requests"] <= 6
+
+
+@pytest.mark.parametrize(("calendar", "cal"), [("Kids", KIDS), ("Team", SHARED)])
+async def test_a_lost_create_is_looked_for_on_the_calendar_it_went_to(
+    box, plan_store, calendar, cal
+):
+    env = await plan(box, plan_store, calendar=calendar, people=["sam@example.com"])
+    box.lost[("POST", f"/me/calendars/{cal}/events")] = reply(503)
+    result = await carry(box, plan_store, env)
+    item = result["items"][0]
+    assert (item["status"], item["code"]) == ("done", "found_after_unknown_outcome")
+    assert result["receipt"]["cannot_undo"][0]["what"] == RECEIVED
+    assert len(box.posted) == 1
+
+
+async def test_an_invitation_found_before_the_post_is_recorded_as_received(box, plan_store):
+    """The plan's event is there already: not posted again, and its receipt still says
+    that people got the invitation."""
+    env = await plan(box, plan_store, people=["sam@example.com"])
+    marker = plans.plan_marker(env["plan_id"], 0)
+    row = box.event(1, subject="Lunch", marker=marker, attendees=("sam@example.com",))
+    result = await carry(box, plan_store, env)
+    assert result["items"][0]["status"] == "already_done" and box.posted == []
+    (op,) = receipts.expand(receipts.validate_receipt(result["receipt"], account=ACCOUNT))
+    assert op["op"] == "created" and op["id"] == row["id"]
+    assert result["receipt"]["cannot_undo"] == [{"what": RECEIVED, "ref": row["id"]}]
 
 
 @pytest.mark.parametrize("answer", LOST, ids=LOST_IDS)
@@ -893,21 +978,34 @@ async def test_the_check_refuses_a_plan_whose_people_disagree(box, plan_store):
     def item(p):
         return p["items"][0]
 
+    # Each break, and the one check that must catch it.
+    likeness = "each lookalike says what it looks like"
+    address = "one address, in lower case, once"
+    first_time = "first time exactly when not known"
     tampers = {
-        "a notify short": lambda p: item(p).__setitem__("notify", people[:1]),
-        "a lookalike unsaid": lambda p: item(p).pop("looks_like"),
-        "another likeness": lambda p: item(p)["looks_like"][0].update(address="sam@example.com"),
-        "an address as a domain": lambda p: item(p)["looks_like"][0].update(like="a@example.com"),
-        "known and first time": lambda p: item(p)["attendees"][1].update(known=True),
-        "unknown and unsaid": lambda p: item(p)["attendees"][0].update(known=False),
-        "twice": lambda p: item(p)["attendees"].append(item(p)["attendees"][0]),
-        "upper case": lambda p: item(p)["attendees"][0].update(address="Sam@example.com"),
-        "yourself": lambda p: item(p)["attendees"][0].update(address=ACCOUNT),
+        "a lookalike unsaid": (lambda i: i.pop("looks_like"), likeness),
+        "another likeness": (
+            lambda i: i["looks_like"][0].update(address="sam@example.com"),
+            likeness,
+        ),
+        "an address as a domain": (
+            lambda i: i["looks_like"][0].update(like="a@example.com"),
+            "looks like a known address or domain",
+        ),
+        "known and first time": (lambda i: i["attendees"][1].update(known=True), first_time),
+        "unknown and unsaid": (lambda i: i["attendees"][0].update(known=False), first_time),
+        "twice": (lambda i: i["attendees"].append(i["attendees"][0]), address),
+        "upper case": (lambda i: i["attendees"][0].update(address="Sam@example.com"), address),
+        "yourself": (lambda i: i["attendees"][0].update(address=ACCOUNT), "you are not invited"),
+        "someone it doesn't say": (lambda i: i.update(notify=people[:1]), "notify is everyone"),
     }
-    for name, tamper in tampers.items():
+    for name, (tamper, caught_by) in tampers.items():
         bad = json.loads(json.dumps(stored))
-        tamper(bad)
-        with pytest.raises((ValueError, KeyError)):
+        tamper(item(bad))
+        if name != "someone it doesn't say":
+            # `notify` agrees with the tampered people, so only the check named can refuse.
+            item(bad)["notify"] = schedule.notify_of(item(bad), ACCOUNT)
+        with pytest.raises(ValueError, match=caught_by):
             schedule.check(bad)
             pytest.fail(name)
 
@@ -922,25 +1020,27 @@ async def test_the_check_refuses_inviting_someone_already_there(box, plan_store)
         schedule.check(bad)
 
 
-async def test_planning_stays_under_its_ceiling_at_its_worst(box, plan_store):
-    """A named calendar, the key, the view, three pages of Sent Items and five searches."""
+async def test_the_longest_planning_fits_its_ceiling(box, plan_store):
+    """Every read one plan can make: the calendars (one page), the key, the view, the key
+    read as an event's id, the sent table (refused with the eventMessage cast, then three
+    pages) and five searches."""
     full = [letter(["sam@example.com"], sender=ACCOUNT)] * 100
 
     def pages(seen, match):
         if seen.search:
             return {"value": []}
+        if "eventMessage" in (seen.params.get("$select") or ""):
+            return error(400, "BadRequest")
         n = int(seen.params.get("$skip") or 0)
         link = f"https://graph.microsoft.com/v1.0{SENT}?$skip={n + 1}"
         return {"value": full, "@odata.nextLink": link}
 
     box.graph.on(SENT, pages)
-    there = tuple(f"a{n}@example.net" for n in range(6))
-    box.event(1, start=24 * 60, key="bk:9", attendees=there, cal=KIDS)
-    env = await plan(
-        box, plan_store, key="bk:9", calendar="Kids", people=["z1@example.net", "z2@example.net"]
-    )
-    assert env["outcome"] == "planned"
-    assert env["graph_requests"] == 11
+    people = [f"new{n}@example.net" for n in range(5)]
+    # A key no event carries, which could be an event's id.
+    env = await plan(box, plan_store, key="AAMkNoSuchEvent0000", calendar="Kids", people=people)
+    assert env["outcome"] == "planned" and env["plan"]["items"][0]["op"] == "create"
+    assert env["graph_requests"] == 13 <= budget.CEILINGS["outlook_schedule"] == 18
 
 
 def test_the_times_used_here_are_the_boxs():

@@ -182,7 +182,8 @@ def told(whos: Iterable[Mapping[str, Any]], present: Iterable[str], account: str
 def attendees(added: Iterable[str], live: Iterable[Mapping[str, Any]] = ()) -> list[dict]:
     """The attendee list a write carries (a PATCH replaces the whole list): everyone on
     the event as read now, with their name and type (a room stays a room), then the
-    people added, as required attendees. Each response is Outlook's own to keep."""
+    people added, as required attendees. No response is sent back: Outlook keeps each
+    one (live, 2026-12-15)."""
     kept = []
     for row in live:
         email = {k: v for k, v in row["emailAddress"].items() if k in ("address", "name") and v}

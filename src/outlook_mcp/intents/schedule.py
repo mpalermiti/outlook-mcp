@@ -58,8 +58,8 @@ what changes, and the attendees it now has with the people added. The receipt re
 what undo needs: the created event and its etag, or the fields changed as they were, in
 the event's own zone, the note in its own format, and a digest of what undo compares, as
 the PATCH left it (``event_content``), so undo can tell Outlook.com's own later save of
-the event from an edit (live fix of #299). Invitations and changes people were emailed
-are ``cannot_undo`` entries beside it.
+the event from an edit (live fix of #299). Invitations and changes people were emailed,
+and an event on someone else's calendar, are ``cannot_undo`` entries beside it.
 """
 
 from __future__ import annotations
@@ -1144,8 +1144,9 @@ def _invited(item: Mapping[str, Any]) -> list[str]:
 
 def _patch_body(item: Mapping[str, Any], live: Mapping[str, Any]) -> dict:
     """The PATCH of the event read as ``live``. A meeting's carries only what changes:
-    Outlook emails everyone about a changed meeting, and ``attendees`` alone emails only
-    the people added (§13, B1)."""
+    Outlook emails everyone about a changed meeting, and Microsoft documents that
+    ``attendees`` alone emails only the people added (§13, B1; not shown live, so the
+    summary counts everyone)."""
     fields, words = item["fields"], item["fields"]["agent_wrote"]
     body: dict[str, Any] = {
         "start": graph_time(fields["start"]),
@@ -1338,12 +1339,14 @@ def _created_op(item: Mapping[str, Any], reply: Mapping[str, Any]) -> list[dict]
         return []
 
 
-def _received(item: Mapping[str, Any], event_id: object) -> list[dict]:
-    """The ``cannot_undo`` entry for what people were emailed, when anyone was."""
-    if not item["notify"]:
-        return []
+def _cannot_undo(item: Mapping[str, Any], event_id: object) -> list[dict]:
+    """The ``cannot_undo`` entries: what people were emailed, when anyone was, and an
+    event on someone else's calendar, whose owner sees it (line 1 says the same)."""
+    reasons = ["received"] if item["notify"] else []
+    if not item["own_calendar"]:
+        reasons.append("others_calendar")
     try:
-        return [receipts.cannot_undo("received", event_id)]
+        return [receipts.cannot_undo(reason, event_id) for reason in reasons]
     except (TypeError, ValueError):
         return []
 
@@ -1387,7 +1390,7 @@ async def _look_for_event(
         found = None
     if found is None:
         return _outcome_unknown(claim, item, code)
-    claim.done(0, _created_op(item, found), _received(item, found["id"]))
+    claim.done(0, _created_op(item, found), _cannot_undo(item, found["id"]))
     return act.item_result_for(claim, 0, "done", "found_after_unknown_outcome")
 
 
@@ -1402,7 +1405,7 @@ async def _create(
     found = await _marker_event(graph, item)
     if found is not None:
         # An earlier run's create whose answer was lost: never a second event.
-        claim.done(0, _created_op(item, found), _received(item, found["id"]))
+        claim.done(0, _created_op(item, found), _cannot_undo(item, found["id"]))
         return act.item_result_for(claim, 0, "already_done")
     if not deadline.may_start():
         return act.item_result_for(claim, 0, "not_attempted", "deadline")
@@ -1412,7 +1415,7 @@ async def _create(
         0,
         lambda: graph.write("POST", _events_path(item["calendar_id"]), body),
         after=lambda reply: _created_op(item, reply),
-        cannot=lambda reply: _received(item, reply.get("id")),
+        cannot=lambda reply: _cannot_undo(item, reply.get("id")),
         unsure=_POST_UNSURE,
     )
     if done["status"] == "unknown_outcome":
@@ -1485,7 +1488,7 @@ async def _update(
         0,
         lambda: graph.write("PATCH", path, _patch_body(item, live), if_match=existing["etag"]),
         after=after,
-        cannot=lambda reply: _received(item, existing["id"]),
+        cannot=lambda reply: _cannot_undo(item, existing["id"]),
         unsure=_PATCH_UNSURE,
     )
     if done["status"] == "unknown_outcome":

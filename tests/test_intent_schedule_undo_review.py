@@ -686,26 +686,25 @@ async def test_r9_every_line_fits_and_a_plan_that_can_be_done_fits_eight(box, pl
 
 
 async def test_r9_a_plan_with_people_too_long_to_show_is_refused_not_cut(box, plan_store):
-    """With people, the same plan needs a line more than one approval shows: refused,
-    never cut."""
+    """A plan that fills the 8 lines without people needs more with one: refused, never
+    cut, and told to add the people as a plan of their own."""
     _crowd(box)
     box.event(1, subject="Old", start=24 * 60, key="bk:1", cal=KIDS, show_as="oof")
-    with pytest.raises(ValueError, match="hides"):
-        await plan_schedule(
-            box,
-            plan_store,
-            config=Config(timezone="America/Argentina/ComodRivadavia"),
-            title="New",
-            start="2026-12-04T15:00",
-            end="2026-12-05T10:00",
-            place="Room",
-            body="Bring it",
-            show_as="workingElsewhere",
-            key="bk:1",
-            calendar="Kids",
-            people=["sam@example.com"],
-        )
-    assert len(plan_store) == 0
+    common = {
+        "config": Config(timezone="America/Argentina/ComodRivadavia"),
+        "title": "New",
+        "start": "2026-12-04T15:00",
+        "end": "2026-12-05T10:00",
+        "show_as": "workingElsewhere",
+        "key": "bk:1",
+        "calendar": "Kids",
+    }
+    env = await plan_schedule(box, plan_store, **common)
+    assert env["outcome"] == "planned" and len(env["plan"]["says"]) == SAYS_MAX_LINES
+    with pytest.raises(ValueError) as refused:
+        await plan_schedule(box, plan_store, people=["sam@example.com"], **common)
+    assert str(refused.value) == schedule.CHANGE_THEN_INVITE
+    assert len(plan_store) == 1
 
 
 # ── The left-out lines never drop a reason ────────────────────────────────
