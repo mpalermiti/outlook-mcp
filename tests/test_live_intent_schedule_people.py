@@ -9,6 +9,9 @@ Outlook sends when the clean-up deletes the meeting.
 - **Create with one invitee**: the plan names the pair in full and goes to
   ``outlook_carry_out_far_reaching``; its one POST invites the pair, who gets exactly one
   request; the event holds the pair alone; carrying the same plan out again sends nothing.
+- **The request in Sent Items** (P-SI1, read-only): the sent table must tell the
+  invitation's own copy from a letter, or inviting someone would make them "known" and take
+  "(first time)" off the next summary. It has the event's title, so only its type can say.
 - **Update that emails them**: the same booking key with a new time. The plan says the
   change is emailed to 1 person; its PATCH, with ``If-Match``, moves the one event and
   keeps the pair on it; the pair gets the update.
@@ -34,8 +37,9 @@ import pytest
 
 from outlook_mcp.auth import saved_username
 from outlook_mcp.errors import PlanRefusedError
-from outlook_mcp.intents import act, ids, receipts, schedule, store
+from outlook_mcp.intents import act, ids, receipts, resolver, schedule, store
 from outlook_mcp.intents.budget import RequestBudget
+from outlook_mcp.intents.people import is_meeting_message
 from outlook_mcp.intents.transport import IntentGraph
 from outlook_mcp.permissions import CATEGORY_CALENDAR_WRITE, CATEGORY_MAIL_SEND
 from outlook_mcp.tools.calendar_write import delete_event
@@ -54,6 +58,7 @@ BODY = "Sent by outlook-mcp's live_send tier between its two test accounts. Safe
 # refusal because Outlook.com saved the event by itself.
 PLAN_TRIES = 15
 CARRY_TRIES = 3
+SENT_TRIES = 12  # 5 seconds apart: until the request's copy is in Sent Items
 
 
 @pytest.fixture
@@ -118,6 +123,19 @@ async def _event(client, event_id: str) -> dict:
         return await graph.get(
             f"/me/events/{event_id}", {"$select": "id,subject,start,attendees,isOrganizer"}
         )
+
+
+async def _sent_copies(client, marker: str) -> list[dict]:
+    """The main account's Sent Items rows titled ``marker``, read with the sent table's own
+    query."""
+    for _ in range(SENT_TRIES):
+        async with IntentGraph(client.credential, RequestBudget(5)) as graph:
+            body = await graph.get(resolver.SENT_PATH, resolver._SENT_QUERY)
+        rows = [r for r in body.get("value") or [] if r.get("subject") == marker]
+        if rows:
+            return rows
+        await asyncio.sleep(5)
+    return []
 
 
 def _only(event: dict, address: str) -> bool:
@@ -199,6 +217,12 @@ async def test_an_invitation_then_a_change_reach_the_pair(client, config, me, se
         got = _requests(pair_mailbox, marker, at_least=1)
         assert len(got) == 1, f"{len(got)} invitations reached the pair"
         assert got[0]["from"] == "account"
+
+        # ── Its copy in Sent Items is no letter (P-SI1) ──
+        copies = await _sent_copies(client, marker)
+        assert copies, "no copy of the invitation in Sent Items: P-SI1 is not settled by this"
+        as_letters = [row for row in copies if not is_meeting_message(row)]
+        assert not as_letters, "the sent table reads the invitation's copy as a letter"
 
         # The same plan again: its result, and nothing sent.
         again = await _carry(client, config, me, plan_store, env)
