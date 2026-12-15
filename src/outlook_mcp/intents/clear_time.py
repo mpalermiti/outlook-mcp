@@ -796,8 +796,7 @@ async def run_clear_time(
         for index in ready:
             to = items[index]["move_to"]
             slot = (shapes.check_utc(to["start"]["utc"]), shapes.check_utc(to["end"]["utc"]))
-            own = items[index]["event"]["id"]
-            if any(_overlap(slot, at) for ref, at in taken.spans.items() if ref != own):
+            if any(_overlap(slot, at) for at in taken.spans.values()):
                 held[index] = ("failed", "slot_taken", SLOT_TAKEN)
             elif taken.read_to is not None and slot[1] > taken.read_to:
                 held[index] = ("not_attempted", "slot_unconfirmed", SLOT_UNCONFIRMED)

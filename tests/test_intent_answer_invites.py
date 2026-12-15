@@ -33,6 +33,7 @@ from outlook_mcp.intents import (
     act,
     answer_invites,
     budget,
+    change_meeting,
     envelope,
     ids,
     many_events,
@@ -55,6 +56,7 @@ FAR = "outlook_carry_out_far_reaching"
 LOADED = frozenset({TOOL, CARRY_OUT, FAR})
 CONFIG = Config(timezone=ZONE)
 NO_SEND = Config(timezone=ZONE, allow_categories=[CATEGORY_CALENDAR_WRITE])
+SEND_ONLY = Config(timezone=ZONE, allow_categories=[CATEGORY_MAIL_SEND])
 SAM, KIM = "sam@example.com", "kim@example.org"
 STRANGER = "stranger@example.net"
 DAY = 24 * 60
@@ -338,6 +340,14 @@ async def test_an_organizer_that_is_not_one_address_is_a_stranger(box, plan_stor
     assert left_out(env) == {event_id(1): "stranger_invite"}
 
 
+async def test_an_invitation_from_your_own_address_is_not_answered(box, plan_store):
+    """A letter to yourself makes nobody known."""
+    box.sent.append(letter([ACCOUNT], sender=ACCOUNT))
+    invite(box, 1, host=ACCOUNT)
+    env = await plan(box, plan_store)
+    assert left_out(env) == {event_id(1): "stranger_invite"}
+
+
 async def test_a_letter_older_than_the_sent_table_makes_an_organizer_known(box, plan_store):
     """The sent table holds recent letters; one older is found by a search (Q7)."""
     old = letter(["old@example.com"], sender=ACCOUNT, sent="2019-01-01T10:00:00Z")
@@ -405,6 +415,14 @@ async def test_every_other_reason_one_is_left_out(box, plan_store):
         "AAMkNone": "gone",
     }
     assert [i["event"]["id"] for i in items(plan_store, env)] == [event_id(7)]
+
+
+@pytest.mark.parametrize("chosen", [{"all_known": True}, {"event_ids": [event_id(1)]}])
+async def test_one_that_doesn_t_say_whose_it_is_is_not_answered(box, plan_store, chosen):
+    del invite(box, 1)["isOrganizer"]
+    env = await plan(box, plan_store, **chosen)
+    assert (env["outcome"], env["plan_id"]) == ("nothing_to_do", None)
+    assert left_out(env) == {event_id(1): "unreadable"}
 
 
 async def test_one_whose_calendar_graph_leaves_out_is_not_answered(box, plan_store):
@@ -487,6 +505,20 @@ async def test_a_series_is_read_once_however_many_occurrences(box, plan_store):
     await plan(box, plan_store)
     reads = [r for r in box.graph.operations if r.path.startswith("/me/events/")]
     assert [r.path for r in reads] == [f"/me/events/{event_id(10)}"]
+
+
+async def test_an_exception_a_stranger_organizes_holds_back_its_series(box, plan_store):
+    """Two occurrences of an answered series ask again, and the second now names a
+    stranger as its organizer: neither is answered."""
+    box.series(10, host=HOST, response="accepted")
+    for n in (12, 13):
+        box.events[event_id(n)].update(
+            type="exception", responseStatus={"response": "notResponded"}
+        )
+    box.events[event_id(13)]["organizer"] = {"emailAddress": {"address": STRANGER}}
+    env = await plan(box, plan_store)
+    assert env["outcome"] == "nothing_to_do"
+    assert left_out(env) == {event_id(10): "stranger_invite"}
 
 
 async def test_the_series_itself_is_held_to_the_same_rules(box, plan_store):
@@ -611,11 +643,12 @@ async def test_one_past_the_200_events_read_is_not_called_free(box, plan_store):
     than answered as if nothing were there."""
     invite(box, 1)
     for n in range(100, 300):
-        box.event(n, start=600 + n, minutes=1)
+        box.event(n, start=600 + n, minutes=1, show_as="free")
     invite(box, 90, start=650, minutes=4000)
     box.events = dict(sorted(box.events.items()))
     env = await plan(box, plan_store, unless_clash=True)
     assert [i["event"]["id"] for i in items(plan_store, env)] == [event_id(1)]
+    assert left_out(env) == {event_id(90): "unreadable"}
     assert "not_read" in env["understood"]
 
 
@@ -706,6 +739,26 @@ async def test_both_years_show_when_the_dates_span_two(box, plan_store):
     invite(box, 30)
     env = await plan(box, plan_store)
     assert "Between Thu 3 Dec 2026 and Fri 1 Jan 2027" in "\n".join(env["plan"]["says"])
+
+
+async def test_a_long_list_left_out_never_takes_a_ninth_line(box, plan_store):
+    """Every line in use and five reasons to say, which need two: they share one, as a
+    count."""
+    hosts = [f"a.very.long.mailbox.name.{n:02d}@department.example.com" for n in range(9)]
+    box.sent.append(letter(hosts, sender=ACCOUNT))
+    for n, host in enumerate(hosts, 1):
+        invite(box, n, host=host)
+    box.series(40, host=SAM, first=20 * DAY)
+    invite(box, 60, start=200, host=STRANGER)
+    invite(box, 61, start=300, cal=KIDS)
+    invite(box, 62, start=400, response="accepted")
+    invite(box, 63, start=600).update(isAllDay=True)
+    box.event(64, start=700)
+    wanted = [event_id(n) for n in (*range(1, 10), 40, *range(60, 65))]
+    env = await plan(box, plan_store, event_ids=wanted, note="N" * 300)
+    says = env["plan"]["says"]
+    assert fits(says) and len(says) == SAYS_MAX_LINES
+    assert says[-1] == "Left out: 5 invitations, listed in the answer"
 
 
 def test_what_was_left_out_takes_a_second_line_only_with_room():
@@ -806,7 +859,11 @@ async def test_mail_send_withheld_with_a_note_is_blocked(box, plan_store):
 
 @pytest.mark.parametrize(
     ("config", "refusal"),
-    [(NO_SEND, PermissionDeniedError), (Config(timezone=ZONE, read_only=True), ReadOnlyError)],
+    [
+        (NO_SEND, PermissionDeniedError),
+        (SEND_ONLY, PermissionDeniedError),
+        (Config(timezone=ZONE, read_only=True), ReadOnlyError),
+    ],
 )
 async def test_a_gate_closed_since_refuses_before_any_request(box, plan_store, config, refusal):
     invite(box, 1)
@@ -818,6 +875,16 @@ async def test_a_gate_closed_since_refuses_before_any_request(box, plan_store, c
 
 
 # ── Carrying it out: each checked again, each on its own ──────────────────
+
+
+async def test_untold_answers_need_calendar_write_too(box, plan_store):
+    """They go through the other act tool, which holds its own gates."""
+    invite(box, 1)
+    env = await plan(box, plan_store, tell_organizer=False)
+    before = len(box.graph.seen)
+    with pytest.raises(PermissionDeniedError):
+        await carry(box, plan_store, env, config=SEND_ONLY)
+    assert len(box.graph.seen) == before
 
 
 async def ten(box, plan_store, n: int = 3, **kwargs):
@@ -995,6 +1062,24 @@ UNSURE = {
 }
 
 
+async def test_one_unread_at_first_is_not_answered(box, plan_store):
+    """The first read of the first one fails: it is left for later, whatever a later read
+    of it would say, and the others go ahead."""
+    env = await ten(box, plan_store)
+    read, failed = type(box)._get_event, []
+
+    def once(seen, match):
+        if match.group(1) == event_id(1) and not failed:
+            failed.append(seen)
+            return error(500, "InternalServerError")
+        return read(box, seen, match)
+
+    box.graph.on(r"/me/events/([^/]+)", once)
+    done = await carry(box, plan_store, env)
+    assert statuses(done) == [("not_attempted", "not_read"), ("done", None), ("done", None)]
+    assert answered(box) == [event_id(2), event_id(3)]
+
+
 async def test_a_refused_answer_stops_nothing_and_is_not_repeated(box, plan_store):
     env = await ten(box, plan_store)
     box.fail[answer_path(2)] = error(400, "ErrorInvalidRequest")
@@ -1048,6 +1133,7 @@ async def test_a_call_cut_short_mid_write_never_sends_that_one_again(box, plan_s
     done = await carry(box, plan_store, env)
     assert answered(box) == [event_id(1), event_id(2), event_id(3)]  # the second once, cut short
     assert [s for s, _ in statuses(done)] == ["already_done", "unknown_outcome", "done"]
+    assert "may have gone out" in done["items"][1]["message"]
 
 
 async def test_what_was_not_attempted_is_done_by_the_next_call_once(box, plan_store):
@@ -1112,6 +1198,25 @@ async def test_an_untold_plan_whose_invitation_is_now_yours_never_writes(box, pl
     assert writes(box) == []
 
 
+async def test_the_route_stands_by_itself_before_the_first_write(box, plan_store, monkeypatch):
+    """With §5.10's table out of the way, what would now email someone still refuses."""
+    env = await ten(box, plan_store, 2, tell_organizer=False)
+    monkeypatch.setattr(change_meeting, "settle", lambda *args: None)
+    box.events[event_id(2)]["isOrganizer"] = True
+    with pytest.raises(PlanRefusedError):
+        await carry(box, plan_store, env)
+    assert writes(box) == []
+
+
+async def test_the_route_stands_by_itself_before_each_later_write(box, plan_store, monkeypatch):
+    env = await ten(box, plan_store, 3, tell_organizer=False)
+    monkeypatch.setattr(change_meeting, "settle", lambda *args: None)
+    box.on_write = lambda before: box.events[event_id(2)].update(isOrganizer=True)
+    done = await carry(box, plan_store, env)
+    assert answered(box) == [event_id(1), event_id(3)]
+    assert statuses(done)[1] == ("failed", "changed_since")
+
+
 async def test_skipping_one_on_the_mailbox_route_does_the_others(box, plan_store):
     env = await ten(box, plan_store, 3, tell_organizer=False)
     done = await carry(box, plan_store, env, skip=[2])
@@ -1140,6 +1245,10 @@ async def test_no_answer_is_offered_to_undo(box, plan_store):
 
 TAMPERED = {
     "someone never written to": lambda p: p["items"][0]["organizer"].update(known=False),
+    "someone never written to, said twice": lambda p: [
+        who.update(known=False)
+        for who in (p["items"][0]["organizer"], p["items"][0]["event"]["organizer"])
+    ],
     "another organizer": lambda p: p["items"][0]["organizer"].update(address=STRANGER),
     "another answer for one": lambda p: p["items"][0].update(answer="decline"),
     "told while the plan says not": lambda p: p.update(send_response=False),

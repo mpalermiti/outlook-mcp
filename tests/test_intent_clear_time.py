@@ -18,6 +18,7 @@ really sends is for ``test_live_intent_many_events*.py``.
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -36,6 +37,7 @@ from outlook_mcp.intents import (
     plans,
     private,
     receipts,
+    shapes,
     store,
     transport,
 )
@@ -54,6 +56,7 @@ FAR = "outlook_carry_out_far_reaching"
 LOADED = frozenset({TOOL, CARRY_OUT, FAR})
 CONFIG = Config(timezone=ZONE)
 NO_SEND = Config(timezone=ZONE, allow_categories=[CATEGORY_CALENDAR_WRITE])
+SEND_ONLY = Config(timezone=ZONE, allow_categories=[CATEGORY_MAIL_SEND])
 SAM, KIM, LEE = "sam@example.com", "kim@example.org", "lee@example.com"
 STRANGER = "stranger@example.net"
 DAY = 24 * 60
@@ -452,6 +455,17 @@ async def test_a_day_away_is_not_moved_into(box, plan_store):
     assert new_times(env) == {"Hour": "2026-12-08T17:00:00Z"}
 
 
+async def test_a_day_that_doesn_t_say_how_it_shows_is_not_moved_into(box, plan_store):
+    own(box, 1, 10, subject="Hour")
+    day = box.event(9, start=monday(0), minutes=DAY)
+    del day["showAs"]
+    day["isAllDay"] = True
+    day["start"] = {"dateTime": "2026-12-07T00:00:00.0000000", "timeZone": "UTC"}
+    day["end"] = {"dateTime": "2026-12-08T00:00:00.0000000", "timeZone": "UTC"}
+    env = await plan(box, plan_store, "move")
+    assert new_times(env) == {"Hour": "2026-12-08T17:00:00Z"}
+
+
 async def test_no_free_slot_leaves_one_out_and_places_the_rest(box, plan_store):
     """Nothing is moved outside move_to or over something else, and one that doesn't fit
     blocks no one."""
@@ -778,7 +792,11 @@ async def test_mail_send_withheld_blocks_what_can_t_go_untold(box, plan_store, h
 
 @pytest.mark.parametrize(
     ("config", "refusal"),
-    [(NO_SEND, PermissionDeniedError), (Config(timezone=ZONE, read_only=True), ReadOnlyError)],
+    [
+        (NO_SEND, PermissionDeniedError),
+        (SEND_ONLY, PermissionDeniedError),
+        (Config(timezone=ZONE, read_only=True), ReadOnlyError),
+    ],
 )
 async def test_a_gate_closed_since_refuses_before_any_request(box, plan_store, config, refusal):
     a_friday(box)
@@ -962,9 +980,15 @@ async def test_an_unrelated_event_with_a_new_version_is_left_alone(box, plan_sto
     meeting(box, 1, 10)
     meeting(box, 2, 11)
     env = await plan(box, plan_store, "move")
-    box.on_write = lambda before: box.events[eid(2)].update({"@odata.etag": box.etag()})
+
+    def noted(before):
+        if before == 0:
+            box.events[eid(2)]["@odata.etag"] = box.etag()
+
+    box.on_write = noted
     done = await carry(box, plan_store, env)
     assert statuses(done) == [("done", None), ("failed", "changed_since")]
+    assert writes(box) == [("PATCH", f"{EVENT}{eid(1)}")]
 
 
 async def test_a_slot_taken_since_leaves_that_one_where_it_is(box, plan_store):
@@ -979,6 +1003,20 @@ async def test_a_slot_taken_since_leaves_that_one_where_it_is(box, plan_store):
     assert done["outcome"] == "partly_carried_out"
     assert box.events[eid(1)]["start"] == before
     assert [path for _, path in writes(box)] == [f"{EVENT}{eid(2)}"]
+
+
+async def test_a_slot_past_what_is_read_now_is_not_moved_into(box, plan_store):
+    """Since planned, the days before the second one's new time filled up past the 200
+    events a view gives: it can't be called free, so it stays, and the first still goes."""
+    own(box, 1, 10, subject="First")
+    own(box, 2, 11, minutes=450, subject="Long")
+    env = await plan(box, plan_store, "move")
+    assert new_times(env) == {"First": "2026-12-07T17:00:00Z", "Long": "2026-12-08T17:00:00Z"}
+    for n in range(201):
+        box.event(n + 100, start=monday(18) + n / 10, minutes=0.1)
+    done = await carry(box, plan_store, env)
+    assert statuses(done) == [("done", None), ("not_attempted", "slot_unconfirmed")]
+    assert writes(box) == [("PATCH", f"{EVENT}{eid(1)}")]
 
 
 async def test_a_rerun_after_a_slot_was_taken_moves_nothing_twice(box, plan_store):
@@ -1109,6 +1147,7 @@ TAMPERED = {
         "not who is emailed": lambda p: p["items"][1].update(notify=[SAM]),
         "a delete of a meeting": lambda p: p["items"][1].update(action="delete", notify=[]),
         "a cancel called a decline plan": lambda p: p.update(how="decline"),
+        "one told and one not": lambda p: p["items"][3].update(notify=[], send_response=False),
         "outside the window": lambda p: p.update(
             window={"start": "2026-12-05T08:00:00Z", "end": "2026-12-06T08:00:00Z"}
         ),
@@ -1120,7 +1159,15 @@ TAMPERED = {
         "longer than it was": lambda p: p["items"][0]["move_to"].update(
             end=p["items"][1]["move_to"]["end"]
         ),
-        "a time already past": lambda p: p.update(made="2026-12-07T17:00:00Z"),
+        "shorter than it was": lambda p: p["items"][0]["move_to"].update(
+            end=shapes.when_at(
+                shapes.check_utc(p["items"][0]["move_to"]["end"]["utc"]) - timedelta(minutes=30),
+                ZONE,
+            )
+        ),
+        "a time already past": lambda p: p.update(
+            made="2026-12-07T17:00:00Z", expires="2026-12-07T17:15:00Z"
+        ),
         "two at one time": lambda p: p["items"][1].update(move_to=p["items"][0]["move_to"]),
         "outside move_to": lambda p: p.update(
             move_to={"start": "2026-12-08T08:00:00Z", "end": "2026-12-09T08:00:00Z"}
@@ -1142,6 +1189,7 @@ TAMPERED = {
 )
 async def test_a_plan_that_breaks_a_rule_is_never_stored(box, plan_store, how, change):
     a_friday(box)
+    invite(box, 4, 13, host=SAM)
     env = await plan(box, plan_store, how)
     good = stored(plan_store, env)
     plans.validate_plan(good)
