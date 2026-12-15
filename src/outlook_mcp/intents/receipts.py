@@ -67,6 +67,7 @@ CANNOT_UNDO = {
     "sent": "a sent message",
     "received": "an invitation, cancellation or response people received",
     "rule_acted": "a rule may already have acted on mail that arrived since",
+    "others_calendar": "an event added to, or changed on, someone else's calendar",
 }
 _RECEIPT_KEYS = frozenset(
     {

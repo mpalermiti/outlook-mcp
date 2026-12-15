@@ -5,8 +5,9 @@ answers everything an undo can touch: messages and folders (``TidyMailbox``), ev
 on the user's calendars, contacts and To Do tasks. The fake answers what the tools
 send: the calendar listing (the SDK's, for ``calendar_resolver``), the key and marker
 ``$filter`` on a calendar's events, the calendar view, an event's calendar, a create,
-a PATCH and a DELETE honouring ``If-Match``, and a message by id. Every change to an
-item gives it a new etag, as Graph's change key does. It proves logic; what Graph does
+a PATCH and a DELETE honouring ``If-Match``, a message by id, and Sent Items, listed or
+searched, for who the person has written to. Every change to an item gives it a new
+etag, as Graph's change key does. It proves logic; what Graph does
 with the queries is the live guards' job (``test_live_intent_schedule_undo.py``).
 """
 
@@ -17,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from tests.intent_fakes import FakeGraph, error, page
+from tests.intent_fakes import FakeGraph, error, kql_matches, page
 from tests.intent_tidy_fakes import ACCOUNT, NOW, TidyMailbox
 
 PRIMARY = "AAMkCalPrimary"
@@ -70,8 +71,13 @@ class OwnBox(TidyMailbox):
     contacts: dict[str, dict] = field(default_factory=dict)
     tasks: dict[str, dict] = field(default_factory=dict)
     posted: list = field(default_factory=list)
-    # Requests by (method, path) to answer with (status, body) instead, once each.
-    fail: dict[tuple[str, str], tuple[int, dict]] = field(default_factory=dict)
+    # Letters in Sent Items (`intent_fakes.letter`), newest first.
+    sent: list[dict] = field(default_factory=list)
+    # Requests by (method, path) to answer with (status, body) instead, once each, or to
+    # fail with an exception (no answer at all).
+    fail: dict[tuple[str, str], tuple | BaseException] = field(default_factory=dict)
+    # As `fail`, but the write is made first: its answer is what gets lost.
+    lost: dict[tuple[str, str], tuple | BaseException] = field(default_factory=dict)
     _counter: itertools.count = field(default_factory=lambda: itertools.count(1))
 
     # ── Building ────────────────────────────────────────────────────────
@@ -162,6 +168,7 @@ class OwnBox(TidyMailbox):
 
     def fake(self) -> FakeGraph:
         graph = super().fake()
+        graph.on(r"/me/mailFolders/sentitems/messages", self._sent_items)
         graph.on(r"/me/messages/([^/]+)", self._get_message)
         graph.on(r"/me/messages/([^/]+)/move", self._move_etag, method="POST")
         graph.on(r"/me/messages/([^/]+)", self._patch_etag, method="PATCH")
@@ -186,7 +193,22 @@ class OwnBox(TidyMailbox):
         return graph
 
     def _failing(self, seen):
-        return self.fail.pop((seen.method, seen.path), None)
+        return self._raised(self.fail.pop((seen.method, seen.path), None))
+
+    def _answer(self, seen, answer):
+        """A write's own answer, or the one that got lost on the way (``lost``)."""
+        return self._raised(self.lost.pop((seen.method, seen.path), None)) or answer
+
+    def _raised(self, answer):
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    def _sent_items(self, seen, match):
+        rows = self.sent
+        if seen.search:
+            rows = [r for r in rows if kql_matches(seen.search, r)]
+        return page(rows[: int(seen.params.get("$top") or 10)])
 
     def _get_message(self, seen, match):
         row = self.by_id(match.group(1))
@@ -280,7 +302,7 @@ class OwnBox(TidyMailbox):
         row["end"] = body["end"]
         row["_props"] = {p["id"]: p["value"] for p in body.get("singleValueExtendedProperties", [])}
         row["attendees"] = list(body.get("attendees") or [])
-        return 201, self._shown(row)
+        return self._answer(seen, (201, self._shown(row)))
 
     def _get_event(self, seen, match):
         if failed := self._failing(seen):
@@ -310,7 +332,7 @@ class OwnBox(TidyMailbox):
         for key, value in seen.body.items():
             row[key] = value
         row["@odata.etag"] = self.etag()
-        return self._shown(row)
+        return self._answer(seen, self._shown(row))
 
     def _delete_event(self, seen, match):
         self.writes.append(seen)

@@ -32,8 +32,9 @@ The steps, in order:
 
 ``outlook_carry_out`` carries out ``mailbox`` plans: one-time changes to the user's own
 mailbox that reach no one and leave nothing acting. ``outlook_carry_out_far_reaching``
-carries out ``far_reaching`` ones: in 7b step 2, a tidy that adds a rule or a Focused
-Inbox override, and an undo that deletes a rule tidy made (``plans.BUILT``).
+carries out ``far_reaching`` ones: a tidy that adds a rule or a Focused Inbox override,
+an undo that deletes a rule tidy made (7b step 2), and an event that invites people, is
+on someone else's calendar, or changes a meeting (``plans.BUILT``; step 3).
 """
 
 from __future__ import annotations
@@ -847,6 +848,7 @@ async def send_one(
     after: Callable[[Mapping[str, Any]], list[dict]],
     records: bool = True,
     cannot: Callable[[Mapping[str, Any]], list[dict]] | None = None,
+    unsure: frozenset[int] = frozenset(),
 ) -> tuple[dict, bool]:
     """One write of one item, outside a ``$batch``: an event's create or change, a rule
     or an override, and undo's contact, event, task and rule writes (§5.10 step 5).
@@ -858,8 +860,9 @@ async def send_one(
       (``records``) and Graph's reply couldn't make it;
     - a 404 is ``gone``; a 412 (``If-Match`` found it changed) is ``failed`` with
       ``changed_since``; any other 4xx is ``failed``, and a 401 or 403 stops the run;
-    - a 5xx or no answer is ``unknown_outcome``: it may have happened, so it stays in
-      flight and no rerun sends it again.
+    - a 5xx, no answer, or a 4xx in ``unsure`` (one that can follow a write Graph made)
+      is ``unknown_outcome``: it may have happened, so it stays in flight and no rerun
+      sends it again.
 
     Returns the ``ItemResult`` and whether the run should stop.
     """
@@ -874,7 +877,7 @@ async def send_one(
         if status == 412:
             claim.failed(index)
             return item_result_for(claim, index, "failed", "changed_since", error.message), False
-        if 400 <= status < 500:
+        if 400 <= status < 500 and status not in unsure:
             claim.failed(index)
             failed = item_result_for(claim, index, "failed", error.error_code, error.message)
             return failed, status in (401, 403)

@@ -135,6 +135,10 @@ async def test_an_answer_stays_within_its_size_and_request_budget(fake, name):
 PLAN_SCENARIOS = {
     "schedule create": (1723, 1),
     "schedule update by key": (2366, 2),
+    # 7b-2 step 3: six new people is as many as a plan's 8 lines name; the sent table
+    # and five searches. A change to a meeting of 12 looks up its people too.
+    "schedule with six new people": (2837, 7),
+    "schedule change to a meeting of 12": (3091, 8),
     "undo 100 moves": (20012, 106),
     "undo 100 already undone": (20940, 105),
 }
@@ -165,6 +169,13 @@ async def _plan_scenario(box, name: str) -> dict:
     if name == "schedule update by key":
         box.event(1, subject="Dentist (old)", start=24 * 60, key="bk:1", location="Old St")
         return await review.plan_schedule(box, plan_store, key="bk:1", place="Suite 2")
+    if name == "schedule with six new people":
+        people = [f"guest{n}@example.net" for n in range(6)]
+        return await review.plan_schedule(box, plan_store, people=people)
+    if name == "schedule change to a meeting of 12":
+        there = tuple(f"guest{n}@example.net" for n in range(12))
+        box.event(1, subject="Dentist (old)", start=24 * 60, key="bk:1", attendees=there)
+        return await review.plan_schedule(box, plan_store, key="bk:1")
     box.messages = [message(i) for i in range(100)]
     review._long_ids(box)  # about as long as real immutable ids
     receipt = await review.tidied(box, plan_store)  # clears what the fake saw

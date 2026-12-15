@@ -1,10 +1,10 @@
-"""``outlook_schedule``: plan an event on your own calendar (contracts §5.4 schedule, §12.6).
+"""``outlook_schedule``: plan an event (contracts §5.4 schedule, §12.6, §12.12).
 
 A plan tool. It reads, builds a plan, stores it (``store.STORE``) and writes nothing.
-The person approves the plan's ``says`` lines, and ``outlook_carry_out`` carries out
-exactly the stored plan (``run_schedule``, below).
+The person approves the plan's ``says`` lines, and an act tool carries out exactly the
+stored plan (``run_schedule``, below).
 
-**What a plan does.** One event of your own:
+**What a plan does.** One event:
 
 - **create:** a new event, on your default calendar or another you name;
 - **update_by_key:** ``key`` is a booking reference kept on the event
@@ -17,12 +17,13 @@ exactly the stored plan (``run_schedule``, below).
 **Overlaps** are events that really overlap the new time: one that only touches it,
 ending as it starts or starting as it ends, is no conflict (7a eval, B032).
 
-**What 7a carries out: your own events without attendees.** A plan with ``people``,
-one for a calendar someone else owns, or one that changes an event with attendees,
-emails people or writes where someone else sees it: it routes ``far_reaching`` (§5.2),
-whose act tool a later version adds. It is built in full for review and comes back
-``blocked``, "needs a later version", and is not stored. ``people`` are addresses; a
-name is not looked up for a plan nothing can carry out.
+**Who it reaches** (7b-2 step 3). An event of your own with no attendees reaches no one,
+and ``outlook_carry_out`` carries it out. A plan with ``people``, one for a calendar
+someone else owns, or one that changes an event with attendees, emails people or writes
+where someone else sees it: it routes ``far_reaching`` (§5.2), needs ``mail_send``, and
+``outlook_carry_out_far_reaching`` carries it out. ``people`` are addresses (``find``
+resolves a name), checked against Sent Items (``invitees``); your own address, on your
+own calendar, and anyone already on the event are left out, and ``not_invited`` says so.
 
 **Times are typed** (§3): ``start`` and ``end`` are instants (2026-12-04T15:00 in the
 configured zone, an offset or ``Z``, ``+2h``), not before today; ``length`` is a duration
@@ -35,23 +36,30 @@ all-day event), a repeating event and an online meeting are not built yet.
 wrapped (P-UI1; 8 since Claude Code 2.1.346 drew two more rows on the prompt). A plan is
 one event, with nothing to aggregate, so one that would need more is refused, never cut,
 and told what to leave out (``TOO_LONG``): without the place, the note and a free/busy
-change, every plan fits. The title, place and note are the agent's words, a
-calendar's name the user's, and the keyed event's subject someone's: each sits in its
-line's «…» slot (§5.1). Times, the zone, counts and addresses are server text. After the
-review of #299: a title or place the slot would change is refused (``as_shown``), so what
-is written is what was shown; a note cut to fit gives its length; a change says "New
-note" (it replaces the old one) and a changed free/busy what it was.
+change, every plan that reaches no one fits. One that reaches people opens with its
+effect, "Can't be undone: …", names every new invitee in full and counts those already
+on the event; the people get whatever the other lines leave, and past 8 the refusal says
+to invite fewer, or to change the event and add the people as two plans. The title,
+place and note are the agent's words, a calendar's name the user's, and the keyed
+event's subject someone's: each sits in its line's «…» slot (§5.1). Times, the zone,
+counts and addresses are server text. After the review of #299: a title or place the
+slot would change is refused (``as_shown``), so what is written is what was shown; a
+note cut to fit gives its length; a change says "New note" (it replaces the old one) and
+a changed free/busy what it was.
 
-**Carrying it out** (``run_schedule``; §5.10 to §5.12). The calendar is checked to be
-yours again, and the route is recomputed from that live read: a stricter one refuses.
-A create looks for this plan's marker first (a run whose answer was lost), then POSTs
-once, carrying the marker and ``transactionId`` and no attendees. An update reads the
-event again: gone, edited since (its etag), or attendees added (or not given) refuses
-the plan; one already as planned is ``already_so``; otherwise one PATCH with
-``If-Match``. The receipt records what undo needs: the created event and its etag, or the
-fields changed as they were, in the event's own zone, the note in its own format, and a
-digest of what undo compares, as the PATCH left it (``event_content``), so undo
-can tell Outlook.com's own later save of the event from an edit (live fix of #299).
+**Carrying it out** (``run_schedule``; §5.10 to §5.12). Whose calendar it is is read
+again: anything but what the plan said refuses. A create looks for this plan's marker
+first, then POSTs once, carrying the marker, ``transactionId`` and the people invited.
+When Graph doesn't say whether the POST took, the marker is looked for once more, and
+the POST is never sent again. An update reads the event again: gone, edited since (its
+etag), or other attendees (or none given) refuses the plan; one already as planned is
+``already_so``; otherwise one PATCH with ``If-Match``, which for a meeting carries only
+what changes, and the attendees it now has with the people added. The receipt records
+what undo needs: the created event and its etag, or the fields changed as they were, in
+the event's own zone, the note in its own format, and a digest of what undo compares, as
+the PATCH left it (``event_content``), so undo can tell Outlook.com's own later save of
+the event from an edit (live fix of #299). Invitations and changes people were emailed,
+and an event on someone else's calendar, are ``cannot_undo`` entries beside it.
 """
 
 from __future__ import annotations
@@ -67,6 +75,8 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from outlook_mcp._windows_zones import WINDOWS_TO_IANA
 from outlook_mcp.calendar_resolver import (
     fetch_all_calendars,
@@ -74,8 +84,18 @@ from outlook_mcp.calendar_resolver import (
     pick_calendar_for_write,
 )
 from outlook_mcp.errors import GraphAPIError, PlanRefusedError
-from outlook_mcp.intents import act, budget, plans, preconditions, private, receipts, shapes
+from outlook_mcp.intents import (
+    act,
+    budget,
+    invitees,
+    plans,
+    preconditions,
+    private,
+    receipts,
+    shapes,
+)
 from outlook_mcp.intents.budget import BudgetExhausted, RequestBudget
+from outlook_mcp.intents.draft_summary import Unshowable
 from outlook_mcp.intents.envelope import (
     build_envelope,
     build_next,
@@ -83,6 +103,7 @@ from outlook_mcp.intents.envelope import (
     section,
     suggestion,
 )
+from outlook_mcp.intents.resolver import Lookup
 from outlook_mcp.intents.says import (
     PROMPT_WIDTH,
     SAYS_MAX_LINES,
@@ -121,7 +142,6 @@ LENGTH_MAX = timedelta(hours=24)
 TITLE_MAX = 255
 PLACE_MAX = 255
 BODY_MAX = 20_000
-PEOPLE_MAX = plans.ATTENDEES_MAX_ADDED
 CONFLICTS_MAX = 10
 EVENT_SELECT = (
     "id,subject,start,end,location,showAs,attendees,isOrganizer,organizer,type,"
@@ -169,28 +189,6 @@ def length_of(value: object) -> timedelta:
     if not LENGTH_MIN <= span <= LENGTH_MAX:
         raise ValueError("length is 5 minutes to 24 hours.")
     return span
-
-
-def _people(people: object) -> list[str]:
-    """Addresses, each once (compared without case), at most 50."""
-    if people is None:
-        return []
-    if not isinstance(people, list) or len(people) > PEOPLE_MAX:
-        raise ValueError(f"people takes at most {PEOPLE_MAX} addresses.")
-    found: list[str] = []
-    for entry in people:
-        if not isinstance(entry, str):
-            raise ValueError("people takes addresses.")
-        try:
-            address = validate_email(entry.strip())
-        except ValueError:
-            raise ValueError(
-                "people takes addresses in this version, like sam@example.com: a plan with "
-                "people is shown for review only."
-            ) from None
-        if address.casefold() not in {a.casefold() for a in found}:
-            found.append(address)
-    return found
 
 
 def as_shown(text: str, what: str) -> str:
@@ -413,48 +411,71 @@ def span_text(start: Mapping[str, Any], end: Mapping[str, Any], zone: str) -> st
     return f"From {_date_time(first)} {first:%H:%M} to {_date_time(last)} {last:%H:%M}"
 
 
-def _people_line(addresses: list[str]) -> str:
-    """ "Emails 3 people: a@x.example, b@y.example and 1 more", within the width."""
-    n = len(addresses)
-    opening = f"Emails {n} {'person' if n == 1 else 'people'}"
-    shown: list[str] = []
-    for address in addresses:
-        trial = [*shown, address]
-        more = n - len(trial)
-        line = f"{opening}: {', '.join(trial)}" + (f" and {more} more" if more else "")
-        if display_width(line) > PROMPT_WIDTH:
-            break
-        shown = trial
-    if not shown:
-        return opening
-    more = n - len(shown)
-    return f"{opening}: {', '.join(shown)}" + (f" and {more} more" if more else "")
+CANT_UNDO = "Can't be undone: "
+OWNER_SEES = "On someone else's calendar: its owner sees it"
+
+
+def _titled(whole: str, short: str, title: str) -> list[str]:
+    """``whole«title»``, or, when the slot would cut the title, ``short`` and the title on
+    a line of its own, which gives its length if that cuts it too: an invitation's title
+    goes to everyone invited, so the approver knows when more is written than shown."""
+    line = slot_line(whole, title, width=PROMPT_WIDTH)
+    if line == f"{whole}«{title}»":
+        return [line]
+    return [short, _shown_line("Title", title, colon=True)]
+
+
+def _effect(item: Mapping[str, Any]) -> list[str]:
+    """What the plan adds or changes, opening with "Can't be undone: " when undo can't
+    reverse it: anyone is emailed, or the event is on someone else's calendar."""
+    title, own = item["fields"]["agent_wrote"]["subject"], item["own_calendar"]
+    n = len(item["notify"])
+    emailed = f"{n} {'person' if n == 1 else 'people'}"
+    if item["op"] == "create":
+        if n:
+            return _titled(
+                f"{CANT_UNDO}invite {emailed} to ", f"{CANT_UNDO}invite {emailed}", title
+            )
+        if not own:
+            return _titled(f"{CANT_UNDO}add the event ", f"{CANT_UNDO}add this event", title)
+        where = "your calendar" if item["calendar_id"] is None else "another of your calendars"
+        return [_shown_line("Add", title, f" to {where}")]
+    change = "Change the event "
+    lines = []
+    if n:
+        lines.append(f"{CANT_UNDO}email this change to {emailed}")
+    elif not own:
+        change = f"{CANT_UNDO}change the event "
+    lines.append(
+        slot_line(change, item["existing"]["others_wrote"].get("subject"), width=PROMPT_WIDTH)
+    )
+    if renames(item):
+        lines.append(_shown_line("Rename it", title))
+    return lines
+
+
+def _people_lines(item: Mapping[str, Any]) -> list[str]:
+    """Every new invitee in full, or a refusal that says where to add them instead."""
+    try:
+        return invitees.lines(
+            item["attendees"], item.get("looks_like", []), "Invites: ", "Also invites: "
+        )
+    except Unshowable as error:
+        raise ValueError(CANT_NAME.format(reason=error)) from None
 
 
 def summarize(plan: Mapping[str, Any]) -> list[str]:
-    """``says`` for a schedule plan: what is added or changed, where, when, then what
-    else the person should know, each line within ``PROMPT_WIDTH``."""
+    """``says`` for a schedule plan: what is added or changed, where, when, what else the
+    person should know, then who is invited, each line within ``PROMPT_WIDTH``."""
     (item,) = plan["items"]
     fields, zone = item["fields"], plan["zone"]
-    title = fields["agent_wrote"]["subject"]
     width = PROMPT_WIDTH
-    lines = []
-    if item["op"] == "create":
-        if item["calendar_id"] is None:
-            where = "your calendar"
-        elif item["own_calendar"]:
-            where = "another of your calendars"
-        else:
-            where = "someone else's calendar"
-        lines.append(_shown_line("Add", title, f" to {where}"))
-    else:
-        old = item["existing"]["others_wrote"].get("subject")
-        lines.append(slot_line("Change the event ", old, width=width))
-        if renames(item):
-            lines.append(_shown_line("Rename it", title))
+    lines = _effect(item)
     if item["calendar_id"] is not None:
         before = "Calendar: " if item["own_calendar"] else "Someone else's calendar: "
         lines.append(slot_line(before, item["calendar_name"], width=width))
+    if not item["own_calendar"]:
+        lines.append(OWNER_SEES)
     span = span_text(fields["start"], fields["end"], zone)
     with_zone = f"{span} ({zone})"
     if display_width(with_zone) <= width:
@@ -486,17 +507,46 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
     for text in [joined] if display_width(joined) <= width else status:
         if text:
             lines.append(text[0].upper() + text[1:])
-    if item["notify"]:
-        lines.append(_people_line(item["notify"]))
+    lines += _people_lines(item)
     if len(lines) > SAYS_MAX_LINES:
-        raise ValueError(TOO_LONG)
+        raise ValueError(_too_long(item))
     return lines
 
 
-TOO_LONG = (
-    "This plan needs more lines than one approval shows, and a summary never hides what a "
-    "plan does. Plan fewer changes at once: leave out the place, the note or show_as."
+_TOO_MANY_LINES = (
+    "This plan needs more lines than one approval shows, and a summary never hides what a plan does"
 )
+TOO_LONG = (
+    f"{_TOO_MANY_LINES}. Plan fewer changes at once: leave out the place, the note or show_as."
+)
+# The line budget at 8 with people (§12.12): the people get what the other lines leave.
+INVITE_FEWER = (
+    f"{_TOO_MANY_LINES} or who it invites. Invite fewer people here, or add them in "
+    "Outlook, or leave out the place, the note or show_as."
+)
+CHANGE_THEN_INVITE = (
+    f"{_TOO_MANY_LINES} or who it invites. Make the change and add the people as two plans. "
+    "If the people alone are too many, invite fewer at once, or add them in Outlook."
+)
+CHANGE_LESS = (
+    f"{_TOO_MANY_LINES}. Change fewer things at once: leave out the place, the note or "
+    "show_as, or change the title and the time in two plans."
+)
+CANT_NAME = (
+    "This plan can't name everyone it would invite ({reason}), so nothing was planned. "
+    "Invite them in Outlook."
+)
+
+
+def _too_long(item: Mapping[str, Any]) -> str:
+    """What to do about a plan that needs a ninth line."""
+    if item["attendees"]:
+        return INVITE_FEWER if item["op"] == "create" else CHANGE_THEN_INVITE
+    if item["op"] == "update_by_key" and (item["notify"] or not item["own_calendar"]):
+        return CHANGE_LESS
+    return TOO_LONG
+
+
 # Review of #299, round 3, F5: a plan of one event can't hold fewer items.
 TOO_LARGE = (
     "The note makes this plan larger than the 64 KiB one plan may hold, so nothing was "
@@ -538,16 +588,11 @@ def renames(item: Mapping[str, Any]) -> bool:
     return item["fields"]["agent_wrote"]["subject"] != cleaned(old)
 
 
-def notify_of(attendees: list[Mapping[str, Any]], existing: Mapping[str, Any] | None) -> list[str]:
-    """Everyone a plan would email (§5.4): the attendees it adds, and for a change to an
-    event, everyone already on it. Each once, compared without case."""
-    found: list[str] = []
-    for address in [a["address"] for a in attendees] + list(
-        (existing or {}).get("attendees") or []
-    ):
-        if address.casefold() not in {f.casefold() for f in found}:
-            found.append(address)
-    return found
+def notify_of(item: Mapping[str, Any], account: str) -> list[str]:
+    """Everyone the plan would email (§5.4): the people it invites and, for a change to
+    an event, everyone already on it but you."""
+    there = (item.get("existing") or {}).get("attendees") or []
+    return invitees.told(item["attendees"], there, account)
 
 
 def _availability(attendees: list, existing: Mapping[str, Any] | None) -> str:
@@ -559,7 +604,7 @@ def check(plan: Mapping[str, Any]) -> None:
     (item,) = plan["items"]
     op = item.get("op")
     wanted = _ITEM_KEYS | ({"existing", "existing_show_as"} if op == "update_by_key" else set())
-    if set(item) != wanted:
+    if set(item) - {"looks_like"} != wanted:
         raise ValueError("a schedule item has exactly its own fields")
     if op not in shapes.SCHEDULE_OPS:
         raise ValueError("a schedule item creates or updates by key")
@@ -594,15 +639,21 @@ def check(plan: Mapping[str, Any]) -> None:
         raise ValueError("the default calendar is your own")
     if not all(isinstance(a, Mapping) for a in item["attendees"]):
         raise ValueError("attendees are Whos")
+    invitees.check(item["attendees"], item.get("looks_like", []))
+    invited = preconditions.attendee_set(item["attendees"])
+    if item["own_calendar"] is True and plan["account"].strip().casefold() in invited:
+        raise ValueError("you are not invited to an event on your own calendar")
     existing = item.get("existing")
     if op == "update_by_key":
+        if invited & preconditions.attendee_set(existing["attendees"]):
+            raise ValueError("someone already on the event is not invited again")
         if fields["key"] is None:
             raise ValueError("an update by key has its key")
         if existing["is_organizer"] is not True or existing["type"] != "singleInstance":
             raise ValueError("only a single event you organize is changed by key")
         if existing["own_calendar"] is not item["own_calendar"]:
             raise ValueError("the event is on the plan's calendar")
-    if item["notify"] != notify_of(item["attendees"], existing):
+    if item["notify"] != notify_of(item, plan["account"]):
         raise ValueError("notify is everyone the plan would email")
     if item["availability"] != _availability(item["attendees"], existing):
         raise ValueError("availability follows the attendees")
@@ -625,6 +676,7 @@ ITEM_FIELDS = {
     "calendar_name": Field(shapes.plain_text(255, optional=True)),
     # The keyed event's free/busy as read, for "Show as busy (was free)" (nit 9).
     "existing_show_as": Field(_show_as_read),
+    "looks_like": invitees.LOOKS_LIKE,
 }
 plans.register(
     "schedule", plans.PlanKind(summarize=summarize, check=check, item_fields=ITEM_FIELDS)
@@ -765,24 +817,54 @@ async def _is_an_event_id(graph: IntentGraph, key: str, seen: set[str]) -> bool:
     return isinstance(body, Mapping) and isinstance(body.get("id"), str) and "value" not in body
 
 
-def _already_so(existing_row: Mapping[str, Any], item: Mapping[str, Any]) -> bool:
-    """Whether the keyed event already is what the plan would make it (nothing to do)."""
-    fields = item["fields"]
-    words = fields["agent_wrote"]
-    if words["body"] is not None:
-        return False
-    start = private.when_from_graph(existing_row.get("start"))
-    end = private.when_from_graph(existing_row.get("end"))
-    place = ((existing_row.get("location") or {}).get("displayName")) or ""
+def _same_times(row: Mapping[str, Any], fields: Mapping[str, Any]) -> bool:
+    start = private.when_from_graph(row.get("start"))
+    end = private.when_from_graph(row.get("end"))
     return (
         start is not None
         and end is not None
         and start["utc"] == fields["start"]["utc"]
         and end["utc"] == fields["end"]["utc"]
+    )
+
+
+def _place_of(row: Mapping[str, Any]) -> str:
+    return ((row.get("location") or {}).get("displayName")) or ""
+
+
+def _already_so(existing_row: Mapping[str, Any], item: Mapping[str, Any]) -> bool:
+    """Whether the keyed event already is what the plan would make it (nothing to do),
+    its people aside."""
+    fields = item["fields"]
+    words = fields["agent_wrote"]
+    if words["body"] is not None:
+        return False
+    return (
+        _same_times(existing_row, fields)
         and (not renames(item) or existing_row.get("subject") == words["subject"])
-        and (words["location"] is None or place == words["location"])
+        and (words["location"] is None or _place_of(existing_row) == words["location"])
         and existing_row.get("showAs") == fields["show_as"]
     )
+
+
+def _to_invite(
+    addresses: list[str], existing: Mapping[str, Any] | None, own: bool, account: str
+) -> tuple[list[str], list[dict]]:
+    """The people to add, and those left out with why: yourself, on your own calendar
+    (you organize the event), and anyone already on it, who keeps their answer."""
+    there = preconditions.attendee_set((existing or {}).get("attendees"))
+    invited, left_out = [], []
+    for address in addresses:
+        why = None
+        if own and address == account.strip().casefold():
+            why = "your_own_address"
+        elif address in there:
+            why = "already_on_the_event"
+        if why is None:
+            invited.append(address)
+        else:
+            left_out.append({"address": address, "why": why})
+    return invited, left_out
 
 
 NOTE_TOO_LONG = (
@@ -869,7 +951,7 @@ async def plan_schedule(
         raise ValueError(f"show_as is one of: {', '.join(SHOW_AS)}.")
     if key is not None:
         key = _checked_key(key.strip() if isinstance(key, str) else key)
-    addresses = _people(people)
+    addresses = invitees.parse(people, "people")
     account = private.require_account(signed_in)
 
     spent = RequestBudget(budget.CEILINGS[TOOL])
@@ -895,19 +977,28 @@ async def plan_schedule(
             )
             if key and existing_row is None and await _is_an_event_id(graph, key, seen):
                 raise ValueError(KEY_IS_AN_EVENT_ID)
+            existing = (
+                event_ref_of(existing_row, own_calendar=own, account=account)
+                if existing_row
+                else None
+            )
+            invited, not_invited = _to_invite(addresses, existing, own, account)
+            there = existing["attendees"] if existing else []
+            checked = None
+            if invited or there:
+                lookup = Lookup(graph=graph, sdk=sdk, now=moment, zone=zone, signed_in=account)
+                checked = await invitees.look_up(lookup, invited, there)
         except BudgetExhausted:
             raise ValueError(
-                f"Planning used up this call's {spent.limit} requests reading your calendars."
+                f"Planning used up this call's {spent.limit} requests reading your calendars "
+                "and sent mail."
             ) from None
         queries = list(graph.queries)
 
-    existing = (
-        event_ref_of(existing_row, own_calendar=own, account=account) if existing_row else None
-    )
     if show_as is None:
         live_show = (existing_row or {}).get("showAs")
         show_as = live_show if live_show in SHOW_AS else "busy"
-    attendees = [shapes.who(a, known=False) for a in addresses]
+    attendees = checked.whos if checked else []
     plan_id = plans.new_plan_id()
     item: dict[str, Any] = {
         "op": "update_by_key" if existing else "create",
@@ -928,12 +1019,14 @@ async def plan_schedule(
         "from_message_id": None,
         "availability": _availability(attendees, existing),
         "conflicts": [{k: c[k] for k in ("id", "start", "end")} for c in conflicts],
-        "notify": notify_of(attendees, existing),
     }
+    if checked and checked.looks_like:
+        item["looks_like"] = checked.looks_like
     if existing:
         item["existing"] = existing
         live_show = existing_row.get("showAs")
         item["existing_show_as"] = live_show if live_show in SHOW_AS else "unknown"
+    item["notify"] = notify_of(item, account)
     # A title the summary can't show passes only as the keyed event's own, not renamed.
     if held is not None and (not existing or not subject or renames(item)):
         raise held
@@ -944,9 +1037,16 @@ async def plan_schedule(
         "zone": zone,
         "key": key,
         "calendar": calendar_name,
-        "people": addresses,
+        "people": invited,
         "queries": queries,
     }
+    if not_invited:
+        understood["not_invited"] = not_invited
+    if checked and checked.unconfirmed:
+        # First time by the sent table alone: only five are searched for (as compose).
+        understood["first_time_unconfirmed"] = checked.unconfirmed
+    if there:
+        understood["new_to_you"] = checked.new_to_you
     if existing and not renames(item) and existing["others_wrote"].get("subject") != subject:
         understood["title"] = TITLE_KEPT
     conflict_items = [
@@ -959,7 +1059,7 @@ async def plan_schedule(
         for c in conflicts
     ]
     sections = [section("conflicts", conflict_items, cap=CONFLICTS_MAX)]
-    if existing_row is not None and not addresses and _already_so(existing_row, item):
+    if existing_row is not None and not invited and _already_so(existing_row, item):
         env = build_envelope(
             tool=TOOL,
             outcome="nothing_to_do",
@@ -990,7 +1090,11 @@ async def plan_schedule(
     else:
         preview = plan_store.issue(plan)
         stored_id, outcome = plan_id, "planned"
-        offers = [suggestion("carry_out", "outlook_carry_out", {"plan_id": plan_id})]
+        if plan["route"] == plans.FAR_REACHING:
+            offer = suggestion("carry_out", "outlook_carry_out_far_reaching", {"plan_id": plan_id})
+        else:
+            offer = suggestion("carry_out", "outlook_carry_out", {"plan_id": plan_id})
+        offers = [offer]
     env = build_envelope(
         tool=TOOL,
         outcome=outcome,
@@ -1029,10 +1133,20 @@ def _create_body(plan: Mapping[str, Any], item: Mapping[str, Any]) -> dict:
         body["location"] = {"displayName": words["location"]}
     if words["body"] is not None:
         body["body"] = {"contentType": "text", "content": words["body"]}
+    if item["attendees"]:
+        body["attendees"] = invitees.attendees(_invited(item))
     return body
 
 
-def _patch_body(item: Mapping[str, Any]) -> dict:
+def _invited(item: Mapping[str, Any]) -> list[str]:
+    return [who["address"] for who in item["attendees"]]
+
+
+def _patch_body(item: Mapping[str, Any], live: Mapping[str, Any]) -> dict:
+    """The PATCH of the event read as ``live``. A meeting's carries only what changes:
+    Outlook emails everyone about a changed meeting, and Microsoft documents that
+    ``attendees`` alone emails only the people added (§13, B1; not shown live, so the
+    summary counts everyone)."""
     fields, words = item["fields"], item["fields"]["agent_wrote"]
     body: dict[str, Any] = {
         "start": graph_time(fields["start"]),
@@ -1045,6 +1159,16 @@ def _patch_body(item: Mapping[str, Any]) -> dict:
         body["location"] = {"displayName": words["location"]}
     if words["body"] is not None:
         body["body"] = {"contentType": "text", "content": words["body"]}
+    if not item["attendees"] and not item["existing"]["attendees"]:
+        return body
+    if _same_times(live, fields):
+        del body["start"], body["end"]
+    if live.get("showAs") == fields["show_as"]:
+        del body["showAs"]
+    if words["location"] is not None and _place_of(live) == words["location"]:
+        del body["location"]
+    if item["attendees"]:
+        body["attendees"] = invitees.attendees(_invited(item), live["attendees"])
     return body
 
 
@@ -1215,6 +1339,61 @@ def _created_op(item: Mapping[str, Any], reply: Mapping[str, Any]) -> list[dict]
         return []
 
 
+def _cannot_undo(item: Mapping[str, Any], event_id: object) -> list[dict]:
+    """The ``cannot_undo`` entries: what people were emailed, when anyone was, and an
+    event on someone else's calendar, whose owner sees it (line 1 says the same)."""
+    reasons = ["received"] if item["notify"] else []
+    if not item["own_calendar"]:
+        reasons.append("others_calendar")
+    try:
+        return [receipts.cannot_undo(reason, event_id) for reason in reasons]
+    except (TypeError, ValueError):
+        return []
+
+
+def _refuse_other_owner(item: Mapping[str, Any], own: bool, ref: str) -> None:
+    """The summary says whose calendar it is, so any change of owner refuses the plan."""
+    if own is not item["own_calendar"]:
+        whose = "your own" if own else "someone else's"
+        raise PlanRefusedError("plan_changed", changes=f"{ref}: the calendar is {whose} now")
+
+
+# 4xx answers that don't say nothing went out: a 408 can follow a write Graph made, and
+# on a POST a 409 can mean an event with this transactionId is there already.
+_POST_UNSURE = frozenset({408, 409})
+_PATCH_UNSURE = frozenset({408})
+
+
+def _outcome_unknown(claim: Claim, item: Mapping[str, Any], code: str | None) -> dict:
+    """A write whose outcome Graph never gave: in flight for good, never sent again."""
+    create = item["op"] == "create"
+    made = "the event was made" if create else "the change was made"
+    sent = ""
+    if item["notify"]:
+        sent = f", so its {'invitations' if create else 'emails'} may have gone out"
+    message = (
+        f"Graph didn't say whether {made}{sent}. It was not sent again: look at the calendar "
+        "in Outlook before planning it again."
+    )
+    return act.item_result_for(claim, 0, "unknown_outcome", code or "no_answer", message)
+
+
+async def _look_for_event(
+    graph: IntentGraph, claim: Claim, item: Mapping[str, Any], code: str | None
+) -> dict:
+    """A create whose POST's outcome is unknown, looked for by its marker, at once and on
+    a rerun (§5.12): found, it is recorded as made, so undo and the receipt know it. Not
+    found, or the look failed: ``unknown_outcome``. Never posted again either way."""
+    try:
+        found = await _marker_event(graph, item)
+    except (GraphAPIError, httpx.HTTPError, BudgetExhausted, ValueError):
+        found = None
+    if found is None:
+        return _outcome_unknown(claim, item, code)
+    claim.done(0, _created_op(item, found), _cannot_undo(item, found["id"]))
+    return act.item_result_for(claim, 0, "done", "found_after_unknown_outcome")
+
+
 async def _create(
     graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline, item: Mapping[str, Any]
 ) -> dict:
@@ -1222,10 +1401,11 @@ async def _create(
     if item["calendar_id"] is not None:
         own = await calendar_is_own(graph, f"/me/calendars/{quote(item['calendar_id'], safe='')}")
     claim.check_live_route({0: {"own_calendar": own, "attendees": [], "is_organizer": True}})
+    _refuse_other_owner(item, own, str(item["calendar_id"]))
     found = await _marker_event(graph, item)
     if found is not None:
         # An earlier run's create whose answer was lost: never a second event.
-        claim.done(0, _created_op(item, found))
+        claim.done(0, _created_op(item, found), _cannot_undo(item, found["id"]))
         return act.item_result_for(claim, 0, "already_done")
     if not deadline.may_start():
         return act.item_result_for(claim, 0, "not_attempted", "deadline")
@@ -1235,7 +1415,11 @@ async def _create(
         0,
         lambda: graph.write("POST", _events_path(item["calendar_id"]), body),
         after=lambda reply: _created_op(item, reply),
+        cannot=lambda reply: _cannot_undo(item, reply.get("id")),
+        unsure=_POST_UNSURE,
     )
+    if done["status"] == "unknown_outcome":
+        return await _look_for_event(graph, claim, item, done["code"])
     return done
 
 
@@ -1261,14 +1445,18 @@ async def _update(
             ) from None
         raise
     attendees = attendee_addresses(live)
-    if preconditions.attendee_set(attendees) == preconditions.attendee_set(
-        existing["attendees"]
-    ) and _already_so(live, item):
+    wanted = preconditions.attendee_set([*existing["attendees"], *_invited(item)])
+    if preconditions.attendee_set(attendees) == wanted and _already_so(live, item):
         return act.item_result_for(claim, 0, "already_so")
     own = await calendar_is_own(graph, f"{path}/calendar")
     claim.check_live_route(
         {0: {"own_calendar": own, "attendees": attendees, "is_organizer": live.get("isOrganizer")}}
     )
+    _refuse_other_owner(item, own, existing["id"])
+    if live.get("isOrganizer") is not True or live.get("isCancelled") is True:
+        raise PlanRefusedError(
+            "plan_changed", changes=f"{existing['id']}: it was cancelled, or isn't yours now"
+        )
     view = {
         "etag": private.etag(live.get("@odata.etag")),
         "attendees": attendees,
@@ -1298,9 +1486,13 @@ async def _update(
     done, _ = await act.send_one(
         claim,
         0,
-        lambda: graph.write("PATCH", path, _patch_body(item), if_match=existing["etag"]),
+        lambda: graph.write("PATCH", path, _patch_body(item, live), if_match=existing["etag"]),
         after=after,
+        cannot=lambda reply: _cannot_undo(item, existing["id"]),
+        unsure=_PATCH_UNSURE,
     )
+    if done["status"] == "unknown_outcome":
+        return _outcome_unknown(claim, item, done["code"])
     return done
 
 
@@ -1308,6 +1500,11 @@ async def run_schedule(graph: IntentGraph, claim: Claim, deadline: plans.ActDead
     """Carry out a schedule plan's one item; its ``ItemResult``."""
     (item,) = claim.plan["items"]
     earlier = claim.earlier()
+    if earlier.get(0) == "unknown_outcome" and 0 not in claim.skip:
+        # An earlier call was cut short during its write: looked for, never sent again.
+        if item["op"] == "create":
+            return [await _look_for_event(graph, claim, item, None)]
+        return [_outcome_unknown(claim, item, None)]
     if 0 in earlier:
         return [act.item_result_for(claim, 0, earlier[0])]
     if 0 in claim.skip:

@@ -160,7 +160,11 @@ def _send_tier_files() -> dict[str, ast.AST]:
 
 
 def test_the_send_tier_files_are_found():
-    assert {"test_live_send.py", "test_live_intent_send.py"} <= set(_send_tier_files())
+    assert {
+        "test_live_send.py",
+        "test_live_intent_send.py",
+        "test_live_intent_schedule_people.py",
+    } <= set(_send_tier_files())
 
 
 @pytest.mark.parametrize("name", sorted(_send_tier_files()))

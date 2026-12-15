@@ -17,7 +17,8 @@ What each summarizer does with a plan that needed 9 or 10 lines:
   override's own lines name every sender, and they are what it keeps doing, so they are
   never folded. A rule whose senders don't fit those lines is refused.
 - **schedule** is one event, nothing to aggregate: refused, never cut, and told what to
-  leave out (``schedule.TOO_LONG``).
+  leave out (``schedule.TOO_LONG``; one that reaches people has refusals of its own,
+  held by ``test_intent_schedule_people.py``).
 - **undo** shows every effect and every reason something was left out (7a step 4): refused,
   never cut (``undo.TOO_MANY_KINDS``).
 
