@@ -4,30 +4,37 @@ pair invites the main account, which answers.
     scripts/live-tests.sh live_send --sends 6 -- tests/test_live_intent_change_meeting_attendee.py
 
 Six sends at most, reserved before the first: the pair's invitation, a letter to the pair
-(only when none is in Sent Items yet: §2.5 lets no one answer a stranger), the accept, the
-proposal, the decline, and the pair's cancellation. In this order, so a failure early on
-costs the fewest:
+(only when none is in Sent Items yet: §2.5 lets no one answer a stranger), the proposal,
+the accept, a decline if the invitation is still there by then, and the pair's
+cancellation. About 15 minutes, most of it waiting for nothing to arrive. In this order,
+so a failure early on costs the fewest, and so nothing sent on purpose can hide a leak:
 
 - **The no-response check**, which the mailbox route waits for (merge only once it
-  passed): a tentative answer with ``tell_organizer: false``, carried out by
-  ``outlook_carry_out``. The main account's copy reads tentative; after the time a
-  response takes to arrive, the pair's Inbox and Junk Email hold as many messages as
-  before, none of them marked, and the pair's meeting shows no answer. Later, the accept
-  that is told must arrive alone: the same look does see a response when one is sent. It
-  sends nothing beyond the invitation it answers.
-- **A stranger's invitation**: with no letter to the pair, telling them is refused.
-- **Accept**, telling them: one response, and the pair's meeting shows it.
-- **An accept with a stale ``If-Match``** (P-B1 b), asked to tell no one, so it sends
-  nothing whichever way Graph takes it: refused (412), or taken with the header ignored.
-- **Propose a time** (P-E1): the response reaches the pair with the proposed time.
-- **Decline with a note**: the note is in the response.
+  passed): one answer of each kind that tells no one, each before any told one of its
+  kind. After the time a sent response takes to arrive, the pair's Inbox, Junk Email and
+  Deleted Items hold as many messages as before, the marked ones are the same, and the
+  pair's meeting shows the same answer. It sends nothing beyond the invitation it answers.
+  - **Tentative**, through ``outlook_carry_out``, first of all.
+  - **Accept**: first with a stale ``If-Match`` (P-B1 b), which Graph refuses (412) or
+    takes with the header ignored; refused, through ``outlook_carry_out``.
+  - **Decline**, after the told answers below, since a declined invitation may leave the
+    calendar. No decline has been sent by then.
+- **A stranger's invitation**: with no letter to the pair, telling them is refused, though
+  it was accepted before.
+- **Propose a time** (P-E1): the one tentative response that reaches the pair, with the
+  proposed time.
+- **Accept with a note**, telling them: the one accept that reaches the pair, with the
+  note, and the pair's meeting shows it. So the same look does see a response when one is
+  sent, and the untold accept told no one late either.
+- **Decline with a note**, telling them: only if the untold decline left the invitation on
+  the calendar.
 - **The responses in Sent Items** (P-SI1 a), GET only: Graph must give each copy a
   meeting type, or a response in another language could read as a letter, and answering
   someone would make them known.
 
 What Graph did where either answer is fine is a warning ("live observation"). Nothing here
 prints an address. Everything carries ``LIVE_SEND_SUBJECT`` and is removed from both
-mailboxes. An unrelated message that reaches the pair during the check fails it: run it
+mailboxes. An unrelated message that reaches the pair during a check fails it: run it
 again.
 """
 
@@ -59,7 +66,7 @@ pytestmark = [
     ),
 ]
 
-SENDS = 6  # the invitation, a letter if needed, the accept, proposal, decline, cancellation
+SENDS = 6  # the invitation, a letter if needed, the proposal, accept, decline, cancellation
 NO_RESPONSE_WAIT = live.DELIVERY_WAIT  # as long as a sent one is given to arrive
 NOTE = "Another time, the test says."
 LETTER_TRIES = 12  # 5 seconds apart: until the letter's copy is in Sent Items
@@ -98,24 +105,36 @@ async def _invitation(client, marker: str) -> dict:
     )
 
 
-def _in_the_inbox(mailbox) -> int:
-    return mailbox.run("pair", "count", *live.DELIVERED)["count"]
-
-
-def _answer_the_pair_sees(mailbox, marker: str) -> str | None:
-    """The main account's response on the pair's own meeting."""
+def _pair_holds(mailbox, marker: str, *wait: str) -> tuple[int, list[str], str]:
+    """What the pair holds that a response would change: how many messages, marked or not;
+    the kinds of the marked ones; and the main account's answer on the pair's meeting."""
+    found = mailbox.run("pair", "find", "--marker", marker, *live.RECEIVED, *wait)["messages"]
     (meeting,) = mailbox.run("pair", "events", "--marker", marker)["events"]
-    return next(a["response"] for a in meeting["attendees"] if a["who"] == "account")
+    answer = next(a["response"] for a in meeting["attendees"] if a["who"] == "account")
+    return (
+        mailbox.run("pair", "count", *live.RECEIVED)["count"],
+        sorted(m["meeting_message_type"] or "letter" for m in found),
+        "none" if answer in (None, "notResponded") else answer,
+    )
 
 
-async def _made_known(client, config, me, plan_store, event_id, sends, pair, marker) -> None:
+def _nothing_came(mailbox, marker: str, before: tuple[int, list[str], str]) -> None:
+    """After as long as a sent response is given to arrive, the pair holds what it did."""
+    one_more = ("--min", str(len(before[1]) + 1), "--wait", NO_RESPONSE_WAIT)
+    count, kinds, answer = _pair_holds(mailbox, marker, *one_more)
+    assert kinds == before[1], f"a response reached the pair: {kinds}, was {before[1]}"
+    assert count == before[0], "a message reached the pair"
+    assert answer == before[2], f"the pair's meeting shows {answer!r}, was {before[2]!r}"
+
+
+async def _made_known(client, config, me, plan_store, event_id, sends, pair, marker) -> int:
     """Until telling the pair is allowed: with no letter to them it is refused, so one is
-    sent and looked for."""
+    sent and looked for. How many were sent."""
     run = (client, config, me, plan_store)
     try:
         await live.plan(*run, event_id, "accept")
         live.observe("a letter to the pair was in Sent Items already: no letter sent")
-        return
+        return 0
     except ValueError as refused:
         assert str(refused) == change_meeting.STRANGER, "refused, but not as a stranger's"
     before = sends.reserved
@@ -127,7 +146,7 @@ async def _made_known(client, config, me, plan_store, event_id, sends, pair, mar
         await asyncio.sleep(5)
         try:
             await live.plan(*run, event_id, "accept")
-            return
+            return 1
         except ValueError as refused:
             assert str(refused) == change_meeting.STRANGER, "refused, but not as a stranger's"
     pytest.fail("the letter never made the pair someone written to")
@@ -164,6 +183,18 @@ async def test_an_invitation_is_answered_in_every_way(client, send_config, me, s
     config = send_config.model_copy(update={"timezone": "UTC"})
     run = (client, config, me, store.PlanStore())
     invited, event_id = False, None
+
+    async def untold(do: str) -> None:
+        """An answer that tells no one, through ``outlook_carry_out``."""
+        env, _ = await live.carried(*run, event_id, do, tell_organizer=False, sends=sends)
+        assert env["plan"]["route"] == "mailbox"
+        what = "answer tentative" if do == "tentative" else do
+        says = f"Can't be undone: {what}; the organizer is not told"
+        assert env["plan"]["says"][0] == says
+
+    async def reads() -> str:
+        return (await live.event(client, event_id))["responseStatus"]["response"]
+
     try:
         sends.authorize("the pair's invitation", [settings.account], to=settings.account)
         invited = True
@@ -171,68 +202,74 @@ async def test_an_invitation_is_answered_in_every_way(client, send_config, me, s
         first = await _invitation(client, marker)
         event_id, left = first["id"], sends.reserved
 
-        # ── The no-response check: an answer that tells no one ──
-        before = _in_the_inbox(pair_mailbox)
-        env, result = await live.carried(
-            *run, event_id, "tentative", tell_organizer=False, sends=sends
-        )
-        assert env["plan"]["route"] == "mailbox"
-        assert env["plan"]["says"][0] == (
-            "Can't be undone: answer tentative; the organizer is not told"
-        )
-        assert sends.reserved == left, "the guard counted a send"
-        answered = (await live.event(client, event_id))["responseStatus"]["response"]
-        assert answered == "tentativelyAccepted", answered
-        marked = pair_mailbox.run(
-            "pair", "find", "--marker", marker, *live.RECEIVED, "--wait", NO_RESPONSE_WAIT
-        )["messages"]
-        assert marked == [], "a response reached the pair"
-        assert _in_the_inbox(pair_mailbox) == before, "a message reached the pair"
-        seen = _answer_the_pair_sees(pair_mailbox, marker)
-        assert seen in (None, "none", "notResponded"), f"the pair's meeting shows {seen!r}"
+        # ── Tentative, telling no one ──
+        before = _pair_holds(pair_mailbox, marker)
+        assert before[1:] == ([], "none"), f"the pair holds {before[1:]} before any answer"
+        await untold("tentative")
+        assert (answered := await reads()) == "tentativelyAccepted", answered
+        _nothing_came(pair_mailbox, marker, before)
 
-        # ── Accept, telling them, once they are someone written to ──
-        await _made_known(*run, event_id, sends, settings.pair, marker)
-        left = sends.reserved
-        env, _ = await live.carried(*run, event_id, "accept", sends=sends)
-        assert env["plan"]["route"] == "far_reaching"
-        assert env["plan"]["says"][0] == "Can't be undone: accept, telling the organizer"
-        assert sends.reserved == left - 1
-        assert len(live.received(pair_mailbox, marker, "meetingAccepted")) == 1
-        late = pair_mailbox.run("pair", "find", "--marker", marker, *live.RECEIVED)["messages"]
-        kinds = [m["meeting_message_type"] for m in late if m["meeting_message_type"] in RESPONSES]
-        assert kinds == ["meetingAccepted"], f"the pair also got {kinds}: the silent answer told"
-        seen = _answer_the_pair_sees(pair_mailbox, marker)
-        assert seen == "accepted", f"the pair's meeting shows {seen!r}"
-
-        # ── An accept with a stale If-Match (P-B1 b): sends nothing either way ──
+        # ── Accept, telling no one: with a stale If-Match first (P-B1 b) ──
         now = await live.event(client, event_id)
         assert now["@odata.etag"] != first["@odata.etag"], "the answer left the etag as it was"
         took = await _stale_accept(client, event_id, first["@odata.etag"])
         live.observe(f"P-B1 b, an accept with a stale If-Match is {took}")
-        assert sends.reserved == left - 1
+        if await reads() != "accepted":
+            await untold("accept")
+        assert (answered := await reads()) == "accepted", answered
+        _nothing_came(pair_mailbox, marker, before)
+        assert sends.reserved == left, "the guard counted a send"
 
-        # ── Propose another time (P-E1) ──
+        # ── Propose another time (P-E1), once they are someone written to ──
+        letters = await _made_known(*run, event_id, sends, settings.pair, marker)
+        left = sends.reserved
         env, _ = await live.carried(
             *run, event_id, "propose_time", start=live.typed(live.slot(22)), sends=sends
         )
+        assert env["plan"]["route"] == "far_reaching"
         assert env["plan"]["says"][0] == (
             "Can't be undone: answer tentative and propose a new time"
         )
-        assert sends.reserved == left - 2
-        (proposal,) = live.received(pair_mailbox, marker, "meetingTenativelyAccepted")
-        assert proposal["proposes_a_time"], "the response reached the pair without the time"
+        assert sends.reserved == left - 1
+        tentative = live.received(pair_mailbox, marker, "meetingTenativelyAccepted")
+        assert len(tentative) == 1, f"{len(tentative)} tentative responses, not the 1 sent"
+        assert tentative[0]["proposes_a_time"], "the response reached the pair without the time"
 
-        # ── Decline with a note ──
-        env, _ = await live.carried(*run, event_id, "decline", note=NOTE, sends=sends)
+        # ── Accept with a note, telling them ──
+        env, _ = await live.carried(*run, event_id, "accept", note=NOTE, sends=sends)
+        assert env["plan"]["says"][0] == "Can't be undone: accept, telling the organizer"
         assert f"Note: «{NOTE}»" in env["plan"]["says"]
-        assert sends.reserved == left - 3
-        (declined,) = live.received(pair_mailbox, marker, "meetingDeclined", comment=NOTE)
-        assert declined["holds_comment"], "the response reached the pair without the note"
+        assert sends.reserved == left - 2
+        accepted = live.received(pair_mailbox, marker, "meetingAccepted", comment=NOTE)
+        assert len(accepted) == 1, f"{len(accepted)} accepts reached the pair, not the 1 sent"
+        assert accepted[0]["holds_comment"], "the response reached the pair without the note"
+
+        # ── Decline, telling no one: no decline was ever sent, so any is a leak ──
+        # Waited for, the letter too: nothing sent before may arrive during the check.
+        everything = ("--min", str(letters + 2), "--wait", live.DELIVERY_WAIT)
+        before = _pair_holds(pair_mailbox, marker, *everything)
+        assert len(before[1]) == letters + 2, f"the pair holds {before[1]}"
+        told = [kind for kind in before[1] if kind in RESPONSES]
+        assert told == ["meetingAccepted", "meetingTenativelyAccepted"], told
+        assert before[2] == "accepted", f"the pair's meeting shows {before[2]!r}"
+        await untold("decline")
+        _nothing_came(pair_mailbox, marker, before)
+        assert sends.reserved == left - 2, "the guard counted a send"
+
+        # ── Decline with a note, telling them, if it can still be answered ──
+        if await live.events_titled(client, marker, live.slot(0)):
+            await untold("tentative")  # the same answer twice is nothing to do
+            await live.carried(*run, event_id, "decline", note=NOTE, sends=sends)
+            assert sends.reserved == left - 3
+            declined = live.received(pair_mailbox, marker, "meetingDeclined", comment=NOTE)
+            assert len(declined) == 1, f"{len(declined)} declines reached the pair, not the 1 sent"
+            assert declined[0]["holds_comment"], "the response reached the pair without the note"
+        else:
+            live.observe("a declined invitation leaves the calendar: no told decline was sent")
 
         # ── The responses in Sent Items are no letters (P-SI1 a) ──
         rows = await _responses_sent(client, marker)
-        live.observe(f"P-SI1 a, {len(rows)} of the 3 responses left a copy in Sent Items")
+        live.observe(f"P-SI1 a, {len(rows)} told responses left a copy in Sent Items")
         # By its type alone: an English subject prefix would hide a localized one's gap.
         typed = all(is_meeting_type(r) for r in rows)
         assert typed, "a response's copy has no type: the sent table could read it as a letter"
