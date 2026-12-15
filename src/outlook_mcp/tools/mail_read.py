@@ -79,7 +79,8 @@ SUMMARY_SELECT = (
 # against both formatters.
 _SENDER_AUTH_SELECT = (
     "id,subject,from,toRecipients,ccRecipients,receivedDateTime,body,isRead,"
-    "importance,hasAttachments,categories,flag,conversationId,internetMessageHeaders"
+    "importance,hasAttachments,categories,flag,conversationId,internetMessageId,"
+    "internetMessageHeaders"
 )
 
 
@@ -327,6 +328,8 @@ def _format_read_message_from_sdk(
         "categories": list(msg.categories or []),
         "flag": flag_status,
         "conversation_id": msg.conversation_id or "",
+        # The sender writes this header, so it is cleaned as the subject is.
+        "internet_message_id": sanitize_output(msg.internet_message_id or ""),
     }
 
     if concise:
@@ -429,6 +432,7 @@ def _format_read_message_from_raw(
         "categories": list(raw.get("categories") or []),
         "flag": flag_status,
         "conversation_id": raw.get("conversationId") or "",
+        "internet_message_id": sanitize_output(raw.get("internetMessageId") or ""),
     }
 
     if concise:

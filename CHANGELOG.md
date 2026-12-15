@@ -6,6 +6,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+- `outlook_read_message` and `outlook_read_messages` return `internet_message_id`, the message's Message-ID header (`<abc@example.com>`), in every format, `concise` included (#315). It is the same in every mailbox the message reached, so it matches one message across accounts or against an exported `.eml`, and either tool's answer can be read back by it with `outlook_read_message`. Graph already sends it, so it costs no extra request. It is empty when the message has none. The sender writes this header, so it is cleaned of control characters as the subject is.
+
 ### Fixed (preview)
 - `outlook_find` no longer says it searched every folder when it didn't. Microsoft Graph leaves Junk Email and Deleted Items out of a search over the whole mailbox (measured on a personal account, 2026-12-14), so "Searched mail in every folder. Complete: nothing matched" could be said of a message sitting in Junk. A search by words with no `folder` now says "Searched mail in every folder but Junk Email and Deleted Items (pass either as folder)". A search inside one folder, a listing without words and a lookup by Message-ID are worded as before.
 
