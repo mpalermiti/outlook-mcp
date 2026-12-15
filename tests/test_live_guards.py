@@ -1441,6 +1441,17 @@ def _asked(marker=_MARKER, allow_send=True) -> SimpleNamespace:
     return SimpleNamespace(marker=marker, allow_send=allow_send)
 
 
+def test_the_pairs_messages_are_counted_marked_or_not():
+    held = {"inbox": 4, "junkemail": 3}
+
+    def graph(request):
+        assert request.method == "GET"
+        return httpx.Response(200, json={"totalItemCount": held[request.url.path.split("/")[-1]]})
+
+    asked = SimpleNamespace(folder=["inbox", "junkemail"])
+    assert live_mailbox.cmd_count(_pair_box(graph), asked) == {"count": 7}
+
+
 def test_the_pair_invites_the_main_account_alone():
     graph = _PairCalendar()
     assert live_mailbox.cmd_invite(_pair_box(graph), _asked()) == {"invited": True}

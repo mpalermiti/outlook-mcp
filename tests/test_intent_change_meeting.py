@@ -466,6 +466,37 @@ async def test_attendee_list_is_recomputed_live(box, plan_store):
     assert box.events[ONE]["attendees"][0]["status"] == {"response": "accepted"}
 
 
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"do": "update", **MOVE},
+        {"do": "update", "add": ["new@example.net"]},
+        {"do": "update", "remove": ["kim@example.org"]},
+        {"do": "cancel"},
+        {"do": "cancel", "scope": "series"},
+        {"do": "end_series", "scope": "series", "end_after": "2026-12-04"},
+        {"do": "skip"},
+    ],
+    ids=["move", "add", "remove", "cancel", "cancel-series", "end", "skip"],
+)
+async def test_it_counts_who_on_the_meeting_the_user_never_wrote_to(box, plan_store, call):
+    """The summary counts everyone emailed; how many of them are new to the user is
+    ``understood.new_to_you`` (the rule above §12.7), people being added left out."""
+    box.sent = [letter(["sam@example.com"], sender=ACCOUNT)]
+    repeats = call.get("scope") == "series" or call["do"] == "skip"
+    make(box, "series" if repeats else "meeting")
+    env = await plan(box, plan_store, meeting=OCC if repeats else ONE, **call)
+    assert env["outcome"] == "planned" and "kim@example.org" in the_item(env)["notify"]
+    assert env["understood"]["new_to_you"] == 1
+
+
+async def test_with_nobody_on_it_there_is_no_one_new_to_count(box, plan_store):
+    make(box, "own")
+    env = await plan(box, plan_store, "update", title="Supper")
+    assert "new_to_you" not in env["understood"]
+    assert not [s for s in box.graph.operations if s.path == SENT]
+
+
 async def test_removing_everyone_still_emails_them(box, plan_store):
     make(box, "meeting")
     env = await plan(box, plan_store, "update", remove=list(PEOPLE))
@@ -837,6 +868,9 @@ async def test_the_gates_refuse_before_any_request(box, plan_store, case, config
         ({"do": "accept", "tell_organizer": False, "note": "hi"}, "Only a response carries"),
         ({"do": "cancel", "note": "x" * 2001}, "2,001 characters; at most 2,000"),
         ({"do": "cancel", "note": "a\x07b"}, "control characters"),
+        ({"do": "cancel", "note": 7}, "note must be text"),
+        ({"do": "update", "title": " "}, "title must not be empty"),
+        ({"do": "update", "place": ""}, "place must not be empty"),
     ],
 )
 async def test_arguments_are_refused_before_any_request(box, plan_store, call, says):
@@ -928,6 +962,45 @@ async def test_an_id_that_is_no_events_says_where_to_find_one(box, plan_store, a
         await plan(box, plan_store, "cancel")
 
 
+@pytest.mark.parametrize("subject", ["Din\u200dner", "«Dinner»"])
+async def test_a_title_taken_as_the_events_own_renames_nothing_and_says_so(
+    box, plan_store, subject
+):
+    """As schedule (round 2 of #299, F4): the two differ only in what the summary hides."""
+    box.event(1, subject=subject)
+    same = await plan(box, plan_store, "update", title="Dinner")
+    assert same["outcome"] == "nothing_to_do" and "isn't renamed" in same["understood"]["title"]
+    moved = await plan(box, plan_store, "update", title="Dinner", **MOVE)
+    assert the_item(moved)["agent_wrote"]["title"] is None
+    assert "isn't renamed" in moved["understood"]["title"]
+    assert not any(line.startswith("Rename") for line in moved["plan"]["says"])
+
+
+async def test_a_title_the_summary_cannot_show_is_refused(box, plan_store):
+    """Only as the event's own title, unchanged, does one pass."""
+    box.event(1, subject="Din\u202ener")
+    with pytest.raises(ValueError, match="U\\+202E"):
+        await plan(box, plan_store, "update", title="Sup\u202eper", **MOVE)
+    with pytest.raises(ValueError, match="title"):
+        await plan(box, plan_store, "update", title="\u202e", **MOVE)
+    kept = await plan(box, plan_store, "update", title="Din\u202ener", **MOVE)
+    assert the_item(kept)["agent_wrote"]["title"] is None
+
+
+@pytest.mark.parametrize(
+    "call, says",
+    [
+        ({"end": "2026-12-03T10:30"}, "end must be after start"),
+        ({"end": "2026-12-18T11:30"}, "at most 14 days"),
+    ],
+)
+async def test_a_new_time_is_a_real_span(box, plan_store, call, says):
+    make(box, "meeting")
+    with pytest.raises(ValueError, match=says):
+        await plan(box, plan_store, "update", **call)
+    assert len(plan_store._entries) == 0
+
+
 async def test_a_note_needs_someone_to_read_it(box, plan_store):
     box.series(1)
     box.event(9)
@@ -1004,6 +1077,29 @@ async def test_a_series_read_without_its_edits_is_refused(box, plan_store):
     for call in ({"do": "end_series", "end_after": "2026-12-11"}, {"do": "cancel"}):
         with pytest.raises(ValueError, match="without its edited and deleted occurrences"):
             await plan(box, plan_store, scope="series", **call)
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        lambda box: box.events[ONE].update(recurrence=None),
+        lambda box: box.events[ONE].update(recurrence={"pattern": {}}),
+        lambda box: box.events[OCC].update(seriesMasterId=None),
+        lambda box: box.events[ONE].update(type="singleInstance"),
+        lambda box: box.fail.update({("GET", f"{EVENT}/instances"): reply(500)}),
+    ],
+    ids=["no-pattern", "half-a-pattern", "no-master", "not-a-series", "no-instances"],
+)
+async def test_a_series_that_cannot_be_read_whole_is_not_ended(box, plan_store, broken):
+    from outlook_mcp.errors import GraphAPIError
+
+    make(box, "series")
+    broken(box)
+    with pytest.raises((ValueError, GraphAPIError)):
+        await plan(
+            box, plan_store, "end_series", meeting=OCC, scope="series", end_after="2026-12-11"
+        )
+    assert len(plan_store._entries) == 0
 
 
 @pytest.mark.parametrize("call", [{"do": "cancel"}, {"do": "update", "title": "Supper"}])
@@ -1332,6 +1428,46 @@ async def test_material_changes_per_row(box, plan_store, case, change):
             assert "nothing was sent" in result_of(done)["message"]
     assert len(writes(box)) == (wanted == GO)
     assert bool(box.told) is (wanted == GO and bool(CASES[case][3]))
+
+
+@pytest.mark.parametrize("case", [c for c in CASES if CASES[c][0].startswith("invited")])
+async def test_an_invitation_whose_organizer_cannot_be_read_any_more_refuses(box, plan_store, case):
+    """Who the answer goes to has to be who the summary named."""
+    kind, call, *_ = CASES[case]
+    make(box, kind)
+    env = await plan(box, plan_store, **call)
+    edit(organizer=None)(box, box.events[the_item(env)["event"]["id"]])
+    with pytest.raises(PlanRefusedError) as refused:
+        await carry(box, plan_store, env)
+    assert refused.value.code == "plan_changed" and writes(box) == [] == box.told
+
+
+@pytest.mark.parametrize("case", CASES)
+async def test_an_event_that_cannot_be_read_again_is_not_changed(box, plan_store, case):
+    """A failed read says nothing of the event: nothing is written, and the plan stands."""
+    from outlook_mcp.errors import GraphAPIError
+
+    kind, call, *_ = CASES[case]
+    make(box, kind)
+    env = await plan(box, plan_store, **call)
+    box.fail[("GET", f"/me/events/{the_item(env)['event']['id']}")] = reply(400)
+    with pytest.raises(GraphAPIError):
+        await carry(box, plan_store, env)
+    assert writes(box) == [] == box.told
+    assert result_of(await carry(box, plan_store, env))["status"] == "done"
+
+
+async def test_past_the_deadline_nothing_is_written_and_the_plan_can_run_again(
+    box, plan_store, monkeypatch
+):
+    make(box, "meeting")
+    env = await plan(box, plan_store, "cancel")
+    with monkeypatch.context() as late:
+        late.setattr(plans.ActDeadline, "may_start", lambda self: False)
+        done = await carry(box, plan_store, env)
+    assert (result_of(done)["status"], result_of(done)["code"]) == ("not_attempted", "deadline")
+    assert writes(box) == [] == box.told
+    assert result_of(await carry(box, plan_store, env))["status"] == "done"
 
 
 async def test_proposals_turned_off_since_refuses_a_proposal(box, plan_store):

@@ -1020,6 +1020,8 @@ async def _build(
             made = await _end_series(graph, asked, item, row, zone, now)
         else:
             made = _cancel(asked, item)
+        if asked.do != "update" and made.nothing_to_do is None:
+            await _check_people(lookup, item, made.understood, [])
     span = made.item["proposed"] or made.item["after"]
     if made.nothing_to_do is None and "start" in span:
         first, last = (shapes.check_utc(span[key]["utc"]) for key in ("start", "end"))
@@ -1108,6 +1110,25 @@ async def _end_series(
     return Made(item, [], {})
 
 
+async def _check_people(
+    lookup: Lookup, item: dict[str, Any], said: dict[str, Any], add: list[str]
+) -> None:
+    """Whom the user has written to: each person added, for their mark, and how many of
+    those on the event they haven't, which the summary has no room for."""
+    there = item["event"]["attendees"]
+    if not (add or there):
+        return
+    checked = await invitees.look_up(lookup, add, there)
+    item["attendees_added"] = checked.whos
+    if checked.looks_like:
+        item["looks_like"] = checked.looks_like
+    if checked.unconfirmed:
+        # First time by the sent table alone: only five are searched for (as compose).
+        said["first_time_unconfirmed"] = checked.unconfirmed
+    if there:
+        said["new_to_you"] = checked.new_to_you
+
+
 async def _update(
     lookup: Lookup,
     asked: Asked,
@@ -1137,17 +1158,10 @@ async def _update(
         was = others_wrote(location=events.place_of(row) or None)
         if was:
             item["before"]["others_wrote"] = was
-    if add:
-        checked = await invitees.look_up(lookup, add, [])
-        item["attendees_added"] = checked.whos
-        if checked.looks_like:
-            item["looks_like"] = checked.looks_like
-        if checked.unconfirmed:
-            # First time by the sent table alone: only five are searched for (as compose).
-            said["first_time_unconfirmed"] = checked.unconfirmed
     item["attendees_removed"] = remove
     if not (after or item["agent_wrote"]["title"] is not None or add or remove):
         return Made(item, [], said, "The event is as asked already: nothing to change.")
+    await _check_people(lookup, item, said, add)
     _check_undoable(item, row)
     return Made(item, [], said)
 

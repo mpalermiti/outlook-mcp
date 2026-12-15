@@ -167,7 +167,9 @@ class Mailbox:
         return self.role_of(((message.get("from") or {}).get("emailAddress") or {}).get("address"))
 
     # Messages.
-    def messages(self, marker: str, folders: list[str]) -> list[dict]:
+    def messages(self, marker: str, folders: list[str], comment: str = "") -> list[dict]:
+        """The marked messages in ``folders``, each saying whether its text holds
+        ``comment``, when one is asked for."""
         found = []
         for folder in folders:
             listing = self.get(
@@ -195,6 +197,8 @@ class Mailbox:
                             "type": full.get("@odata.type", "#microsoft.graph.message"),
                             "meeting_message_type": full.get("meetingMessageType"),
                             "proposes_a_time": bool(full.get("proposedNewTime")),
+                            "holds_comment": bool(comment)
+                            and comment in ((full.get("body") or {}).get("content") or ""),
                         }
                     )
         return found
@@ -769,13 +773,22 @@ def cmd_find(box: Mailbox, args) -> dict:
     marker = _require_marker(args.marker)
 
     def fetch():
-        found = box.messages(marker, args.folder)
+        found = box.messages(marker, args.folder, args.comment)
         if args.kind:
             found = [m for m in found if m["meeting_message_type"] == args.kind]
         return found
 
     found = _poll(fetch, lambda got: len(got) >= args.min, args.wait)
     return {"messages": found}
+
+
+def cmd_count(box: Mailbox, args) -> dict:
+    """How many messages the folders hold, marked or not: a test that says nothing
+    arrived can't rely on the marker alone (7b-2 step 3b)."""
+    select = {"$select": "totalItemCount"}
+    return {
+        "count": sum(box.get(f"/me/mailFolders/{f}", select)["totalItemCount"] for f in args.folder)
+    }
 
 
 def cmd_purge(box: Mailbox, args) -> dict:
@@ -1206,6 +1219,7 @@ def check_leftovers(clean: bool = False) -> int:
 COMMANDS = {
     "whoami": cmd_whoami,
     "find": cmd_find,
+    "count": cmd_count,
     "purge": cmd_purge,
     "events": cmd_events,
     "remove-events": cmd_remove_events,
