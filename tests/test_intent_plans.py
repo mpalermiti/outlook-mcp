@@ -745,24 +745,27 @@ def test_markers_and_transaction_ids():
 
 
 def test_a_type_not_built_for_its_route_needs_a_later_version(monkeypatch):
-    # §12.8: `BUILT` names the types each route carries out in this version. A schedule
-    # with people is far-reaching, which 7b-2 builds: for review only, and that reason
-    # comes first, whatever else is withheld.
+    # §12.8: `BUILT` names the types each route carries out in this version. A type it
+    # doesn't name is for review only, and that reason comes first, whatever else is
+    # withheld.
     monkeypatch.setattr(plans, "BUILT", SHIPPED_BUILT)
     assert SHIPPED_BUILT == {
         "mailbox": frozenset({"tidy", "schedule", "undo"}),
-        "far_reaching": frozenset({"tidy", "undo"}),
+        "far_reaching": frozenset({"tidy", "schedule", "undo"}),
     }
-    plan = make("schedule", [schedule_item(attendees=("s@example.com",))])
+    plan = make("change_meeting", [meeting_item(attendees=("s@example.com",))])
     assert plans.is_built(plan) is False
     blocked = plans.blocked_for(Config(read_only=True), plan)
     assert blocked["later_version"] is True and blocked["read_only"] is True
-    assert "a schedule plan that reaches other people or keeps acting" in blocked["message"]
+    assert "a change_meeting plan that reaches other people or keeps acting" in blocked["message"]
     assert "a later version" in blocked["message"]
     preview = plans.review_only(plan, blocked)
     assert (
         preview["says"][0] == "Review only: this plan can't be carried out — needs a later version"
     )
+    # Schedule is built on both routes (7b-2 step 3), so only what is withheld blocks it.
+    invites = make("schedule", [schedule_item(attendees=("s@example.com",))])
+    assert plans.blocked_for(Config(), invites) is None
     mailbox = make("schedule", [schedule_item()])
     assert plans.blocked_for(Config(), mailbox) is None
     assert plans.blocked_for(Config(read_only=True), mailbox)["later_version"] is False

@@ -1,13 +1,11 @@
-"""``outlook_schedule`` (contracts §5.4 schedule, §5.2, §5.10–§5.12, §12.6), and carrying
-its plan out with ``outlook_carry_out``.
+"""``outlook_schedule`` for your own events (contracts §5.4 schedule, §5.2, §5.10–§5.12,
+§12.6), and carrying its plan out with ``outlook_carry_out``.
 
 The plan tool writes nothing: it reads the calendar listing, an event by key and the
-calendar view, and stores a plan. 7a carries out only an event of your own with no
-attendees on a calendar you own; anything that would email someone or write to
-someone else's calendar is built for review and comes back ``blocked``, "needs a later
-version", never stored. Carrying a plan out POSTs once with the plan's marker and a
-``transactionId``, or PATCHes the keyed event with ``If-Match``, after reading live
-state, and records what undo needs.
+calendar view, and stores a plan. A plan that would email someone or write to someone
+else's calendar is ``test_intent_schedule_people.py``'s. Carrying a plan out POSTs once
+with the plan's marker and a ``transactionId``, or PATCHes the keyed event with
+``If-Match``, after reading live state, and records what undo needs.
 """
 
 from __future__ import annotations
@@ -21,8 +19,8 @@ from outlook_mcp.errors import AuthRequiredError, GraphAPIError, PlanRefusedErro
 from outlook_mcp.intents import act, ids, plans, receipts, schedule, store, transport
 from outlook_mcp.intents.ids import IdFamily
 from outlook_mcp.intents.says import PROMPT_WIDTH, display_width
-from outlook_mcp.permissions import CATEGORY_CALENDAR_WRITE, CATEGORY_MAIL_SEND
-from tests.intent_schedule_fakes import KIDS, SHARED, OwnBox, utc
+from outlook_mcp.permissions import CATEGORY_CALENDAR_WRITE
+from tests.intent_schedule_fakes import KIDS, OwnBox, utc
 from tests.intent_tidy_fakes import ACCOUNT, NOW, ZONE
 
 CARRY_OUT = "outlook_carry_out"
@@ -213,28 +211,7 @@ async def test_another_calendar_of_yours_is_named_in_its_own_slot(box, plan_stor
     assert env["outcome"] == "planned"
 
 
-# ── What 7a can't carry out: built for review, never stored ───────────────
-
-
-async def test_people_make_the_plan_far_reaching_and_review_only(box, plan_store):
-    env = await plan(box, plan_store, people=["sam@example.com", "kim@example.com"])
-    assert env["outcome"] == "blocked" and env["plan_id"] is None
-    assert env["plan"]["route"] == plans.FAR_REACHING
-    assert env["plan"]["blocked"]["later_version"] is True
-    assert env["plan"]["says"][0].endswith("needs a later version")
-    assert "Emails 2 people: sam@example.com, kim@example.com" in env["plan"]["says"]
-    assert {"category": CATEGORY_MAIL_SEND, "doing": "invite attendees", "emails": True} in env[
-        "plan"
-    ]["needs"]
-    assert len(plan_store) == 0 and env["next"] == []
-
-
-async def test_someone_elses_calendar_is_review_only(box, plan_store):
-    env = await plan(box, plan_store, calendar="Team")
-    assert env["outcome"] == "blocked" and env["plan"]["items"][0]["calendar_id"] == SHARED
-    assert env["plan"]["items"][0]["own_calendar"] is False
-    assert "Someone else's calendar: «Team»" in env["plan"]["says"]
-    assert len(plan_store) == 0
+# ── Built for review, never stored ──────────────────────────────────────
 
 
 async def test_read_only_and_a_withheld_category_are_review_only(box, plan_store):
@@ -274,14 +251,6 @@ async def test_a_key_that_finds_your_event_plans_changing_it(box, plan_store):
         "Where: «Suite 2»",
     ]
     assert env["plan"]["route"] == plans.MAILBOX
-
-
-async def test_a_keyed_event_with_attendees_is_review_only(box, plan_store):
-    box.event(1, key="booking:ABC123", attendees=("sam@example.com",))
-    env = await plan(box, plan_store, key="booking:ABC123")
-    assert env["outcome"] == "blocked"
-    assert env["plan"]["items"][0]["notify"] == ["sam@example.com"]
-    assert "Emails 1 person: sam@example.com" in env["plan"]["says"]
 
 
 async def test_a_key_on_two_events_or_a_series_is_refused(box, plan_store):

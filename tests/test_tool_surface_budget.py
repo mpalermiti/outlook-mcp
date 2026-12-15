@@ -613,6 +613,11 @@ def test_contact_photos_surface_has_its_own_budget_and_preserves_default_schemas
 # 86 / 13,695; `intents` alone 24 / 3,694; all groups 93 / 14,850. Step 2's raise is now
 # the tool's 114, not 122, from the ceilings before it: 2,394 to 2,508, 13,600 to
 # 13,714, and `intents` alone 3,614 to 3,728.
+# 7b-2 step 3a, schedule with people and on someone else's calendar: its description now
+# says so ("on your calendar or a shared one", "people: addresses to invite" for "review
+# only"), shortened elsewhere to fit: 215 from 214. The fifteen are 2,506; default +
+# intents 86 / 13,712; `intents` alone 24 / 3,710; all groups 93 / 14,866. No raise; the
+# instructions are unchanged.
 INTENT_TOOLS_CEILING = 2_508
 INTENTS_SELECTION_CEILING = 13_714
 

@@ -505,11 +505,13 @@ def text_check(body: str, files: Iterable[File] = ()) -> str:
 @dataclass(frozen=True)
 class Mark:
     """What follows an address: "" (written to before), first time, or a lookalike with
-    its highest warning and the known address or domain it looks like."""
+    its highest warning and the known address or domain it looks like. ``warnings`` is
+    every code the address has, for a plan's ``Who`` (``invitees``)."""
 
     suffix: str
     code: str | None = None
     like: str | None = None
+    warnings: tuple[str, ...] = ()
 
 
 def marks(addresses: Iterable[str], table: SentTable, letters: set[str]) -> dict[str, Mark]:
@@ -525,12 +527,13 @@ def marks(addresses: Iterable[str], table: SentTable, letters: set[str]) -> dict
         warnings = person_warnings(address, None, table, written=known, contacts=[])
         by_code = {w["code"]: w for w in warnings}
         highest = next((code for code in LOOKALIKE_CODES if code in by_code), None)
+        codes = tuple(by_code)
         if highest is not None:
-            found[address] = Mark(LOOKALIKE, highest, by_code[highest].get("like"))
+            found[address] = Mark(LOOKALIKE, highest, by_code[highest].get("like"), codes)
         elif not known:
-            found[address] = Mark(FIRST_TIME)
+            found[address] = Mark(FIRST_TIME, warnings=codes)
         else:
-            found[address] = Mark("")
+            found[address] = Mark("", warnings=codes)
     return found
 
 

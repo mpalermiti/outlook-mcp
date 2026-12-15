@@ -685,7 +685,7 @@ async def test_r9_every_line_fits_and_a_plan_that_can_be_done_fits_eight(box, pl
         assert any(f"(was {words.get(was, was)})" in line for line in lines), lines
 
 
-async def test_r9_a_review_only_plan_too_long_to_show_is_refused_not_cut(box, plan_store):
+async def test_r9_a_plan_with_people_too_long_to_show_is_refused_not_cut(box, plan_store):
     """With people, the same plan needs a line more than one approval shows: refused,
     never cut."""
     _crowd(box)
@@ -1073,11 +1073,11 @@ async def test_n5_a_cut_title_or_place_gives_its_length(box, plan_store):
         s.startswith(f"Rename it ({len(title)} characters) «Dentist x")
         for s in renamed["plan"]["says"]
     )
-    for calendar in ("Kids", "Team"):
+    for calendar, line, label in (("Kids", 0, "Add"), ("Team", 1, "Title")):
         other = await plan_schedule(box, plan_store, title=title, calendar=calendar)
-        first = other["plan"]["says"][0 if calendar == "Kids" else 1]
-        assert first.startswith(f"Add ({len(title)} characters) «Dentist")
-        assert display_width(first) <= PROMPT_WIDTH
+        shown = other["plan"]["says"][line]
+        assert shown.startswith(f"{label} ({len(title)} characters)") and "«Dentist" in shown
+        assert display_width(shown) <= PROMPT_WIDTH
 
 
 # N8: a folder read that fails at carry-out fails only its moves.
@@ -1161,8 +1161,9 @@ async def test_f1_a_title_or_place_the_summary_would_show_nothing_of_is_refused(
 async def test_f1_every_planned_title_or_place_shows_how_it_starts(box, plan_store):
     """Property: whatever title or place is planned, its «…» slot shows at least its first
     character, never "«…»" alone. Random titles of emoji (whole, and now and then a loose
-    part), circled letters and plain text, on your calendar and on someone else's, whose
-    slot is the narrowest: 12 columns, narrower than the widest emoji (19)."""
+    part), circled letters and plain text, on your calendar, on someone else's, and on
+    another of yours, whose slot is narrower than the widest emoji (19) when the line
+    gives the title's length too."""
     rng = random.Random(303)
     whole = [
         *(GRIN, GRIN + TONE, "✈" + VS16, "❤", "1\ufe0f\u20e3", "#", "x", "y", " ", "会"),
@@ -1179,7 +1180,7 @@ async def test_f1_every_planned_title_or_place_shows_how_it_starts(box, plan_sto
         )
     planned = 0
     for n, text in enumerate(cases):
-        calendar = "Team" if n % 2 else None
+        calendar = (None, "Kids", "Team")[n % 3]
         try:
             env = await plan_schedule(box, plan_store, title=text, place=text, calendar=calendar)
         except ValueError:
@@ -1188,16 +1189,15 @@ async def test_f1_every_planned_title_or_place_shows_how_it_starts(box, plan_sto
         written = " ".join(text.split())
         lines = env["plan"]["says"]
         assert len(lines) <= SAYS_MAX_LINES
-        # A review-only plan's shared first line ("Review only: …") is held to 70.
-        widest = PROMPT_WIDTH if env["outcome"] == "planned" else says.SAYS_MAX_WIDTH
-        assert all(display_width(line) <= widest for line in lines)
+        assert env["outcome"] == "planned"
+        assert all(display_width(line) <= PROMPT_WIDTH for line in lines)
         slots = _slots(lines)
         for shown in (slots[0], slots[-1]):  # the title's, the place's
             start = shown.removesuffix("…")
             assert start and written.startswith(start), (text, shown)
     assert planned >= 150
-    # The widest emoji alone on the narrowest template is cut inside, from its start.
-    env = await plan_schedule(box, plan_store, title=FAMILY_TONED, calendar="Team")
+    # The widest emoji on the narrowest template is cut inside, from its start.
+    env = await plan_schedule(box, plan_store, title=FAMILY_TONED * 2, calendar="Kids")
     assert _slots(env["plan"]["says"])[0].startswith("\U0001f468\U0001f3fb")
 
 

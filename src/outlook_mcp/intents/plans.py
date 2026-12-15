@@ -72,11 +72,11 @@ ROUTE_OF_TOOL = {tool: route for route, tool in ACT_TOOLS.items()}
 # in full, for review, and never stored (§5.8): it "needs a later version". It is
 # checked three times, each failing closed: when planning (`blocked_for`), by
 # `store.issue`, and by both act tools before any request (`plan_not_built`).
-# 7b step 2 adds tidy and undo on the far-reaching route; schedule and change_meeting
-# follow in step 3, answer_invites and clear_time in step 4.
+# 7b step 2 added tidy and undo on the far-reaching route, step 3 schedule; change_meeting
+# follows in step 3, answer_invites and clear_time in step 4.
 BUILT: dict[str, frozenset[str]] = {
     MAILBOX: frozenset({"tidy", "schedule", "undo"}),
-    FAR_REACHING: frozenset({"tidy", "undo"}),
+    FAR_REACHING: frozenset({"tidy", "schedule", "undo"}),
 }
 # A tidy rule's actions that stay unbuilt whatever `BUILT` says of tidy (§12.12): a
 # rule that marks new mail read, or deletes it unread, could answer read-receipt
@@ -475,7 +475,14 @@ def _sends(kind: str, item: Mapping[str, Any]) -> Iterable[tuple[str, bool]]:
     says (7b step 0: the nit parked by #295's review).
     """
     if kind == "schedule":
-        if item.get("attendees") or item.get("notify") or item.get("send_response") is True:
+        existing = item.get("existing")
+        there = _mapping(existing).get("attendees") if existing is not None else []
+        if item.get("attendees") or item.get("send_response") is True:
+            yield _INVITE, True
+        elif there or not isinstance(there, list):
+            # A change to a meeting emails the people on it, whatever `notify` says.
+            yield _DOING["update"], True
+        elif item.get("notify"):
             yield _INVITE, True
         own = item.get("own_calendar")
     else:
