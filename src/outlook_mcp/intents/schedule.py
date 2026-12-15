@@ -11,8 +11,8 @@ stored plan (``run_schedule``, below).
   (``calendar_read``'s EventKey). When one event on that calendar carries it, the plan
   changes that event instead of adding a second: its title and times, and its place,
   note and free/busy when given. A key no event carries that is an event's own id is
-  refused (7a eval, B032): planned as a create, it would add a second event, and an
-  event booked without a key can't be moved yet.
+  refused (7a eval, B032): planned as a create, it would add a second event. An event
+  booked without a key is ``outlook_change_meeting``'s to move.
 
 **Overlaps** are events that really overlap the new time: one that only touches it,
 ending as it starts or starting as it ends, is no conflict (7a eval, B032).
@@ -169,7 +169,7 @@ _FIELD_KEYS = frozenset({"agent_wrote", "start", "end", "online", "recurrence", 
 # ── Typed input (§3) ──────────────────────────────────────────────────────
 
 
-def _instant(value: object, what: str, zone: str, now: datetime) -> datetime:
+def instant(value: object, what: str, zone: str, now: datetime) -> datetime:
     """A typed instant as UTC; a date alone (an all-day event) is not built yet."""
     if private.is_date_only(value):
         raise ValueError(
@@ -314,7 +314,7 @@ def attendee_addresses(row: Mapping[str, Any]) -> list[str]:
     return found
 
 
-def _organizer(row: Mapping[str, Any], account: str) -> dict:
+def organizer_of(row: Mapping[str, Any], account: str) -> dict:
     email = (row.get("organizer") or {}).get("emailAddress") or {}
     address = email.get("address")
     try:
@@ -357,7 +357,7 @@ def event_ref_of(row: Mapping[str, Any], *, own_calendar: bool, account: str) ->
         own_calendar=own_calendar,
         start=start,
         end=end,
-        organizer=_organizer(row, account),
+        organizer=organizer_of(row, account),
         attendees=attendees,
         subject=row.get("subject"),
     )
@@ -378,20 +378,26 @@ def owns(calendar: Mapping[str, Any], default: Mapping[str, Any] | None) -> bool
     return theirs is not None and mine is not None and theirs == mine
 
 
-async def calendar_is_own(graph: IntentGraph, path: str) -> bool:
-    """Read a calendar (``/me/calendars/{id}``, or ``/me/events/{id}/calendar``) and say
-    whether it is the user's own. A 403 on either read counts as someone else's; any
-    other failure is raised, so nothing is written on a guess."""
+async def calendar_of(graph: IntentGraph, path: str) -> tuple[bool, str | None]:
+    """Read a calendar (``/me/calendars/{id}``, or ``/me/events/{id}/calendar``): whether
+    it is the user's own, and its id, ``None`` for the default one. A 403 on either read
+    counts as someone else's; any other failure is raised, so nothing is written on a
+    guess."""
     try:
         calendar = await graph.get(path, {"$select": CALENDAR_SELECT}, ids=False)
         if calendar.get("isDefaultCalendar") is True:
-            return True
+            return True, None
         default = await graph.get("/me/calendar", {"$select": "owner"}, ids=False)
     except GraphAPIError as error:
         if error.status_code == 403:
-            return False
+            return False, None
         raise
-    return owns(calendar, default)
+    return owns(calendar, default), calendar.get("id")
+
+
+async def calendar_is_own(graph: IntentGraph, path: str) -> bool:
+    """Whether the calendar at ``path`` is the user's own (``calendar_of``)."""
+    return (await calendar_of(graph, path))[0]
 
 
 # ── The plan type (§5.4) ──────────────────────────────────────────────────
@@ -422,7 +428,7 @@ def _titled(whole: str, short: str, title: str) -> list[str]:
     line = slot_line(whole, title, width=PROMPT_WIDTH)
     if line == f"{whole}«{title}»":
         return [line]
-    return [short, _shown_line("Title", title, colon=True)]
+    return [short, shown_line("Title", title, colon=True)]
 
 
 def _effect(item: Mapping[str, Any]) -> list[str]:
@@ -439,7 +445,7 @@ def _effect(item: Mapping[str, Any]) -> list[str]:
         if not own:
             return _titled(f"{CANT_UNDO}add the event ", f"{CANT_UNDO}add this event", title)
         where = "your calendar" if item["calendar_id"] is None else "another of your calendars"
-        return [_shown_line("Add", title, f" to {where}")]
+        return [shown_line("Add", title, f" to {where}")]
     change = "Change the event "
     lines = []
     if n:
@@ -450,7 +456,7 @@ def _effect(item: Mapping[str, Any]) -> list[str]:
         slot_line(change, item["existing"]["others_wrote"].get("subject"), width=PROMPT_WIDTH)
     )
     if renames(item):
-        lines.append(_shown_line("Rename it", title))
+        lines.append(shown_line("Rename it", title))
     return lines
 
 
@@ -488,10 +494,10 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
         if was != span:
             lines.append(f"Was {was[0].lower()}{was[1:]}")
     if fields["agent_wrote"]["location"] is not None:
-        lines.append(_shown_line("Where", fields["agent_wrote"]["location"], colon=True))
+        lines.append(shown_line("Where", fields["agent_wrote"]["location"], colon=True))
     if fields["agent_wrote"]["body"] is not None:
         opening = "New note" if item["op"] == "update_by_key" else "Note"
-        lines.append(_shown_line(opening, fields["agent_wrote"]["body"], colon=True))
+        lines.append(shown_line(opening, fields["agent_wrote"]["body"], colon=True))
     status = []
     show, was = fields["show_as"], item.get("existing_show_as")
     if item["op"] == "update_by_key" and was != show:
@@ -560,7 +566,7 @@ TITLE_KEPT = (
 )
 
 
-def _shown_line(label: str, text: str, after: str = "", *, colon: bool = False) -> str:
+def shown_line(label: str, text: str, after: str = "", *, colon: bool = False) -> str:
     """``label«text»after`` ("Add «…» to your calendar", "Where: «…»" with ``colon``).
 
     When the slot doesn't show ``text`` exactly as it is written, the line gives its
@@ -691,7 +697,7 @@ async def _find_by_key(
 ) -> dict | None:
     """The one event on the calendar carrying ``key``, or None. Two refuse: which one the
     person means is theirs to say. A repeating one, or one they don't organize, is
-    refused too: a change to a series, or to someone else's meeting, is a later version's.
+    refused too: those are ``outlook_change_meeting``'s.
     ``note``: read its note too, in its own format, to check its receipt can keep it (N3)."""
     body = await graph.get(
         _events_path(calendar_id),
@@ -716,15 +722,15 @@ async def _find_by_key(
         )
     if row.get("isOrganizer") is not True:
         raise ValueError(
-            f"The event with the key {key} is a meeting you don't organize: answering or "
-            "changing it is a later version's."
+            f"The event with the key {key} is a meeting you don't organize: answer it with "
+            "outlook_change_meeting."
         )
     if row.get("isCancelled") is True:
         raise ValueError(f"The event with the key {key} is cancelled. Delete it by hand first.")
     return row
 
 
-async def _conflicts(
+async def conflicts_on(
     graph: IntentGraph, calendar_id: str | None, start: datetime, end: datetime, skip: str | None
 ) -> tuple[list[dict], set[str]]:
     """Busy, tentative or away events on the same calendar that overlap, up to 10: ids
@@ -769,8 +775,8 @@ async def _conflicts(
 
 ID_MALFORMED = "ErrorInvalidIdMalformed"
 KEY_IS_AN_EVENT_ID = (
-    "key is your own booking reference, not an event id. This version can't move an "
-    "existing event: move it in Outlook."
+    "key is your own booking reference, not an event id. To change an existing event, pass "
+    'its id to outlook_change_meeting (meeting=<the id>, do="update").'
 )
 
 
@@ -817,7 +823,7 @@ async def _is_an_event_id(graph: IntentGraph, key: str, seen: set[str]) -> bool:
     return isinstance(body, Mapping) and isinstance(body.get("id"), str) and "value" not in body
 
 
-def _same_times(row: Mapping[str, Any], fields: Mapping[str, Any]) -> bool:
+def same_times(row: Mapping[str, Any], fields: Mapping[str, Any]) -> bool:
     start = private.when_from_graph(row.get("start"))
     end = private.when_from_graph(row.get("end"))
     return (
@@ -828,7 +834,7 @@ def _same_times(row: Mapping[str, Any], fields: Mapping[str, Any]) -> bool:
     )
 
 
-def _place_of(row: Mapping[str, Any]) -> str:
+def place_of(row: Mapping[str, Any]) -> str:
     return ((row.get("location") or {}).get("displayName")) or ""
 
 
@@ -840,9 +846,9 @@ def _already_so(existing_row: Mapping[str, Any], item: Mapping[str, Any]) -> boo
     if words["body"] is not None:
         return False
     return (
-        _same_times(existing_row, fields)
+        same_times(existing_row, fields)
         and (not renames(item) or existing_row.get("subject") == words["subject"])
-        and (words["location"] is None or _place_of(existing_row) == words["location"])
+        and (words["location"] is None or place_of(existing_row) == words["location"])
         and existing_row.get("showAs") == fields["show_as"]
     )
 
@@ -935,10 +941,10 @@ async def plan_schedule(
             raise
         subject, held = cleaned(given_title), error
     zone = private.write_zone(config.timezone)
-    first = _instant(start, "start", zone, moment)
+    first = instant(start, "start", zone, moment)
     if (end is None) == (length is None):
         raise ValueError("Pass end (a time) or length (45m, 2h): one of them.")
-    last = first + length_of(length) if length is not None else _instant(end, "end", zone, moment)
+    last = first + length_of(length) if length is not None else instant(end, "end", zone, moment)
     if not first < last:
         raise ValueError("end must be after start.")
     if last - first > SPAN_MAX:
@@ -972,7 +978,7 @@ async def plan_schedule(
             existing_row = (
                 await _find_by_key(graph, calendar_id, key, note=note is not None) if key else None
             )
-            conflicts, seen = await _conflicts(
+            conflicts, seen = await conflicts_on(
                 graph, calendar_id, first, last, (existing_row or {}).get("id")
             )
             if key and existing_row is None and await _is_an_event_id(graph, key, seen):
@@ -1161,11 +1167,11 @@ def _patch_body(item: Mapping[str, Any], live: Mapping[str, Any]) -> dict:
         body["body"] = {"contentType": "text", "content": words["body"]}
     if not item["attendees"] and not item["existing"]["attendees"]:
         return body
-    if _same_times(live, fields):
+    if same_times(live, fields):
         del body["start"], body["end"]
     if live.get("showAs") == fields["show_as"]:
         del body["showAs"]
-    if words["location"] is not None and _place_of(live) == words["location"]:
+    if words["location"] is not None and place_of(live) == words["location"]:
         del body["location"]
     if item["attendees"]:
         body["attendees"] = invitees.attendees(_invited(item), live["attendees"])

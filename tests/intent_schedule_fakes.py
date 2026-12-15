@@ -7,8 +7,10 @@ send: the calendar listing (the SDK's, for ``calendar_resolver``), the key and m
 ``$filter`` on a calendar's events, the calendar view, an event's calendar, a create,
 a PATCH and a DELETE honouring ``If-Match``, a message by id, and Sent Items, listed or
 searched, for who the person has written to. Every change to an item gives it a new
-etag, as Graph's change key does. It proves logic; what Graph does
-with the queries is the live guards' job (``test_live_intent_schedule_undo.py``).
+etag, as Graph's change key does. ``MeetingBox`` adds invitations, series, and the
+calls that answer or cancel a meeting. It proves logic; what Graph does with the queries
+is the live guards' job (``test_live_intent_schedule_undo.py``, and for meetings the
+``live_send`` files ``test_live_intent_change_meeting*.py``).
 """
 
 from __future__ import annotations
@@ -344,7 +346,7 @@ class OwnBox(TidyMailbox):
         if self._stale(seen, row):
             return error(412, "ErrorIrresolvableConflict")
         del self.events[row["id"]]
-        return 204, None
+        return self._answer(seen, (204, None))
 
     # Contacts and tasks
 
@@ -556,3 +558,143 @@ class OutlookComBox(OwnBox):
         listed = super()._list_events(seen, match)
         by_id = {e["id"]: e for e in self.events.values()}
         return page([self._selected(by_id[e["id"]], seen) for e in listed["value"]])
+
+
+# ── Meetings someone else organizes, series, answers and cancellations ────
+
+HOST = "host@example.com"
+_ANSWERS = {
+    "accept": "accepted",
+    "decline": "declined",
+    "tentativelyAccept": "tentativelyAccepted",
+}
+
+
+@dataclass
+class MeetingBox(OutlookComBox):
+    """OutlookComBox with meetings (§12.9): an invitation from ``HOST``, a series with its
+    occurrences, ``/cancel``, ``/accept``, ``/decline`` and ``/tentativelyAccept``, and a
+    master's edited and deleted occurrences, which a read gives only when ``$select`` names
+    them. ``told`` lists everyone each write emailed, one entry a write: the attendees of a
+    meeting its organizer changes (the old list and the new), or the organizer of one that
+    is answered with a response. What Graph really sends is the live tests' to show."""
+
+    told: list[frozenset[str]] = field(default_factory=list)
+
+    def invitation(self, n: int, *, host: str = HOST, response: str = "none", **kwargs) -> dict:
+        kwargs.setdefault("attendees", (ACCOUNT, "kim@example.org"))
+        row = self.event(n, organizer=False, **kwargs)
+        row["organizer"] = {"emailAddress": {"name": "The Host", "address": host}}
+        row["responseStatus"] = {"response": response, "time": "0001-01-01T00:00:00Z"}
+        return row
+
+    def series(
+        self, n: int, *, count: int = 4, host: str | None = None, first: float = 120, **kwargs
+    ) -> dict:
+        """A weekly series: its master, and ``count`` occurrences ``n + 1`` onward."""
+        make = self.event if host is None else self.invitation
+        more = {} if host is None else {"host": host}
+        master = make(n, kind="seriesMaster", start=first, **more, **kwargs)
+        day = _parse(master["start"]["dateTime"]).date()
+        master["recurrence"] = {
+            "pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["thursday"]},
+            "range": {
+                "type": "noEnd",
+                "startDate": day.isoformat(),
+                "endDate": "0001-01-01",
+                "recurrenceTimeZone": "Pacific Standard Time",
+                "numberOfOccurrences": 0,
+            },
+        }
+        master["exceptionOccurrences"], master["cancelledOccurrences"] = [], []
+        for i in range(count):
+            row = make(
+                n + 1 + i, kind="occurrence", start=first + i * 7 * 24 * 60, **more, **kwargs
+            )
+            row["seriesMasterId"] = master["id"]
+        return master
+
+    def fake(self) -> FakeGraph:
+        graph = super().fake()
+        graph.on(r"/me/events/([^/]+)/instances", self._instances)
+        graph.on(r"/me/events/([^/]+)/cancel", self._cancel_event, method="POST")
+        for path in _ANSWERS:
+            graph.on(rf"/me/events/([^/]+)/({path})", self._answer_event, method="POST")
+        return graph
+
+    def _tell(self, people: set[str]) -> None:
+        if people:
+            self.told.append(frozenset(people))
+
+    def _people(self, row: dict) -> set[str]:
+        return {a["emailAddress"]["address"].lower() for a in row["attendees"]} - {ACCOUNT}
+
+    def _get_event(self, seen, match):
+        if failed := self._failing(seen):
+            return failed
+        return super()._get_event(seen, match)
+
+    def _view(self, seen, match):
+        """A series is in the calendar view as its occurrences, never as its master."""
+        found = super()._view(seen, match)
+        return page([row for row in found["value"] if row["type"] != "seriesMaster"])
+
+    def _instances(self, seen, match):
+        if failed := self._failing(seen):
+            return failed
+        start, end = (_parse(seen.params[k]) for k in ("startDateTime", "endDateTime"))
+        rows = [
+            e
+            for e in self.events.values()
+            if e["seriesMasterId"] == match.group(1)
+            and _parse(e["start"]["dateTime"]) < end
+            and _parse(e["end"]["dateTime"]) > start
+        ]
+        rows.sort(key=lambda e: e["start"]["dateTime"])
+        top = int(seen.params.get("$top") or 10)
+        return page([self._selected(e, seen) for e in rows[:top]])
+
+    def _patch_event(self, seen, match):
+        row = self.events.get(match.group(1))
+        before = self._people(row) if row else set()
+        was = {a["emailAddress"]["address"]: a for a in (row or {}).get("attendees", [])}
+        etag = row and row["@odata.etag"]
+        try:
+            return super()._patch_event(seen, match)
+        finally:
+            if row is not None and row["@odata.etag"] != etag:  # made, whatever came back
+                row["attendees"] = [dict(a) for a in row["attendees"]]
+                for attendee in row["attendees"]:
+                    old = was.get(attendee["emailAddress"]["address"], {})
+                    attendee.setdefault("status", old.get("status", {"response": "none"}))
+                self._tell(before | self._people(row))
+
+    def _cancel_event(self, seen, match):
+        self.writes.append(seen)
+        if failed := self._failing(seen):
+            return failed
+        row = self.events.get(match.group(1))
+        if row is None:
+            return error(404, "ErrorItemNotFound")
+        if row["isOrganizer"] is not True:
+            return error(400, "ErrorInvalidRequest", "You need to be an organizer to cancel")
+        self._tell(self._people(row))
+        for other in [e for e in self.events.values() if e["seriesMasterId"] == row["id"]]:
+            del self.events[other["id"]]
+        del self.events[row["id"]]
+        return self._answer(seen, (202, None))
+
+    def _answer_event(self, seen, match):
+        self.writes.append(seen)
+        if failed := self._failing(seen):
+            return failed
+        row = self.events.get(match.group(1))
+        if row is None:
+            return error(404, "ErrorItemNotFound")
+        if row["isOrganizer"] is True:
+            return error(400, "ErrorInvalidRequest", "You can't respond to your own meeting")
+        if seen.body.get("sendResponse", True):
+            self._tell({row["organizer"]["emailAddress"]["address"]})
+        row["responseStatus"] = {"response": _ANSWERS[match.group(2)], "time": utc(0)}
+        row["@odata.etag"] = self.etag()
+        return self._answer(seen, (202, None))

@@ -537,7 +537,7 @@ def marks(addresses: Iterable[str], table: SentTable, letters: set[str]) -> dict
     return found
 
 
-def _packed(first: str, more: str, entries: list[str]) -> list[str]:
+def packed(first: str, more: str, entries: list[str]) -> list[str]:
     """``entries`` after ``first``, then on ``more`` lines, each line within the width.
     Every entry is named in full: one that can't fit a line alone refuses the draft."""
     lines: list[str] = []
@@ -556,7 +556,7 @@ def _packed(first: str, more: str, entries: list[str]) -> list[str]:
     return lines
 
 
-def _lookalike_lines(address: str, mark: Mark) -> list[str]:
+def lookalike_lines(address: str, mark: Mark) -> list[str]:
     """ "Lookalike: <address>", then its highest warning's line (§9.3)."""
     first = f"Lookalike: {address}"
     if mark.code == "idn_domain":
@@ -657,12 +657,12 @@ def send_summary(
             continue
         # `check` refuses an invalid address first; were one here, it is first time.
         entries = [a + found.get(a, Mark(FIRST_TIME)).suffix for a in addresses]
-        tagged += [("recipients", line) for line in _packed(first, more, entries)]
+        tagged += [("recipients", line) for line in packed(first, more, entries)]
     for address, mark in found.items():
         if mark.code is not None:
-            tagged += [("marks", line) for line in _lookalike_lines(address, mark)]
+            tagged += [("marks", line) for line in lookalike_lines(address, mark)]
     if draft.reply_to:
-        replies = _packed("Replies go to: ", "Also replies to: ", list(draft.reply_to))
+        replies = packed("Replies go to: ", "Also replies to: ", list(draft.reply_to))
         tagged += [("replies", line) for line in replies]
 
     files, second = _files_lines(draft.files)

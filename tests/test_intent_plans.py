@@ -750,22 +750,26 @@ def test_a_type_not_built_for_its_route_needs_a_later_version(monkeypatch):
     # withheld.
     monkeypatch.setattr(plans, "BUILT", SHIPPED_BUILT)
     assert SHIPPED_BUILT == {
-        "mailbox": frozenset({"tidy", "schedule", "undo"}),
-        "far_reaching": frozenset({"tidy", "schedule", "undo"}),
+        "mailbox": frozenset({"tidy", "schedule", "undo", "change_meeting"}),
+        "far_reaching": frozenset({"tidy", "schedule", "undo", "change_meeting"}),
     }
-    plan = make("change_meeting", [meeting_item(attendees=("s@example.com",))])
+    guest = ("s@example.com",)
+    plan = make("clear_time", [clear_item(action="cancel", attendees=guest, notify=guest)])
     assert plans.is_built(plan) is False
     blocked = plans.blocked_for(Config(read_only=True), plan)
     assert blocked["later_version"] is True and blocked["read_only"] is True
-    assert "a change_meeting plan that reaches other people or keeps acting" in blocked["message"]
+    assert "a clear_time plan that reaches other people or keeps acting" in blocked["message"]
     assert "a later version" in blocked["message"]
     preview = plans.review_only(plan, blocked)
     assert (
         preview["says"][0] == "Review only: this plan can't be carried out — needs a later version"
     )
-    # Schedule is built on both routes (7b-2 step 3), so only what is withheld blocks it.
+    # Schedule and change_meeting are built on both routes (7b-2 step 3), so only what is
+    # withheld blocks them.
     invites = make("schedule", [schedule_item(attendees=("s@example.com",))])
     assert plans.blocked_for(Config(), invites) is None
+    meeting = make("change_meeting", [meeting_item(attendees=("s@example.com",))])
+    assert plans.blocked_for(Config(), meeting) is None
     mailbox = make("schedule", [schedule_item()])
     assert plans.blocked_for(Config(), mailbox) is None
     assert plans.blocked_for(Config(read_only=True), mailbox)["later_version"] is False

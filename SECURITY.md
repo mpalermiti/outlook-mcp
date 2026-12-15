@@ -147,7 +147,13 @@ outlook-mcp is designed with security in mind:
   line reads "Can't be undone: …", every new invitee is named by address in full or the
   plan is refused, people already on the event are counted, it needs `mail_send`, the event
   and whose calendar it is are read again before the write, and an invitation whose outcome
-  Graph didn't give is looked for, never sent again. A rule needs `mail_rules` and
+  Graph didn't give is looked for, never sent again. So is an `outlook_change_meeting` plan
+  that emails someone (not yet in a release): a change to a meeting, its cancellation, or
+  an answer to an invitation. Its first line says how many people it emails, counting
+  everyone Outlook could; whoever is added or removed is named in full; the event is read
+  again, and any material change since refuses the plan; one write goes out, once. An
+  invitation from someone the user has never written to is only answered without telling
+  them, since an answer confirms that the address reads its mail. A rule needs `mail_rules` and
   `mailbox_settings_write`, never forwards, redirects or stops the rules after it, and one
   that would mark mail read or delete it is refused in this version. Each plan and each send is approved on its own. A
   summary is at most 8 lines of at most 62 columns as the prompt draws them; both carry-out

@@ -122,6 +122,7 @@ EXPECTED_TOOLS = [
     "outlook_save_contact",
     "outlook_tidy",
     "outlook_schedule",
+    "outlook_change_meeting",
     "outlook_undo",
     "outlook_carry_out",
     "outlook_carry_out_far_reaching",

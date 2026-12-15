@@ -28,10 +28,10 @@ from outlook_mcp.intents.draft_summary import (
     LOOKALIKE,
     LOOKALIKE_CODES,
     Mark,
-    _lookalike_lines,
-    _packed,
     letters_to,
+    lookalike_lines,
     marks,
+    packed,
     unknown_recipients,
 )
 from outlook_mcp.intents.envelope import is_domain
@@ -138,10 +138,10 @@ def lines(
     """Every invitee in full after ``first``, then on ``more`` lines, then each
     lookalike's two lines. ``Unshowable`` when one can't be shown whole."""
     found = marks_of(whos, looks_like)
-    shown = _packed(first, more, [address + mark.suffix for address, mark in found.items()])
+    shown = packed(first, more, [address + mark.suffix for address, mark in found.items()])
     for address, mark in found.items():
         if mark.code is not None:
-            shown += _lookalike_lines(address, mark)
+            shown += lookalike_lines(address, mark)
     return shown
 
 

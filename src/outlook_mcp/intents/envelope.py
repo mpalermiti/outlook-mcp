@@ -62,6 +62,9 @@ OUTCOMES = {
     # schedule's people are addresses, so it has no `candidates`; a keyed event already
     # as planned is `nothing_to_do`.
     "outlook_schedule": frozenset({"planned", "blocked", "nothing_to_do"}),
+    # change_meeting's people are addresses too; an event or an answer already as asked
+    # is `nothing_to_do`.
+    "outlook_change_meeting": frozenset({"planned", "blocked", "nothing_to_do"}),
     "outlook_undo": frozenset({"planned", "blocked", "nothing_to_do"}),
     "outlook_carry_out": frozenset({"carried_out", "partly_carried_out"}),
     # The act tool for plans that reach people or keep acting (§12.8): the same outcomes.

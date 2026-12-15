@@ -618,8 +618,8 @@ async def test_a_rule_plan_is_refused_by_the_mailbox_tool(box, plan_store):
 
 def test_built_names_the_plan_types_per_route():
     assert plans.BUILT == {
-        "mailbox": frozenset({"tidy", "schedule", "undo"}),
-        "far_reaching": frozenset({"tidy", "schedule", "undo"}),
+        "mailbox": frozenset({"tidy", "schedule", "undo", "change_meeting"}),
+        "far_reaching": frozenset({"tidy", "schedule", "undo", "change_meeting"}),
     }
 
 
@@ -678,11 +678,12 @@ async def test_both_act_tools_refuse_an_unknown_or_unregistered_type(
     assert requests(box) == 0
 
 
-async def test_a_meeting_change_is_not_built_on_either_tool(box, plan_store, monkeypatch):
-    from tests.intent_plan_fakes import SHIPPED_BUILT, make, meeting_item, register_kinds
+async def test_clearing_time_is_not_built_on_either_tool(box, plan_store, monkeypatch):
+    """answer_invites and clear_time are step 4's."""
+    from tests.intent_plan_fakes import SHIPPED_BUILT, clear_item, make, register_kinds
 
     register_kinds(monkeypatch)
-    plan = make("change_meeting", [meeting_item(attendees=("sam@example.com",))])
+    plan = make("clear_time", [clear_item()])
     # The stand-ins count every type as built; this version's own table says otherwise.
     monkeypatch.setattr(plans, "BUILT", SHIPPED_BUILT)
     assert plans.blocked_for(Config(), plan)["later_version"] is True

@@ -278,7 +278,7 @@ async def test_a_key_that_is_the_id_of_an_event_the_view_gave_is_refused(box, pl
     old = box.event(1, subject="Dentist", start=start, minutes=60)
     with pytest.raises(ValueError, match="not an event id") as refused:
         await plan(box, plan_store, key=old["id"])
-    assert "move it in Outlook" in str(refused.value)
+    assert "outlook_change_meeting (meeting=<the id>" in str(refused.value)
     assert len(plan_store) == 0 and writes(box) == []
     assert not [s for s in box.graph.operations if s.path == f"/me/events/{old['id']}"]
 
@@ -333,7 +333,7 @@ async def test_a_long_event_id_as_key_gets_the_not_an_id_refusal_unread(box, pla
     long_id = "AAMkAGI2" + "x" * 140 + "=="
     with pytest.raises(ValueError, match="not an event id") as refused:
         await plan(box, plan_store, key=long_id)
-    assert "move it in Outlook" in str(refused.value)
+    assert "outlook_change_meeting (meeting=<the id>" in str(refused.value)
     assert len(plan_store) == 0 and box.graph.operations == []
 
 

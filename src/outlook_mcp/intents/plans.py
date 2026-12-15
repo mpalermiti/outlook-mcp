@@ -72,11 +72,11 @@ ROUTE_OF_TOOL = {tool: route for route, tool in ACT_TOOLS.items()}
 # in full, for review, and never stored (§5.8): it "needs a later version". It is
 # checked three times, each failing closed: when planning (`blocked_for`), by
 # `store.issue`, and by both act tools before any request (`plan_not_built`).
-# 7b step 2 added tidy and undo on the far-reaching route, step 3 schedule; change_meeting
-# follows in step 3, answer_invites and clear_time in step 4.
+# 7b step 2 added tidy and undo on the far-reaching route, step 3 schedule and
+# change_meeting (on both); answer_invites and clear_time follow in step 4.
 BUILT: dict[str, frozenset[str]] = {
-    MAILBOX: frozenset({"tidy", "schedule", "undo"}),
-    FAR_REACHING: frozenset({"tidy", "schedule", "undo"}),
+    MAILBOX: frozenset({"tidy", "schedule", "undo", "change_meeting"}),
+    FAR_REACHING: frozenset({"tidy", "schedule", "undo", "change_meeting"}),
 }
 # A tidy rule's actions that stay unbuilt whatever `BUILT` says of tidy (§12.12): a
 # rule that marks new mail read, or deletes it unread, could answer read-receipt
@@ -903,6 +903,9 @@ _TIDY_MOVES = frozenset({"archive", "move", "delete"})
 # A schedule carry-out reads at most 3 (the event or the plan's marker, the calendar,
 # the default calendar) and writes once (7a step 4).
 SCHEDULE_ACT_REQUESTS = 6
+# A meeting change reads the event (a series' master is the event its plan names), its
+# calendar and the default calendar, and writes once: 4, with the same room (§12.9).
+CHANGE_MEETING_ACT_REQUESTS = 6
 
 
 # A tidy that keeps acting (§12.8): a rule's first page of the rules listing read before
@@ -920,9 +923,9 @@ UNDO_RULE_LISTING_READS = 10
 def act_ceiling(plan: Mapping[str, Any]) -> int:
     """Counted Graph requests a carry-out may make (§1.8): tidy 2 + messages + 2, plus
     the target folder's reads for a move, plus a rule's 11 or an override's 6 (§12.8);
-    schedule 6; undo 4 per item + 4 (a read, a read again alone if its batch reply
-    doesn't confirm the id family, an event's calendar, a write; plus the default
-    calendar), and when mail moves, the well-known folders' ids and each folder mail
+    schedule and change_meeting 6; undo 4 per item + 4 (a read, a read again alone if its
+    batch reply doesn't confirm the id family, an event's calendar, a write; plus the
+    default calendar), and when mail moves, the well-known folders' ids and each folder mail
     goes back to with its parents (review of #299, R1), and when a rule is deleted, the
     inbox rules listing (``UNDO_RULE_LISTING_READS``); the others 2 per item + 2."""
     count = item_count(plan)
@@ -934,6 +937,8 @@ def act_ceiling(plan: Mapping[str, Any]) -> int:
         return 4 + len(plan["ids"]) + reads + more
     if plan["type"] == "schedule":
         return SCHEDULE_ACT_REQUESTS
+    if plan["type"] == "change_meeting":
+        return CHANGE_MEETING_ACT_REQUESTS
     if plan["type"] == "undo":
         items = [_mapping(item) for item in plan["items"]]
         folders = {item.get("to_folder") for item in items if item.get("op") == "move_back"}
