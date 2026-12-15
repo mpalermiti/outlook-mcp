@@ -26,7 +26,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   - Carrying out reads the event and its calendar again. One moved, renamed, given other attendees, another organizer or another calendar since refuses the plan; one cancelled or deleted since is reported, and nothing is sent. Then one write goes out, once: when Graph doesn't say whether it took, the result is `unknown_outcome` and it is never sent again.
   - A change that emailed nobody can be undone. Anything else says "Can't be undone" first, and the receipt records the emails people received.
   - When the organizer turned proposals off, `propose_time` is planned as a decline with your note, and the summary says so.
-  - Not in this version: all-day events, events on someone else's calendar, a new time for a whole series, and ending a series that has edited or deleted occurrences (Outlook would put them back as they were).
+  - `end_after` is a date in your time zone, the one the summary shows, also when the series is kept in another: the occurrences that stay are those on or before it.
+  - Not in this version: all-day events, events on someone else's calendar, a new time for a whole series, ending a series that has edited or deleted occurrences (Outlook would put them back as they were), and adding or removing people on one.
 - `outlook_schedule` points to `outlook_change_meeting` when its `key` is an event's id, or names a meeting someone else organizes.
 
 ### Fixed (preview)
