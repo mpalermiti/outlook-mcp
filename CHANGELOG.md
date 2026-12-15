@@ -4,7 +4,7 @@ All notable changes to outlook-graph-mcp are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.37.1] — 2026-12-14
 
 ### Fixed (preview)
 - `outlook_find` now marks mail from a mailing list. Each message it returns carries a `bulk_sender` warning when its headers say it came through a list (`List-Unsubscribe`, `List-Id`, or `Precedence: bulk` or `list`), and `auto_generated` when a machine sent it (an automatic reply, a bounce, a notification). It reads the headers it already fetches for the sender check, with the same rule `outlook_catch_up` uses, so it costs no extra request. Asked to delete promotional email older than 30 days, an agent on 1.36.2 and 1.37.0 finished 1 of 6 test runs; in the others it called the one promotion borderline and handed the choice back. With the mark it finished 11 of 12, and no run deleted anything else. Neither warning blocks anything: a newsletter can still be opened, archived or tidied. Mail you sent, and a message whose headers weren't read, carry neither: they are never guessed, and the answer's `coverage` line says how many shown messages had no sender or `bulk_sender` check.
