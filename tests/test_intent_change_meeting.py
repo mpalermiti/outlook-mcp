@@ -1921,10 +1921,12 @@ async def test_a_change_between_the_read_and_the_answer_sends_nothing(box, plan_
     env = await plan(box, plan_store, **call)
 
     def moved_just_after_the_read(seen, match):
+        """The calendar's view is the last thing read before the answer."""
+        listed = type(box)._view(box, seen, match)
         box.resave(ONE)
-        return dict(box.calendars[PRIMARY])
+        return listed
 
-    box.graph.on(r"/me/events/([^/]+)/calendar", moved_just_after_the_read)
+    box.graph.on(r"/me/calendarView", moved_just_after_the_read)
     done = await carry(box, plan_store, env)
     assert (result_of(done)["status"], result_of(done)["code"]) == ("failed", "changed_since")
     assert len(writes(box)) == 1 and box.told == []

@@ -198,7 +198,9 @@ async def test_event_ids_takes_exactly_those(box, plan_store):
         invite(box, n)
     env = await plan(box, plan_store, event_ids=[event_id(3), event_id(1), event_id(3)])
     assert [i["event"]["id"] for i in items(plan_store, env)] == [event_id(1), event_id(3)]
-    assert not [r for r in box.graph.operations if r.path == VIEW]
+    # The view is read for the calendar each is on, never for what else is there.
+    views = [r.params["$select"] for r in box.graph.operations if r.path == VIEW]
+    assert views == ["id,seriesMasterId"] * 2
 
 
 @pytest.mark.parametrize(
@@ -429,12 +431,31 @@ async def test_one_that_doesn_t_say_whose_it_is_is_not_answered(box, plan_store,
     assert left_out(env) == {event_id(1): "unreadable"}
 
 
-async def test_one_whose_calendar_graph_leaves_out_is_not_answered(box, plan_store):
-    """Fails closed: without the calendar, nothing says it is the user's own."""
+@pytest.mark.parametrize("cal", [KIDS, SHARED])
+async def test_no_invitation_on_another_calendar_is_answered_by_its_id(box, plan_store, cal):
+    """Asked for its calendar, Outlook.com names the default one for every event (p60). Only
+    the default calendar's own view says what is on it: not on it, not answered, a whole
+    series and one of its occurrences too. Nothing is read of someone else's calendar."""
+    invite(box, 1, cal=cal)
+    box.onto(box.series(10, host=HOST), cal)
+    box.onto(box.series(20, host=HOST), cal)
+    invite(box, 2)
+    ids_ = [event_id(n) for n in (1, 10, 22, 2)]
+    env = await plan(box, plan_store, event_ids=ids_)
+    assert left_out(env) == {event_id(n): "not_your_calendar" for n in (1, 10, 22)}
+    assert [i["event"]["id"] for i in items(plan_store, env)] == [event_id(2)]
+    paths = [r.path for r in box.graph.operations]
+    assert paths.count("/me/calendars") == 1
+    assert not [path for path in paths if SHARED in path]
+
+
+async def test_when_a_calendar_can_t_be_read_nothing_is_planned(box, plan_store):
+    """Whose an invitation is is never guessed: the cause is reported."""
     invite(box, 1)
-    box.expands = False
-    env = await plan(box, plan_store, event_ids=[event_id(1)])
-    assert left_out(env) == {event_id(1): "not_your_calendar"}
+    box.fail["GET", VIEW] = error(500, "InternalServerError")
+    with pytest.raises(GraphAPIError):
+        await plan(box, plan_store, event_ids=[event_id(1)])
+    assert not plan_store._entries
 
 
 async def test_when_no_event_can_be_read_the_reason_is_graph_s(box, plan_store):
@@ -596,10 +617,15 @@ async def test_a_series_with_nothing_ahead_is_not_answered(box, plan_store):
 
 
 async def test_a_series_whose_occurrences_can_t_be_read_is_left_out(box, plan_store):
+    """The one that says which calendar it is on was read; when it next takes place wasn't."""
     box.series(10, host=HOST)
-    box.graph.on(
-        r"/me/events/([^/]+)/instances", lambda seen, match: error(500, "InternalServerError")
-    )
+
+    def failing(seen, match):
+        if seen.params["$top"] == "100":
+            return error(500, "InternalServerError")
+        return type(box)._instances(box, seen, match)
+
+    box.graph.on(r"/me/events/([^/]+)/instances", failing)
     env = await plan(box, plan_store, event_ids=[event_id(10)])
     assert left_out(env) == {event_id(10): "unreadable"}
 
@@ -994,6 +1020,7 @@ MATERIAL = {
     "moved": moved,
     "another organizer": another_organizer,
     "another calendar": lambda row: row.update(_calendar=KIDS),
+    "someone else's calendar": lambda row: row.update(_calendar=SHARED),
     "renamed": lambda row: row.update(subject="Something else"),
     "now yours": lambda row: row.update(isOrganizer=True),
 }
@@ -1028,6 +1055,69 @@ async def test_one_changed_while_the_others_went_out_is_left_alone(box, plan_sto
     assert answered(box) == [event_id(1), event_id(3)]
     assert statuses(done) == [("done", None), ("failed", "changed_since"), ("done", None)]
     assert done["outcome"] == "partly_carried_out"
+
+
+@pytest.mark.parametrize("when", ["before any", "after the first"])
+async def test_a_series_moved_to_someone_else_s_calendar_is_not_answered(box, plan_store, when):
+    """A view never lists the series itself: an occurrence of it stands in, each time."""
+    invite(box, 1, start=60)
+    master = box.series(10, host=HOST)
+    env = await plan(box, plan_store)
+    assert len(items(plan_store, env)) == 2
+    if when == "before any":
+        box.onto(master, SHARED)
+        with pytest.raises(PlanRefusedError, match="calendar of yours"):
+            await carry(box, plan_store, env)
+        assert writes(box) == []
+        return
+    box.on_write = lambda before: box.onto(master, SHARED)
+    done = await carry(box, plan_store, env)
+    assert statuses(done) == [("done", None), ("failed", "changed_since")]
+    assert answered(box) == [event_id(1)]
+
+
+async def test_a_calendar_that_can_t_be_read_before_any_write_stops_the_plan(box, plan_store):
+    """Nothing is sent, and the same call does it all once the calendar can be read."""
+    env = await ten(box, plan_store)
+    box.fail["GET", VIEW] = error(500, "InternalServerError")
+    with pytest.raises(GraphAPIError):
+        await carry(box, plan_store, env)
+    assert writes(box) == []
+    box.fail.clear()
+    assert statuses(await carry(box, plan_store, env)) == [("done", None)] * 3
+
+
+async def test_a_calendar_that_can_t_be_read_for_one_stops_no_other(box, plan_store):
+    """Between the writes it is that one alone: left for the next call, and never sent on a
+    guess."""
+    env = await ten(box, plan_store)
+
+    later: list = []
+
+    def failing(seen, match):
+        """The first view read after a write fails."""
+        if box.writes and not later:
+            later.append(seen)
+            return error(500, "InternalServerError")
+        return type(box)._view(box, seen, match)
+
+    box.graph.on(VIEW, failing)
+    done = await carry(box, plan_store, env)
+    assert statuses(done) == [("done", None), ("not_attempted", "not_read"), ("done", None)]
+    assert answered(box) == [event_id(1), event_id(3)]
+    await carry(box, plan_store, env)
+    assert answered(box) == [event_id(1), event_id(3), event_id(2)]
+
+
+async def test_the_calendar_is_looked_at_once_for_all_and_again_for_each(box, plan_store):
+    """All the views in one batch, then one before each later write. No calendar is listed
+    and no other one read."""
+    env = await ten(box, plan_store)
+    made = len(box.graph.operations)
+    await carry(box, plan_store, env)
+    reads = box.graph.operations[made:]
+    assert [r.in_batch for r in reads if r.path == VIEW] == [True] * 3 + [False] * 2
+    assert not [r.path for r in reads if "/me/calendars" in r.path or r.path == "/me/calendar"]
 
 
 async def test_each_answer_names_the_version_read_just_before_it(box, plan_store):
@@ -1289,7 +1379,7 @@ async def test_every_write_is_marked_in_flight_before_it_goes_out(box, plan_stor
 
 
 async def test_reading_first_then_once_more_before_each_later_write(box, plan_store):
-    """Within the ceiling: one batch for all, then each alone but the first."""
+    """One batch for all, then each alone but the first."""
     env = await ten(box, plan_store, 20)
     made = len(box.graph.operations)
     done = await carry(box, plan_store, env)
@@ -1297,12 +1387,31 @@ async def test_reading_first_then_once_more_before_each_later_write(box, plan_st
     reads = [path for method, path in calls if method == "GET" and "/events/" in path]
     assert reads[:20] == [f"/me/events/{event_id(n)}" for n in range(1, 21)]
     assert reads[20:] == [f"/me/events/{event_id(n)}" for n in range(2, 21)]
-    assert done["graph_requests"] <= plans.act_ceiling(stored(plan_store, env)) == 84
+    assert done["outcome"] == "carried_out"
+
+
+@pytest.mark.parametrize(
+    ("series", "confirmed", "made"),
+    [(False, True, 98), (False, False, 138), (True, True, 137), (True, False, 197)],
+)
+async def test_carrying_out_20_stays_under_its_ceiling(box, plan_store, series, confirmed, made):
+    """Also when no reply in a batch confirms its ids, and each is read again alone."""
+    box.graph.batch_preference_applied = confirmed
+    for n in range(20):
+        if series:
+            box.series(100 + 10 * n, host=HOST, first=120 + 30 * n, minutes=20, count=3)
+        else:
+            invite(box, n + 1, start=120 * (n + 1))
+    env = await plan(box, plan_store)
+    done = await carry(box, plan_store, env)
+    assert statuses(done) == [("done", None)] * 20
+    most = plans.act_ceiling(stored(plan_store, env))
+    assert done["graph_requests"] == made <= most == (204 if series else 144)
 
 
 async def test_planning_stays_under_its_ceiling(box, plan_store):
-    """The most it reads: 20 ids, the calendar's own, the sent table's three pages, five
-    searches, and the view for clashes."""
+    """20 ids and the view that lists each, the sent table's three pages, five searches,
+    and the view for clashes."""
     box.sent = [letter([HOST], sender=ACCOUNT) for _ in range(400)]
     for n in range(1, 16):
         invite(box, n)
@@ -1310,11 +1419,12 @@ async def test_planning_stays_under_its_ceiling(box, plan_store):
         invite(box, n, host=f"s{n}@example.net")
     ids_ = [event_id(n) for n in range(1, 21)]
     env = await plan(box, plan_store, event_ids=ids_, unless_clash=True)
-    assert env["graph_requests"] <= 31 <= budget.CEILINGS[TOOL]
+    assert env["graph_requests"] <= 50 <= budget.CEILINGS[TOOL]
 
 
 async def test_planning_20_series_by_id_stays_under_its_ceiling(box, plan_store):
-    """Each is looked for twice, its next occurrence being more than a month away."""
+    """Each is looked for on the calendar by one of its occurrences, and then twice for its
+    next one, which is more than a month away."""
     box.sent = [letter([HOST], sender=ACCOUNT) for _ in range(400)]
     for n in range(20):
         seldom(box, 100 + 20 * n)
@@ -1322,7 +1432,25 @@ async def test_planning_20_series_by_id_stays_under_its_ceiling(box, plan_store)
     env = await plan(box, plan_store, event_ids=ids_)
     assert len(items(plan_store, env)) == 20
     # And at most two more pages of the sent table, and five searches.
-    assert env["graph_requests"] == 62 <= budget.CEILINGS[TOOL] - 7
+    assert env["graph_requests"] == 101 <= budget.CEILINGS[TOOL] - 7
+
+
+@pytest.mark.parametrize("others", [3, 4])
+async def test_many_named_from_other_calendars_fit_up_to_three_of_them(box, plan_store, others):
+    """Each is looked for on every other calendar of the user's own. Past the ceiling the
+    call says what to do, and nothing is planned."""
+    for n in range(others - 1):
+        box.calendars[f"AAMkCalMore{n}"] = {**box.calendars[KIDS], "id": f"AAMkCalMore{n}"}
+    for n in range(1, 21):
+        invite(box, n, cal=KIDS)
+    ids_ = [event_id(n) for n in range(1, 21)]
+    if others == 4:
+        with pytest.raises(ValueError, match="Name fewer at once"):
+            await plan(box, plan_store, event_ids=ids_)
+        return
+    env = await plan(box, plan_store, event_ids=ids_)
+    assert set(left_out(env).values()) == {"not_your_calendar"}
+    assert env["graph_requests"] <= budget.CEILINGS[TOOL] - 2  # two more pages of sent mail
 
 
 async def test_an_untold_plan_whose_invitation_is_now_yours_never_writes(box, plan_store):

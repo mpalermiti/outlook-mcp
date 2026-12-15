@@ -24,7 +24,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from outlook_mcp.intents.schedule import zone_of
-from tests.intent_fakes import GRAPH, FakeGraph, _paged, error, kql_matches, page
+from tests.intent_fakes import GRAPH, FakeGraph, error, kql_matches, page
 from tests.intent_tidy_fakes import ACCOUNT, NOW, TidyMailbox
 
 PRIMARY = "AAMkCalPrimary"
@@ -751,14 +751,12 @@ WORKING_HOURS = {
 @dataclass
 class ManyBox(MeetingBox):
     """MeetingBox with what a plan over many events reads: a calendar view in start order
-    that pages and answers its ``$select``, an event's calendar when ``$expand`` asks for
-    it (and only then, unless ``expands`` is False), and the mailbox's working hours.
+    that answers its ``$select``, and the mailbox's working hours.
     ``on_write`` is called before each write is made, with how many came before it. With
     ``siblings``, moving one occurrence gives its series' others a new version, and
     nothing else, as a series kept in one item would."""
 
     working_hours: dict | tuple = field(default_factory=lambda: dict(WORKING_HOURS))
-    expands: bool = True
     on_write: object = None
     siblings: bool = False
 
@@ -771,27 +769,20 @@ class ManyBox(MeetingBox):
         return self.working_hours
 
     def _view(self, seen, match):
-        if failed := self._failing(seen):
-            return failed
-        cal = self._on(match)
-        start, end = (_parse(seen.params[k]) for k in ("startDateTime", "endDateTime"))
-        rows = [
-            e
-            for e in self.events.values()
-            if e["_calendar"] == cal
-            and e["type"] != "seriesMaster"
-            and _parse(e["start"]["dateTime"]) <= end
-            and _parse(e["end"]["dateTime"]) >= start
-        ]
-        assert seen.params.get("$orderby") == "start/dateTime"
-        rows.sort(key=lambda e: e["start"]["dateTime"])
-        return _paged([self._selected(e, seen) for e in rows], seen, seen.path)
+        """The tools ask for the view in start order; the calendar lookup only searches it."""
+        looking = seen.params.get("$select") == "id,seriesMasterId"
+        assert looking or seen.params.get("$orderby") == "start/dateTime"
+        answer = super()._view(seen, match)
+        if isinstance(answer, dict):
+            answer["value"] = [self._selected(self.events[e["id"]], seen) for e in answer["value"]]
+        return answer
 
     def _get_event(self, seen, match):
+        """Asked for its calendar too, an event names the default one, whichever it is on:
+        what Outlook.com answers (p60)."""
         answer = super()._get_event(seen, match)
-        if isinstance(answer, dict) and seen.params.get("$expand") == "calendar($select=id)":
-            if self.expands:
-                answer["calendar"] = {"id": self.events[answer["id"]]["_calendar"]}
+        if isinstance(answer, dict) and "calendar" in (seen.params.get("$expand") or ""):
+            answer["calendar"] = {"id": self._default()["id"]}
         return answer
 
     def _writing(self) -> None:

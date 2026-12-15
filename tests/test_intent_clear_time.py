@@ -47,7 +47,7 @@ from outlook_mcp.intents.says import PROMPT_WIDTH, SAYS_MAX_LINES, display_width
 from outlook_mcp.intents.undo import plan_undo
 from outlook_mcp.permissions import CATEGORY_CALENDAR_WRITE, CATEGORY_MAIL_SEND
 from tests.intent_fakes import error, letter
-from tests.intent_schedule_fakes import HOST, WORKING_HOURS, ManyBox, utc
+from tests.intent_schedule_fakes import HOST, KIDS, SHARED, WORKING_HOURS, ManyBox, utc
 from tests.intent_tidy_fakes import ACCOUNT, NOW, ZONE
 
 TOOL = "outlook_clear_time"
@@ -1183,6 +1183,71 @@ async def test_a_refused_cancellation_stops_none_of_the_others(box, plan_store):
     assert len(writes(box)) == 3 and len(box.told) == 2
 
 
+async def undo_plan(box, plan_store, done) -> dict:
+    return await plan_undo(
+        box.client,
+        receipt=done["receipt"],
+        config=CONFIG,
+        signed_in=ACCOUNT,
+        loaded_tools=LOADED,
+        now=NOW,
+        plan_store=plan_store,
+    )
+
+
+@pytest.mark.parametrize("how", ["decline", "tentative", "cancel", "delete", "move"])
+@pytest.mark.parametrize("when", ["before any", "after the first"])
+async def test_one_on_someone_else_s_calendar_since_is_left_alone(box, plan_store, how, when):
+    """Asked for its calendar, Outlook.com still names the user's own (p60)."""
+    soon(box, how)
+    env = await plan(box, plan_store, "cancel" if how == "delete" else how, window=THURSDAY)
+    assert len(items(plan_store, env)) == 2
+    if when == "before any":
+        box.onto(box.events[eid(2)], SHARED)
+        with pytest.raises(PlanRefusedError, match="calendar of yours"):
+            await carry(box, plan_store, env)
+        assert writes(box) == []
+        return
+    box.on_write = lambda before: box.onto(box.events[eid(2)], SHARED)
+    done = await carry(box, plan_store, env)
+    assert statuses(done) == [("done", None), ("failed", "changed_since")]
+    assert [path.split("/")[3] for _, path in writes(box)] == [eid(1)]
+
+
+async def test_a_moved_event_on_someone_else_s_calendar_is_not_undone(box, plan_store):
+    """Of two it moved, one is on a shared calendar by the time of the undo, and the other
+    goes there once the undo is planned."""
+    own(box, 1, 10, subject="Dentist")
+    own(box, 2, 11, subject="Plumber")
+    done = await carry(box, plan_store, await plan(box, plan_store, "move"))
+    made = len(box.writes)
+    box.onto(box.events[eid(1)], SHARED)
+    undo = await undo_plan(box, plan_store, done)
+    assert [i["id"] for i in items(plan_store, undo)] == [eid(2)]
+    assert undo["understood"]["left_out"] == {"would_notify": 1}
+    box.onto(box.events[eid(2)], SHARED)
+    with pytest.raises(PlanRefusedError):
+        await carry(box, plan_store, undo)
+    assert len(box.writes) == made
+
+
+@pytest.mark.parametrize(("confirmed", "planned", "made"), [(True, 42, 61), (False, 82, 101)])
+async def test_undoing_20_moves_stays_under_its_ceilings(box, plan_store, confirmed, planned, made):
+    """One of them is on another calendar of the user's own since, which is found too; and
+    no reply in a batch need confirm its ids."""
+    box.graph.batch_preference_applied = confirmed
+    for n in range(1, 21):
+        own(box, n, n / 2, minutes=15)
+    done = await carry(box, plan_store, await plan(box, plan_store, "move"))
+    box.onto(box.events[eid(1)], KIDS)
+    undo = await undo_plan(box, plan_store, done)
+    assert len(items(plan_store, undo)) == 20
+    assert undo["graph_requests"] == planned <= 100
+    most = plans.act_ceiling(stored(plan_store, undo))
+    back = await carry(box, plan_store, undo)
+    assert back["graph_requests"] == made <= most == 104
+
+
 async def test_the_receipt_undoes_only_what_emailed_no_one(box, plan_store):
     """An event of the user's own goes back; a meeting moved emailed its people, so it is
     left to them."""
@@ -1192,15 +1257,7 @@ async def test_the_receipt_undoes_only_what_emailed_no_one(box, plan_store):
     env = await plan(box, plan_store, "move")
     done = await carry(box, plan_store, env)
     assert done["receipt"]["cannot_undo"] == [{"what": RECEIVED, "ref": eid(2)}]
-    undo = await plan_undo(
-        box.client,
-        receipt=done["receipt"],
-        config=CONFIG,
-        signed_in=ACCOUNT,
-        loaded_tools=LOADED,
-        now=NOW,
-        plan_store=plan_store,
-    )
+    undo = await undo_plan(box, plan_store, done)
     assert [i["id"] for i in items(plan_store, undo)] == [eid(1)]
     await act.carry_out(
         box.client,
@@ -1236,7 +1293,7 @@ async def test_requests_stay_under_the_ceilings(box, plan_store):
     assert env["graph_requests"] == 3 <= budget.CEILINGS[TOOL]
     done = await carry(box, plan_store, env)
     assert statuses(done) == [("done", None)] * 20
-    assert done["graph_requests"] <= plans.act_ceiling(stored(plan_store, env)) == 86
+    assert done["graph_requests"] <= plans.act_ceiling(stored(plan_store, env)) == 146
 
 
 async def test_planning_invitations_stays_under_its_ceiling(box, plan_store):

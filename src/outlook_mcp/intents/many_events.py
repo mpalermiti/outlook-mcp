@@ -9,8 +9,9 @@ answer.
 **Carrying out** (``run``). One item at a time, through change_meeting's pieces, so a
 meeting is answered, cancelled or moved the same way whichever tool planned it:
 
-1. Every item still to do is read in one ``$batch`` and held to §5.10's table. Anything
-   material that changed refuses the whole plan, before any write.
+1. Every item still to do is read in one ``$batch``, looked for on the default calendar,
+   and held to §5.10's table. Anything material that changed refuses the whole plan, before
+   any write; so does an event that calendar doesn't list any more.
 2. Each item is its own write, marked in flight first. Once one has been written, the next
    is read again just before its own write, and one that changed meanwhile is reported
    ``failed`` and left alone: the plan's other writes take time. An answer also names the
@@ -32,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from outlook_mcp.calendar_resolver import still_on
 from outlook_mcp.errors import GraphAPIError, PlanRefusedError
 from outlook_mcp.intents import act, change_meeting, plans, private, shapes
 from outlook_mcp.intents.budget import BudgetExhausted
@@ -64,8 +66,7 @@ VIEW = "/me/calendarView"  # the primary calendar's, where invitations land
 VIEW_PAGES = 2
 EVENTS_MAX = plans.CALENDAR_MAX_EVENTS
 SKIPPED_MAX = 50
-# An event with the calendar it is on, so one read says both.
-EVENT_QUERY = {"$select": change_meeting.EVENT_SELECT, "$expand": "calendar($select=id)"}
+EVENT_QUERY = {"$select": change_meeting.EVENT_SELECT}
 NOT_ALL_READ = (
     f"This calendar holds more events than the first {VIEW_PAGES * 100} read, in start order: "
     "later ones are not in this plan."
@@ -90,24 +91,8 @@ BY_HAND = {
 # ── Reading ───────────────────────────────────────────────────────────────
 
 
-async def primary_id(graph: IntentGraph) -> str:
-    """The primary calendar's id. A calendar's id has one form, whatever id family the
-    process asked for, so this reply doesn't speak for it."""
-    found = (await graph.get("/me/calendar", {"$select": "id"}, ids=False)).get("id")
-    if not isinstance(found, str) or not found:
-        raise ValueError("Graph returned your calendar without its id. Try again.")
-    return found
-
-
 def event_read(event_id: str) -> tuple[str, dict]:
     return change_meeting.event_path(event_id), EVENT_QUERY
-
-
-def on_primary(row: Mapping[str, Any], primary: str) -> bool:
-    """Whether an event read with ``EVENT_QUERY`` is on the primary calendar. One whose
-    calendar the reply leaves out is not: this fails closed."""
-    calendar = row.get("calendar")
-    return isinstance(calendar, Mapping) and calendar.get("id") == primary
 
 
 def unique(rows: Iterable[dict]) -> list[dict]:
@@ -393,11 +378,21 @@ def _as_read_first(item: Mapping[str, Any], first: str | None, again: Live) -> M
     return {**item, "event": {**item["event"], "etag": version}}
 
 
-def _live(reply: dict | GraphAPIError, primary: str) -> Live | None:
-    """An item as read now; ``None`` when it couldn't be."""
-    if isinstance(reply, GraphAPIError):
-        return Live(None, True) if reply.status_code == 404 else None
-    return Live(reply, on_primary(reply, primary))
+async def _read_now(graph: IntentGraph, items: list[Mapping[str, Any]]) -> list[Live | None]:
+    """Each item's event as it is now, and whether the default calendar, where it was
+    planned from, still lists it (``still_on``): all of them together. ``None`` for one
+    that couldn't be read. A calendar that couldn't be read is raised: whose events these
+    are is never guessed."""
+    replies = await graph.get_many([event_read(item["event"]["id"]) for item in items])
+    there = [reply for reply in replies if not isinstance(reply, GraphAPIError)]
+    own = iter(await still_on(graph, [(row, None) for row in there]))
+    found: list[Live | None] = []
+    for reply in replies:
+        if isinstance(reply, GraphAPIError):
+            found.append(Live(None, True) if reply.status_code == 404 else None)
+        else:
+            found.append(Live(reply, next(own)))
+    return found
 
 
 def _settle(claim: Claim, index: int, item: Mapping[str, Any], live: Live) -> dict | None:
@@ -444,10 +439,8 @@ async def run(
     untouched = dict.fromkeys(range(len(changes)))
     ready: dict[int, Live] = {}
     changed: list[str] = []
-    primary = await primary_id(graph) if todo else ""
-    replies = await graph.get_many([event_read(changes[i]["event"]["id"]) for i in todo])
-    for index, reply in zip(todo, replies, strict=True):
-        live = _live(reply, primary)
+    reads = await _read_now(graph, [changes[index] for index in todo])
+    for index, live in zip(todo, reads, strict=True):
         if live is None:
             result(index, "not_attempted", "not_read", NOT_READ)
             continue
@@ -479,9 +472,8 @@ async def run(
         if wrote and deadline.may_start():
             # The writes before this one took time: hold it to what was approved again.
             try:
-                (reply,) = await graph.get_many([event_read(item["event"]["id"])])
-                again = _live(reply, primary)
-            except (httpx.HTTPError, BudgetExhausted):
+                (again,) = await _read_now(graph, [item])
+            except (GraphAPIError, httpx.HTTPError, BudgetExhausted):
                 again = None
             if again is None:
                 result(index, "not_attempted", "not_read", NOT_READ)

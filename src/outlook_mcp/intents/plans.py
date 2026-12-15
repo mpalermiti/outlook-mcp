@@ -909,10 +909,14 @@ SCHEDULE_ACT_REQUESTS = 6
 CHANGE_MEETING_ACT_REQUESTS = 6
 
 
-# A plan over many events (§12.10, §12.11) reads each one with the rest, again alone when
-# the batch doesn't confirm the id family, and again just before its own write, then writes
-# it: 4 an event, and 4 for the primary calendar's id, with room.
+# A plan over many events (§12.10, §12.11) reads each one, and the calendar view that lists
+# it, with the rest (each again alone when the batch doesn't confirm the id family: 4), and
+# both again just before its own write, then writes it: 7 an event. A series is looked for
+# by one of its occurrences, read each time too: 3 more. Measured for 20: 138, and 197 for
+# series. The 4 over are for a view that takes a second page.
 MANY_EVENTS = frozenset({"answer_invites", "clear_time"})
+MANY_EVENTS_EACH = 7
+MANY_EVENTS_SERIES = 3
 MOVE_VIEW_READS = 2  # a move reads the window it moves things to again
 
 
@@ -932,11 +936,13 @@ def act_ceiling(plan: Mapping[str, Any]) -> int:
     """Counted Graph requests a carry-out may make (§1.8): tidy 2 + messages + 2, plus
     the target folder's reads for a move, plus a rule's 11 or an override's 6 (§12.8);
     schedule and change_meeting 6; undo 4 per item + 4 (a read, a read again alone if its
-    batch reply doesn't confirm the id family, and a write; the one event a receipt names
-    is read as change_meeting reads it), and when mail moves, the well-known folders' ids
+    batch reply doesn't confirm the id family, and a write), and 1 more per event (its
+    calendar's view is read the same way: 5, measured 101 for 20; the 4 over cover a series'
+    occurrence and the calendar listing), and when mail moves, the well-known folders' ids
     and each folder mail goes back to with its parents (review of #299, R1), and when a
     rule is deleted, the inbox rules listing (``UNDO_RULE_LISTING_READS``); a plan over
-    many events 4 per event + 4, and a move's window again; the others 2 per item + 2."""
+    many events 7 per event + 4, 3 more per series, and a move's window again; the others 2
+    per item + 2."""
     count = item_count(plan)
     if plan["type"] == "tidy":
         reads = TIDY_TARGET_READS if plan.get("action") in _TIDY_MOVES else 0
@@ -955,7 +961,10 @@ def act_ceiling(plan: Mapping[str, Any]) -> int:
         reads = WELL_KNOWN_READS + FOLDER_READS * len(folders) if moves else 0
         if any(item.get("op") == "delete_rule" for item in items):
             reads += UNDO_RULE_LISTING_READS
-        return 4 + 4 * count + reads
+        return 4 + 4 * count + sum(1 for item in items if item.get("kind") == "event") + reads
     if plan["type"] in MANY_EVENTS:
-        return 4 + 4 * count + (MOVE_VIEW_READS if plan.get("how") == "move" else 0)
+        kinds = [_mapping(_mapping(item).get("event")).get("type") for item in plan["items"]]
+        series = MANY_EVENTS_SERIES * kinds.count("seriesMaster")
+        moved = MOVE_VIEW_READS if plan.get("how") == "move" else 0
+        return 4 + MANY_EVENTS_EACH * count + series + moved
     return 2 + 2 * count

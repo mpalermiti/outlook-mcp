@@ -7,7 +7,8 @@ the plan's ``says`` lines, and an act tool answers exactly those invitations
 
 **Which invitations.** Those named by ``event_ids``; or the unanswered ones of the next 30
 days from one address (``from``), or from everyone the person has written to
-(``all_known``). Only the primary calendar's, where invitations land.
+(``all_known``). Only the primary calendar's, where invitations land: one named by its id
+is looked for there (``event_calendars``).
 
 **A stranger's is never answered,** whether or not the organizer would be told and
 whatever was answered before: an organizer counts as known only when Sent Items holds a
@@ -35,6 +36,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
+from outlook_mcp.calendar_resolver import event_calendars
 from outlook_mcp.errors import GraphAPIError
 from outlook_mcp.intents import act, budget, change_meeting, many_events, plans, private, shapes
 from outlook_mcp.intents import schedule as events
@@ -206,7 +208,6 @@ async def _from_ids(
     """The invitations ``event_ids`` names, each as it is: an occurrence's id answers that
     occurrence, a master's the whole series, from its next occurrence on."""
     graph = lookup.graph
-    primary = await many_events.primary_id(graph)
     reads = [many_events.event_read(event_id) for event_id in asked.event_ids]
     replies = await lookup.get_many_with_sent_table(reads)
     errors = [r for r in replies if isinstance(r, GraphAPIError)]
@@ -218,17 +219,23 @@ async def _from_ids(
             left.add(event_id, "gone" if reply.status_code == 404 else "unreadable")
         else:
             rows.append(reply)
-    named: list[Invite] = []
+    ahead: list[Invite] = []
     for row in many_events.unique(rows):
         span = _span(row, tz)
-        reason = None if many_events.on_primary(row, primary) else "not_your_calendar"
-        reason = reason or _barred(row) or (None if span else "unreadable")
+        reason = _barred(row) or (None if span else "unreadable")
         if reason is None and row.get("type") != "seriesMaster" and span[0] <= now:
             reason = "begun"  # it would be left alone when its turn came
         if reason is not None:
             left.add(row["id"], reason, row, span and span[0])
         else:
-            named.append(Invite(row, span))
+            ahead.append(Invite(row, span))
+    named: list[Invite] = []
+    places = await event_calendars(graph, [i.row for i in ahead])
+    for invite, (own, calendar) in zip(ahead, places, strict=True):
+        if own and calendar is None:
+            named.append(invite)
+        else:  # another calendar of the user's own, or someone else's
+            left.add(invite.row["id"], "not_your_calendar", invite.row, invite.start)
     masters = {i.row["id"] for i in named if i.row.get("type") == "seriesMaster"}
     if any(i.row.get("seriesMasterId") in masters for i in named):
         raise ValueError(SERIES_AND_OCCURRENCE)
@@ -240,13 +247,13 @@ async def _from_ids(
         for invite in series:
             left.add(invite.row["id"], "series_unchecked", invite.row)
         return found, known
-    ahead = await _next_occurrences(graph, series, tz, now)
+    coming = await _next_occurrences(graph, series, tz, now)
     for invite in series:
         ref = invite.row["id"]
-        if span := ahead.get(ref):
+        if span := coming.get(ref):
             found.append(Invite(invite.row, span))
         else:
-            left.add(ref, "begun" if ref in ahead else "unreadable", invite.row)
+            left.add(ref, "begun" if ref in coming else "unreadable", invite.row)
     return found, known
 
 
@@ -633,7 +640,7 @@ async def plan_answers(
         except BudgetExhausted:
             raise ValueError(
                 f"Planning used up this call's {spent.limit} requests reading the invitations, "
-                "your calendar and sent mail."
+                "your calendar and sent mail. Name fewer at once."
             ) from None
         queries = list(graph.queries)
     if asked.unless_clash and found:
