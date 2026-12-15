@@ -26,10 +26,11 @@ can pin them offline; ``tests/conftest.py`` wires them in:
    checked on the request itself before it leaves, and each send is counted
    against the run's budget. A draft's send names no one, so its recipients (and
    Reply-To) are read first, from the draft (``draft_send_target``), and held to
-   the same rule; so is the organizer an answer to an invitation goes to
-   (``answer_target``). Both writing tiers refuse an event write inside a ``$batch``
-   (``batched_event_write``): no look reaches inside one. Every tier refuses a
-   ``$batch`` it cannot read for certain (``unreadable_batch``).
+   the same rule; so is the organizer of an invitation that is answered
+   (``answer_target``), also when the answer asks to tell no one. Both writing
+   tiers refuse an event write inside a ``$batch`` (``batched_event_write``): no
+   look reaches inside one. Every tier refuses a ``$batch`` it cannot read for
+   certain (``unreadable_batch``).
 """
 
 from __future__ import annotations
@@ -453,6 +454,10 @@ def draft_send_target(method: str, url: str) -> str | None:
     return parts[-2]
 
 
+def _is_an_answer(url: str) -> bool:
+    return (_segments(url) or [""])[-1].lower() in _RESPONSES
+
+
 def answer_target(method: str, url: str) -> str | None:
     """The invitation a request answers: the id in a POST to ``…/events/{id}/accept``,
     ``/decline`` or ``/tentativelyAccept``, else None. Its response goes to the event's
@@ -460,7 +465,7 @@ def answer_target(method: str, url: str) -> str | None:
     parts = _segments(url)
     if method.upper() != "POST" or len(parts) < 3:
         return None
-    if parts[-1].lower() not in _RESPONSES or parts[-3].lower() != "events":
+    if not _is_an_answer(url) or parts[-3].lower() != "events":
         return None
     return parts[-2]
 
@@ -775,7 +780,18 @@ class SendGuard:
 
     def authorize(self, what: str, recipients: Iterable[str] | None, *, to: str | None = None):
         """Check every recipient, then count one send — or refuse before it goes."""
-        allowed = _address(to) or self.pair
+        self._only_the_pair(what, recipients, _address(to) or self.pair)
+        if self.reserved <= 0:
+            raise SendRefused(
+                f"Refused before it left: {what} is a send the test did not reserve "
+                f"({self.used} of {self.budget} used this run)."
+            )
+        self.reserved -= 1
+        self.used += 1
+        self.log.append(what)
+
+    @staticmethod
+    def _only_the_pair(what: str, recipients: Iterable[str] | None, allowed: str) -> None:
         if recipients is None:
             raise SendRefused(
                 f"Refused before it left: {what} sends to recipients the request does not "
@@ -790,14 +806,6 @@ class SendGuard:
                 f"Refused before it left: {what} is addressed to {len(strangers)} "
                 "recipient(s) other than the paired test account."
             )
-        if self.reserved <= 0:
-            raise SendRefused(
-                f"Refused before it left: {what} is a send the test did not reserve "
-                f"({self.used} of {self.budget} used this run)."
-            )
-        self.reserved -= 1
-        self.used += 1
-        self.log.append(what)
 
     def lookup(self, method: str, url: str) -> str | None:
         return None  # an event it did not create is refused outright
@@ -818,6 +826,11 @@ class SendGuard:
             raise SendRefused(_BATCHED_EVENT_WRITE)
         sent = classify(method, url, body, self.meetings, drafts)
         if sent is None:
+            if method.upper() == "POST" and _is_an_answer(url):
+                # Asked to tell no one, so it isn't counted. Whether Graph then tells no one
+                # is what the tests are there to show: only the pair may find out.
+                organizer = (drafts or {}).get(answer_target(method, url) or "")
+                self._only_the_pair("an answer that tells no one", organizer, self.pair)
             target = event_write_target(method, url)
             if target is not None and target not in self.meetings and target not in self.known:
                 raise SendRefused(

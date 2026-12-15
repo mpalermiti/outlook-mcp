@@ -1372,13 +1372,32 @@ async def test_an_answer_whose_organizer_cannot_be_read_never_leaves(client, loo
     assert graph.methods == ["GET"] and guard.used == 0
 
 
-async def test_an_answer_that_tells_no_one_is_not_a_send():
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize("answer", _ANSWERS)
+async def test_an_answer_that_tells_no_one_is_not_a_send_and_still_only_the_pairs(client, answer):
+    """It isn't counted. But that Graph tells no one is what the live check is there to
+    show, so a stranger's invitation is never answered that way either."""
+    url, untold = f"{GRAPH}/me/events/e1/{answer}", b'{"sendResponse": false}'
     graph = _Looks((200, _organizer(PAIR)), write=(202, None))
     guard = SendGuard(pair=PAIR, budget=1)
     guard.reserve(1)
-    url = f"{GRAPH}/me/events/e1/accept"
-    await _through("async httpx", graph, guard, "POST", url, content=b'{"sendResponse": false}')
+    await _through(client, graph, guard, "POST", url, content=untold)
     assert graph.methods == ["GET", "POST"] and guard.used == 0 and guard.reserved == 1
+
+    stranger = _Looks((200, _organizer(STRANGER)), write=(202, None))
+    with pytest.raises(SendRefused, match="other than the paired test account"):
+        await _through(client, stranger, guard, "POST", url, content=untold)
+    assert stranger.methods == ["GET"] and guard.used == 0 and guard.reserved == 1
+
+
+async def test_an_answer_to_something_that_is_no_event_never_leaves():
+    """Nobody to read: an untold answer names no one either."""
+    graph = _Looks((200, _organizer(PAIR)), write=(202, None))
+    guard = SendGuard(pair=PAIR, budget=1)
+    url = f"{GRAPH}/me/messages/m1/accept"
+    with pytest.raises(SendRefused, match="cannot be checked"):
+        await _through("async httpx", graph, guard, "POST", url, content=b'{"sendResponse": false}')
+    assert graph.seen == []
 
 
 @pytest.mark.parametrize("client", _CLIENTS)
