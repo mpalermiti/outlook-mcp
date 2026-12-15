@@ -24,7 +24,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from outlook_mcp.intents.schedule import zone_of
-from tests.intent_fakes import GRAPH, FakeGraph, error, kql_matches, page
+from tests.intent_fakes import GRAPH, FakeGraph, _paged, error, kql_matches, page
 from tests.intent_tidy_fakes import ACCOUNT, NOW, TidyMailbox
 
 PRIMARY = "AAMkCalPrimary"
@@ -602,9 +602,11 @@ class MeetingBox(OutlookComBox):
     meeting its organizer changes (the old list and the new), or the organizer of one that
     is answered with a response. An answer with a stale ``If-Match`` is refused, and a
     declined invitation leaves the calendar, as Outlook.com does both (live, 2026-12-15).
-    What Graph really sends is the live tests' to show."""
+    What Graph really sends is the live tests' to show. ``latest_first`` turns round the
+    order ``/instances`` gives a series' occurrences in: Graph's isn't documented."""
 
     told: list[frozenset[str]] = field(default_factory=list)
+    latest_first: bool = False
 
     def invitation(self, n: int, *, host: str = HOST, response: str = "none", **kwargs) -> dict:
         kwargs.setdefault("attendees", (ACCOUNT, "kim@example.org"))
@@ -671,9 +673,8 @@ class MeetingBox(OutlookComBox):
             and _parse(e["start"]["dateTime"]) <= end
             and _parse(e["end"]["dateTime"]) >= start
         ]
-        rows.sort(key=lambda e: e["start"]["dateTime"])
-        top = int(seen.params.get("$top") or 10)
-        return page([self._selected(e, seen) for e in rows[:top]])
+        rows.sort(key=lambda e: e["start"]["dateTime"], reverse=self.latest_first)
+        return _paged([self._selected(e, seen) for e in rows], seen, seen.path)
 
     def _patch_event(self, seen, match):
         row = self.events.get(match.group(1))

@@ -48,7 +48,7 @@ from outlook_mcp.intents.ids import IdFamily
 from outlook_mcp.intents.says import PROMPT_WIDTH, SAYS_MAX_LINES, display_width
 from outlook_mcp.intents.undo import plan_undo
 from outlook_mcp.permissions import CATEGORY_CALENDAR_WRITE, CATEGORY_MAIL_SEND
-from tests.intent_fakes import error, letter, page
+from tests.intent_fakes import error, letter
 from tests.intent_schedule_fakes import HOST, KIDS, SHARED, ManyBox, utc
 from tests.intent_tidy_fakes import ACCOUNT, NOW, ZONE
 
@@ -444,9 +444,8 @@ async def test_no_invitation_on_another_calendar_is_answered_by_its_id(box, plan
     env = await plan(box, plan_store, event_ids=ids_)
     assert left_out(env) == {event_id(n): "not_your_calendar" for n in (1, 10, 22)}
     assert [i["event"]["id"] for i in items(plan_store, env)] == [event_id(2)]
-    paths = [r.path for r in box.graph.operations]
-    assert paths.count("/me/calendars") == 1
-    assert not [path for path in paths if SHARED in path]
+    # The default calendar's own view answers: no calendar is listed, and no other read.
+    assert not [r.path for r in box.graph.operations if "/me/calendars" in r.path]
 
 
 async def test_when_a_calendar_can_t_be_read_nothing_is_planned(box, plan_store):
@@ -579,7 +578,6 @@ NEXT = {
     "weekly, for ten weeks": (120 - 70 * DAY, 14, "On Thu 3 Dec 2026"),
     # The one that began half an hour ago is not the next.
     "one under way": (-30, 3, "On Thu 10 Dec 2026"),
-    # More ahead than one page holds, and none of them in the next month.
     "from seven weeks on": (120 + 50 * DAY, 150, "On Fri 22 Jan 2027"),
     "seldom": (None, None, "On Thu 21 Jan 2027"),
 }
@@ -595,19 +593,48 @@ async def test_a_series_named_by_id_shows_its_next_occurrence(
         seldom(box, 10)
     else:
         box.series(10, host=HOST, first=first, count=count)
-    if backwards:
-
-        def reversed_(seen, match):
-            top, seen.params["$top"] = int(seen.params["$top"]), "1000"
-            rows = type(box)._instances(box, seen, match)["value"]
-            return page(rows[::-1][:top])
-
-        box.graph.on(r"/me/events/([^/]+)/instances", reversed_)
+    box.latest_first = backwards
     env = await plan(box, plan_store, event_ids=[event_id(10)])
     assert env["plan"]["says"][3] == f"{shown}, and later (America/Los_Angeles)"
     (item,) = items(plan_store, env)
     assert (item["event"]["id"], item["event"]["type"]) == (event_id(10), "seriesMaster")
     assert rows(env)[0]["start"] == item["next"]["utc"] > shapes.utc(NOW)
+
+
+def skipped_a_while(box) -> None:
+    """Daily since last week, its next six weeks deleted, and 250 days of it after that."""
+    master = box.series(10, host=HOST, first=120 - 7 * DAY, count=0)
+    for n in range(7 + 250):
+        day = n if n < 7 else n + 42
+        row = box.invitation(100 + n, kind="occurrence", start=120 + (day - 7) * DAY, host=HOST)
+        row["seriesMasterId"] = master["id"]
+
+
+@pytest.mark.parametrize("backwards", [False, True])
+async def test_the_next_occurrence_is_looked_for_on_every_page(box, plan_store, backwards):
+    """250 to come, three pages of them, and the next one may be on the last."""
+    skipped_a_while(box)
+    box.latest_first = backwards
+    env = await plan(box, plan_store, event_ids=[event_id(10)])
+    assert env["plan"]["says"][3] == "On Thu 14 Jan 2027, and later (America/Los_Angeles)"
+    # The series, one occurrence and the view that lists it, the sent table, the next
+    # month, and three pages of what comes after it.
+    assert env["graph_requests"] == 8
+
+
+async def test_a_series_whose_later_page_can_t_be_read_shows_no_date(box, plan_store):
+    """The earliest of the pages that were read could be the wrong day."""
+    skipped_a_while(box)
+    instances = type(box)._instances
+
+    def second_page_fails(seen, match):
+        if "$skiptoken" in seen.params:
+            return error(500, "InternalServerError")
+        return instances(box, seen, match)
+
+    box.graph.on(r"/me/events/([^/]+)/instances", second_page_fails)
+    env = await plan(box, plan_store, event_ids=[event_id(10)])
+    assert (env["outcome"], left_out(env)) == ("nothing_to_do", {event_id(10): "unreadable"})
 
 
 async def test_a_series_with_nothing_ahead_is_not_answered(box, plan_store):
@@ -1435,22 +1462,27 @@ async def test_planning_20_series_by_id_stays_under_its_ceiling(box, plan_store)
     assert env["graph_requests"] == 101 <= budget.CEILINGS[TOOL] - 7
 
 
-@pytest.mark.parametrize("others", [3, 4])
-async def test_many_named_from_other_calendars_fit_up_to_three_of_them(box, plan_store, others):
-    """Each is looked for on every other calendar of the user's own. Past the ceiling the
-    call says what to do, and nothing is planned."""
-    for n in range(others - 1):
+async def test_how_many_calendars_there_are_costs_nothing(box, plan_store):
+    """20 invitations on others of the user's own: a read and a view each, and no more."""
+    for n in range(9):
         box.calendars[f"AAMkCalMore{n}"] = {**box.calendars[KIDS], "id": f"AAMkCalMore{n}"}
     for n in range(1, 21):
         invite(box, n, cal=KIDS)
-    ids_ = [event_id(n) for n in range(1, 21)]
-    if others == 4:
-        with pytest.raises(ValueError, match="Name fewer at once"):
-            await plan(box, plan_store, event_ids=ids_)
-        return
-    env = await plan(box, plan_store, event_ids=ids_)
+    env = await plan(box, plan_store, event_ids=[event_id(n) for n in range(1, 21)])
     assert set(left_out(env).values()) == {"not_your_calendar"}
-    assert env["graph_requests"] <= budget.CEILINGS[TOOL] - 2  # two more pages of sent mail
+    assert env["graph_requests"] == 41
+    views = [r.in_batch for r in box.graph.operations if r.path == VIEW]
+    assert views == [True] * 20
+
+
+async def test_past_the_ceiling_nothing_is_planned_and_it_says_to_name_fewer(box, plan_store):
+    """20 series, and no reply in a batch confirms its ids: each read is made twice."""
+    box.graph.batch_preference_applied = False
+    for n in range(20):
+        seldom(box, 100 + 20 * n)
+    with pytest.raises(ValueError, match="Name fewer at once"):
+        await plan(box, plan_store, event_ids=[event_id(100 + 20 * n) for n in range(20)])
+    assert not plan_store._entries
 
 
 async def test_an_untold_plan_whose_invitation_is_now_yours_never_writes(box, plan_store):

@@ -8,7 +8,7 @@ the plan's ``says`` lines, and an act tool answers exactly those invitations
 **Which invitations.** Those named by ``event_ids``; or the unanswered ones of the next 30
 days from one address (``from``), or from everyone the person has written to
 (``all_known``). Only the primary calendar's, where invitations land: one named by its id
-is looked for there (``event_calendars``).
+is looked for there (``still_on``).
 
 **A stranger's is never answered,** whether or not the organizer would be told and
 whatever was answered before: an organizer counts as known only when Sent Items holds a
@@ -36,7 +36,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-from outlook_mcp.calendar_resolver import event_calendars
+from outlook_mcp.calendar_resolver import still_on
 from outlook_mcp.errors import GraphAPIError
 from outlook_mcp.intents import act, budget, change_meeting, many_events, plans, private, shapes
 from outlook_mcp.intents import schedule as events
@@ -67,8 +67,8 @@ ANSWERS = ("accept", "decline", "tentative")
 AHEAD = timedelta(days=30)  # the window catch_up's invites come from
 CLASH_SPAN = timedelta(days=31)
 # Where a series' next occurrence is looked for, from now or from its first date if that is
-# later. Every one in the first stretch fits one page, a series being at most daily. One
-# with none there is seldom enough for the rest to fit one too.
+# later. Every one in the first stretch fits one page, a series being at most daily. The
+# second takes more pages only for a daily or weekly one with none in the first.
 NEXT_IN = (timedelta(days=0), timedelta(days=31), timedelta(days=change_meeting.LATER_DAYS))
 Span = tuple[datetime, datetime]
 
@@ -176,9 +176,9 @@ def _barred(row: Mapping[str, Any]) -> str | None:
 async def _next_occurrences(
     graph: IntentGraph, series: list[Invite], tz: ZoneInfo, now: datetime
 ) -> dict[str, Span | None]:
-    """When each series next takes place after ``now``: the earliest occurrence Graph gives,
-    whatever order it gives them in. ``None`` for one with none ahead; one that couldn't be
-    read is left out."""
+    """When each series next takes place after ``now``: the earliest of every occurrence in
+    the stretch, whatever order Graph gives them in, so each page is read. ``None`` for one
+    with none ahead; one that couldn't be read whole is left out."""
     begins = {i.row["id"]: max(now, i.start) for i in series}
     found: dict[str, Span | None] = dict.fromkeys(begins)
     for since, until in zip(NEXT_IN, NEXT_IN[1:], strict=False):
@@ -193,13 +193,31 @@ async def _next_occurrences(
             reads.append((f"{change_meeting.event_path(ref)}/instances", query))
         replies = await graph.get_many(reads)
         for ref, reply in zip(wanted, replies, strict=True):
-            if isinstance(reply, GraphAPIError):
+            try:
+                rows = await _every_row(graph, reply)
+            except GraphAPIError:
                 del found[ref]
                 continue
-            rows = [r for r in reply.get("value") or [] if r.get("isCancelled") is not True]
-            ahead = [span for r in rows if (span := _span(r, tz)) and span[0] > now]
+            ahead = [
+                span
+                for r in rows
+                if r.get("isCancelled") is not True and (span := _span(r, tz)) and span[0] > now
+            ]
             found[ref] = min(ahead, default=None)
     return found
+
+
+async def _every_row(graph: IntentGraph, page: dict | GraphAPIError) -> list[dict]:
+    """The rows of ``page`` and of each page after it."""
+    rows: list[dict] = []
+    while True:
+        if isinstance(page, GraphAPIError):
+            raise page
+        rows += page.get("value") or []
+        link = page.get("@odata.nextLink")
+        if not link:
+            return rows
+        page = await graph.follow(link)
 
 
 async def _from_ids(
@@ -230,9 +248,9 @@ async def _from_ids(
         else:
             ahead.append(Invite(row, span))
     named: list[Invite] = []
-    places = await event_calendars(graph, [i.row for i in ahead])
-    for invite, (own, calendar) in zip(ahead, places, strict=True):
-        if own and calendar is None:
+    there = await still_on(graph, [(i.row, None) for i in ahead])
+    for invite, listed in zip(ahead, there, strict=True):
+        if listed:
             named.append(invite)
         else:  # another calendar of the user's own, or someone else's
             left.add(invite.row["id"], "not_your_calendar", invite.row, invite.start)

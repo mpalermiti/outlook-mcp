@@ -54,8 +54,7 @@ CEILINGS = {
     # table (3 pages) and five searches of older sent mail: 30. Invitations named by id are
     # looked for on the default calendar, a view each: 20 take 50 with the clash view. A
     # series named by its id is looked for by an occurrence, and then for its next one,
-    # twice at most: 5 reads each, 108 for 20 of them (§12.10), and 2 over. One that isn't
-    # on the default calendar costs a view of each other calendar of the user's own.
+    # twice at most: 5 reads each, 108 for 20 of them (§12.10), and 2 over.
     "outlook_answer_invites": 110,
     # clear_time reads two pages of the window's view, the sent table (3), five searches
     # for organizers and five for the people on the user's meetings: 15. A move answers no
