@@ -252,10 +252,11 @@ def is_meeting_message(row: dict) -> bool:
       A letter whose subject happens to start that way is dropped too, which can
       only make someone less known, never more.
 
-    Outlook.com types the copies of invitations, cancellations and answers it keeps in
-    Sent Items (P-SI1 a, live 2026-12-15), so the first two hold whatever the language. A
-    response with no type at all and a localized subject ("Zugesagt: …") would still be
-    read as a letter; none has been seen
+    Outlook.com types the copies of invitations, cancellations, accepts and tentative
+    answers it keeps in Sent Items (P-SI1 a, live 2026-12-15), so the first two hold
+    whatever the language; a decline's copy is still to be read (§14). A response with no
+    type at all and a localized subject ("Zugesagt: …") would still be read as a letter;
+    none has been seen
     (``test_p_si1_gate_a_localized_untyped_accept_does_not_make_a_stranger_known``).
     """
     if is_meeting_type(row):
