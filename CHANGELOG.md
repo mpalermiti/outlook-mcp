@@ -9,6 +9,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Added
 - `outlook_read_message` and `outlook_read_messages` return `internet_message_id`, the message's Message-ID header (`<abc@example.com>`), in every format, `concise` included (#315). It is the same in every mailbox the message reached, so it matches one message across accounts or against an exported `.eml`, and either tool's answer can be read back by it with `outlook_read_message`. Graph already sends it, so it costs no extra request. It is empty when the message has none. The sender writes this header, so it is cleaned of control characters as the subject is.
 
+### Fixed
+- `outlook_update_event` and `outlook_attach_to_event` now find out which calendar an event is really on. Since 1.31.3 both are meant to need `mail_send` when the event is on a calendar someone else owns. To tell, they asked Microsoft Graph for the event's calendar, and Outlook.com names your default calendar even when the event is on another one. The default calendar is yours, so under a policy that allows `calendar_write` and withholds `mail_send`, the check had nothing to refuse.
+  - They now look for the event in your calendars themselves, around its time. On one you own, the write goes ahead. On none of those, or when Graph won't say, it counts as someone else's and needs `mail_send`.
+  - What is proven: the wrong answer, on a personal account's own second calendar (2026-12-15). What Graph answers for an event on a calendar another person shared hasn't been measured. If it is the same, such a write went through without `mail_send`.
+  - The lookup still happens only under such a policy. It takes two reads for an event on your default calendar, where it took one, and two or more further reads for any other.
+  - Not affected: `outlook_create_event` with a `calendar`, which reads the owner from the list of your calendars.
+
 ### Added (preview)
 - `outlook_schedule` plans that invite people can now be carried out, by `outlook_carry_out_far_reaching`, as can one that changes an event with attendees and one for a calendar someone else owns (7b-2 step 3). They were shown for review only.
   - `people` takes up to 50 addresses. Each is checked against your Sent Items, as a draft's recipients are, and the summary names every one in full, marked "(first time)" or "(lookalike)", with what a lookalike looks like. A plan never says "and 2 more": one that can't name everybody in its 8 lines is refused when planned, and the refusal says what to do (invite fewer, add them in Outlook, or leave out the place, the note or `show_as`; for a change, make the change and add the people as two plans). A first-time address takes about a line, so the simplest invitation holds six of them; people you have written to share lines. Your own address and people already on the event are left out, and `understood.not_invited` says so.
@@ -32,6 +39,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed (preview)
 - `outlook_find` no longer says it searched every folder when it didn't. Microsoft Graph leaves Junk Email and Deleted Items out of a search over the whole mailbox (measured on a personal account, 2026-12-14), so "Searched mail in every folder. Complete: nothing matched" could be said of a message sitting in Junk. A search by words with no `folder` now says "Searched mail in every folder but Junk Email and Deleted Items (pass either as folder)". A search inside one folder, a listing without words and a lookup by Message-ID are worded as before.
+- `outlook_undo` has relied on the same wrong answer since 1.36.0, and is fixed the same way: an event on a calendar that isn't yours, or that can't be told to be, is left out with what to do by hand. The plan keeps the calendar it found, and the carry-out refuses if the event is no longer on it.
 
 ## [1.37.1] — 2026-12-14
 

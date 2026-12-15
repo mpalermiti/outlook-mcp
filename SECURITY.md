@@ -73,7 +73,8 @@ outlook-mcp is designed with security in mind:
   filtering (imported, or uploaded by another client) carries no trustworthy verdict.
 - **Shared calendars and To Do lists need `mail_send`.** Writing into a calendar or list
   someone else owns (events and event files, tasks, checklist text, task attachments) is shown
-  to its owner like an invitation, so it needs `mail_send` as well as the write category.
+  to its owner like an invitation, so it needs `mail_send` as well as the write category. An
+  event the server can't find on a calendar of your own counts as someone else's.
   `outlook_list_task_lists` shows `is_owner` and `is_shared`. Drafts stage mail that the user
   sends, so `mail_drafts` is not "safe": check the recipients, which draft results list in full.
 - **HTTP transport is opt-in, and never runs without a token.** With
