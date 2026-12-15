@@ -16,7 +16,7 @@ import pytest
 from kiota_abstractions.api_error import APIError
 
 from outlook_mcp.errors import PlanRefusedError
-from outlook_mcp.intents import act, change_meeting
+from outlook_mcp.intents import act, change_meeting, resolver
 from outlook_mcp.intents.budget import RequestBudget
 from outlook_mcp.intents.transport import IntentGraph
 from tests.live_guard import settings_from
@@ -128,6 +128,15 @@ async def events_titled(client, title: str, day: datetime, days: int = 1) -> lis
     async with IntentGraph(client.credential, RequestBudget(5)) as graph:
         body = await graph.get("/me/calendarView", window)
     return [row for row in body.get("value") or [] if row.get("subject") == title]
+
+
+async def responses_sent(client, marker: str) -> list[dict]:
+    """The account's Sent Items rows for its answers to ``marker``'s meetings, read with
+    the sent table's own query."""
+    async with IntentGraph(client.credential, RequestBudget(5)) as graph:
+        body = await graph.get(resolver.SENT_PATH, {**resolver._SENT_QUERY, "$top": 25})
+    rows = [r for r in body.get("value") or [] if marker in (r.get("subject") or "")]
+    return [r for r in rows if r["subject"] != f"{marker} letter"]
 
 
 async def purge_deleted(client, event_id: str) -> None:

@@ -19,6 +19,8 @@ minutes, most of it waiting. In this order, so a failure early on costs the fewe
   organizes: one plan declines the one and cancels the other. One decline and one
   cancellation reach the pair. The plan is looked over before it is carried out, and
   anything else in the window (the account's calendar is seeded) fails the test instead.
+- **The decline's copy in Sent Items** has a meeting type, as an accept's has (P-SI1 a,
+  GET only): read as a letter, it would make a declined organizer someone written to.
 
 What Graph did where either answer is fine is a warning ("live observation"). Nothing here
 prints an address. Everything carries ``LIVE_SEND_SUBJECT`` and is removed from both
@@ -27,6 +29,7 @@ mailboxes.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from datetime import timedelta
 
@@ -34,6 +37,7 @@ import pytest
 
 from outlook_mcp.auth import saved_username
 from outlook_mcp.intents import answer_invites, clear_time, ids, store
+from outlook_mcp.intents.people import is_meeting_type
 from outlook_mcp.tools.calendar_write import create_event, delete_event
 from tests import live_change_meeting as live
 from tests import live_many_events as many
@@ -183,6 +187,15 @@ async def test_invitations_are_answered_and_time_is_cleared(
         assert len(declined) == 1, f"{len(declined)} declines reached the pair, not 1"
         cancelled = live.received(pair_mailbox, marker, "meetingCancelled")
         assert len(cancelled) == 1, f"{len(cancelled)} cancellations reached the pair, not 1"
+        # The second meeting's answers left two copies: its accept's, and the decline's.
+        for _ in range(many.LETTER_TRIES):
+            copies = await live.responses_sent(client, second)
+            if len(copies) >= 2:
+                break
+            await asyncio.sleep(5)
+        assert len(copies) == 2, f"{len(copies)} copies of 2 answers in Sent Items"
+        # By its type alone: an English subject prefix would hide a localized one's gap.
+        assert all(is_meeting_type(row) for row in copies), "the decline's copy has no type"
         answers = many.pair_holds(pair_mailbox, marker)[2]
         assert answers == {first: "accepted", second: "declined"}, sorted(answers.values())
         # A declined invitation leaves the calendar: asked again, there is nothing to do.

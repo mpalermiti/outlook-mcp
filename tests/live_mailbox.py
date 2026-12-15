@@ -867,7 +867,8 @@ def cmd_accept(box: Mailbox, args) -> dict:
 
 def cmd_invite(box: Mailbox, args) -> dict:
     """Invite the other test account, and no one else, to one marked half-hour meeting
-    three weeks out, at ``--hour`` UTC, so a test can answer it (7b-2 step 3b)."""
+    three weeks out, at ``--hour`` UTC, so a test can answer it (7b-2 step 3b). With
+    ``--daily N``, to a series of N days from then on: one invitation all the same."""
     marker = _require_marker(args.marker)
     if not args.allow_send:
         raise Refused("invite sends an invitation; pass --allow-send once the test counted it")
@@ -876,6 +877,15 @@ def cmd_invite(box: Mailbox, args) -> dict:
     day = datetime.now(timezone.utc) + timedelta(days=21)
     start = day.replace(hour=args.hour, minute=0, second=0, microsecond=0)
     times = [t.strftime("%Y-%m-%dT%H:%M:%S") for t in (start, start + timedelta(minutes=30))]
+    series = {
+        "pattern": {"type": "daily", "interval": 1},
+        "range": {
+            "type": "numbered",
+            "startDate": times[0][:10],
+            "numberOfOccurrences": args.daily,
+            "recurrenceTimeZone": "UTC",
+        },
+    }
     box.http.post(
         "/me/events",
         json={
@@ -885,6 +895,7 @@ def cmd_invite(box: Mailbox, args) -> dict:
             "attendees": [{"emailAddress": {"address": box.other}, "type": "required"}],
             "allowNewTimeProposals": True,
             "responseRequested": True,
+            **({"recurrence": series} if args.daily > 1 else {}),
         },
     ).raise_for_status()
     return {"invited": True}
@@ -1246,6 +1257,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--wait", type=float, default=0)
     parser.add_argument("--comment", default="")
     parser.add_argument("--hour", type=int, choices=range(24), default=20, help="invite: UTC")
+    parser.add_argument(
+        "--daily", type=int, choices=range(1, 11), default=1, help="invite: how many days running"
+    )
     parser.add_argument("--allow-send", action="store_true")
     parser.add_argument("--max-writes", type=int, help="clean: the most writes this run makes")
     args = parser.parse_args(argv)

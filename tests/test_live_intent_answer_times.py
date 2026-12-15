@@ -1,20 +1,17 @@
-"""P-LAT1's response half: how long an answer takes, with ten invitations (contracts
-§12.10, §14). The send tier.
+"""P-LAT1's response half: how long an answer takes, over the ten days of one series
+(contracts §12.10, §14). The send tier.
 
-    scripts/live-tests.sh live_send --sends 10 -- tests/test_live_intent_answer_times.py
+    scripts/live-tests.sh live_send --sends 2 -- tests/test_live_intent_answer_times.py
 
-**The same command, on two days**, ten sends each time: an invitation can't be taken back
-without emailing a cancellation, and a run sends at most ten.
+Two sends, both the pair's: an invitation to a daily series of ten, and its cancellation,
+which takes every day back. Nothing is left on either calendar. About 10 minutes.
 
-- **The first run** (ten sends: the pair's invitations) answers all ten with one
-  ``outlook_answer_invites`` plan that tells no one, through ``outlook_carry_out``. It
-  times each answer and the whole run, and works out 20 from them. Then it waits as long
-  as a sent response is given to arrive: nothing reaches the pair. It leaves the ten
-  meetings on both calendars, three weeks out, so the runner's check lists them as left
-  over, and ``clean`` keeps them.
-- **The second run** (as many sends as meetings are left, ten at most) has the pair cancel
-  them, and removes everything from both mailboxes. Whatever the first run ended as, this
-  is the one that cleans up after it.
+- One ``outlook_answer_invites`` plan answers the ten occurrences, each named by its id, so
+  each is an answer of its own, and tells no one, through ``outlook_carry_out``.
+- It times each answer and the whole run, and works out 20 from them. **What it times is
+  ten occurrences of one series,** not ten separate invitations, which would cost twenty
+  sends over two days. Outlook may take longer, or shorter, over one series.
+- Then it waits as long as a sent response is given to arrive: nothing reaches the pair.
 
 **What it decides:** a plan holds 20 events (§5.9) as long as 20 answers and their reads
 take under 45 s with twice that to spare. If not, the last assertion fails, saying what 20
@@ -29,7 +26,6 @@ written to. The times are a warning ("live observation"). Nothing here prints an
 
 from __future__ import annotations
 
-import asyncio
 import os
 import statistics
 import time
@@ -38,6 +34,7 @@ import pytest
 
 from outlook_mcp.auth import saved_username
 from outlook_mcp.intents import answer_invites, ids, plans, store
+from outlook_mcp.intents.budget import RequestBudget
 from outlook_mcp.intents.transport import IntentGraph
 from tests import live_change_meeting as live
 from tests import live_many_events as many
@@ -54,11 +51,8 @@ pytestmark = [
     ),
 ]
 
-INVITATIONS = 10
-# The same titles every time, so the second run finds what the first one left.
-MARKER = f"{LIVE_SEND_SUBJECT} answer times"
-TITLES = [f"{MARKER} {n:02d}" for n in range(1, INVITATIONS + 1)]
-PAUSE = 20  # seconds between the pair's sends: Outlook.com locks an account that rushes
+SENDS = 2  # the pair's invitation, and its cancellation
+DAYS = 10
 AT_MOST = 45.0  # seconds for a whole run, with twice the time to spare (§5.9)
 
 
@@ -77,28 +71,22 @@ def me():
     return signed_in
 
 
-def _left_by_a_run(mailbox) -> list[str]:
-    """The titles of the ten the pair still has to cancel."""
-    meetings = mailbox.run("pair", "events", "--marker", MARKER)["events"]
-    return [m["subject"] for m in meetings if m["is_organizer"] and not m["is_cancelled"]]
-
-
-async def test_ten_invitations_are_answered_in_time_and_no_one_is_told(
+async def test_ten_occurrences_are_answered_in_time_and_no_one_is_told(
     client, send_config, me, sends, pair_mailbox, monkeypatch
 ):
-    """Ten sends: the invitations."""
-    if _left_by_a_run(pair_mailbox):
-        pytest.skip("An earlier run's meetings are still to be cancelled: the next test does it")
-    reason = sends.reserve(INVITATIONS)
+    """Two sends."""
+    reason = sends.reserve(SENDS)
     if reason:
         pytest.skip(reason)
     settings = settings_from(os.environ)
+    title = live.marker_for(LIVE_SEND_SUBJECT, "answer times")
     plan_store = store.PlanStore()
     config = send_config.model_copy(update={"timezone": "UTC"})
     took: list[float] = []  # each write, less the guard's look
     looks: list[float] = []
     write, look, judge = IntentGraph.write, sends.draft_lookup, sends.before
     looking = None
+    invited, series = False, None
 
     async def timed(self, *args, **kwargs):
         began, looked = time.monotonic(), sum(looks)
@@ -121,13 +109,16 @@ async def test_ten_invitations_are_answered_in_time_and_no_one_is_told(
         return judge(*args, **kwargs)
 
     try:
-        await many.make_known(client, me, MARKER, settings.pair)
-        for title in TITLES:
-            many.invite(pair_mailbox, sends, settings.account, title, 20)
-            await asyncio.sleep(PAUSE)
-        invited = [row["id"] for row in await many.invitations(client, TITLES)]
-        before = many.pair_holds(pair_mailbox, MARKER)
-        assert before[1:] == ([], dict.fromkeys(TITLES, "none")), "answered already"
+        await many.make_known(client, me, title, settings.pair)
+        invited = True
+        many.invite(pair_mailbox, sends, settings.account, title, 20, daily=DAYS)
+        days = [row["id"] for row in await many.occurrences(client, title, DAYS)]
+        async with IntentGraph(client.credential, RequestBudget(5)) as graph:
+            one = await graph.get(f"/me/events/{days[0]}", {"$select": "id,type,seriesMasterId"})
+        series = one["seriesMasterId"]
+        assert series, "the pair's invitation isn't to a series"
+        before = many.pair_holds(pair_mailbox, title)
+        assert before[1:] == ([], {title: "none"}), "answered already"
 
         async def planned() -> dict:
             took.clear()
@@ -135,7 +126,7 @@ async def test_ten_invitations_are_answered_in_time_and_no_one_is_told(
             return await answer_invites.plan_answers(
                 client,
                 answer="tentative",
-                event_ids=invited,
+                event_ids=days,
                 tell_organizer=False,
                 config=config,
                 signed_in=me,
@@ -147,7 +138,7 @@ async def test_ten_invitations_are_answered_in_time_and_no_one_is_told(
 
         def all_ten(env: dict) -> None:
             nonlocal began
-            assert sorted(many.planned_events(env, "invites")) == TITLES
+            assert many.planned_events(env, "invites") == [title] * DAYS
             assert env["plan"]["route"] == "mailbox"
             began = time.monotonic()
 
@@ -156,43 +147,25 @@ async def test_ten_invitations_are_answered_in_time_and_no_one_is_told(
         monkeypatch.setattr(sends, "before", look_ends)
         await many.carried((client, config, me, plan_store), planned, all_ten, sends)
         whole = time.monotonic() - began - sum(looks)
-        assert len(looks) == INVITATIONS, f"the guard looked {len(looks)} times"
-        assert len(took) == INVITATIONS, f"{len(took)} writes for {INVITATIONS} answers"
+        assert len(looks) == DAYS, f"the guard looked {len(looks)} times"
+        assert len(took) == DAYS, f"{len(took)} writes for {DAYS} answers"
         # Everything but the first read grows with the events, so this counts it twice.
-        twenty = whole * plans.CALENDAR_MAX_EVENTS / INVITATIONS
+        twenty = whole * plans.CALENDAR_MAX_EVENTS / DAYS
         live.observe(
-            f"P-LAT1, {INVITATIONS} answers in {whole:.1f} s; each write, median "
+            f"P-LAT1, {DAYS} occurrences answered in {whole:.1f} s; each write, median "
             f"{statistics.median(took):.2f} s and slowest {max(took):.2f} s; "
             f"{plans.CALENDAR_MAX_EVENTS} would take {twenty:.1f} s"
         )
-        many.nothing_came(pair_mailbox, MARKER, before)
-        assert sends.reserved == 0 and sends.used == INVITATIONS, "the guard counted a response"
+        many.nothing_came(pair_mailbox, title, before)
+        assert sends.used == 1, "the guard counted a response"
         assert twenty * 2 < AT_MOST, f"20 answers would take {twenty:.1f} s: lower the cap"
     finally:
-        pair_mailbox.run("main", "purge", "--marker", f"{MARKER} letter", "--folder", "sentitems")
-        live.observe("the ten meetings stay until this file is run again, on another day")
-
-
-async def test_the_meetings_an_earlier_run_left_are_cancelled(client, sends, pair_mailbox):
-    """As many sends as there are meetings left: the pair's cancellations."""
-    waiting = _left_by_a_run(pair_mailbox)
-    if not waiting:
-        pytest.skip("No meetings are left to cancel")
-    reason = sends.reserve(len(waiting))
-    if reason:
-        pytest.skip(reason)
-    settings = settings_from(os.environ)
-    answered = await many.ids_of(client, TITLES, days=22)  # they are 21 days out at first
-    try:
-        for title in waiting:
+        if invited:
             many.call_off(pair_mailbox, sends, settings.account, title)
-            await asyncio.sleep(PAUSE)
-        assert _left_by_a_run(pair_mailbox) == []
-    finally:
-        pair_mailbox.run("main", "remove-events", "--marker", MARKER, "--wait", "180")
-        for event_id in answered:
-            await live.purge_deleted(client, event_id)
-        pair_mailbox.run("pair", "purge", "--marker", MARKER, *live.EVERYWHERE)
-        pair_mailbox.run(
-            "main", "purge", "--marker", MARKER, *live.EVERYWHERE, "--folder", "drafts"
-        )
+        pair_mailbox.run("main", "remove-events", "--marker", title, "--wait", "180")
+        if series is not None:
+            await live.purge_deleted(client, series)
+        pair_mailbox.run("pair", "purge", "--marker", title, *live.EVERYWHERE)
+        pair_mailbox.run("main", "purge", "--marker", title, *live.EVERYWHERE, "--folder", "drafts")
+    left = await live.events_titled(client, title, live.slot(0), days=DAYS)
+    assert not left, f"{len(left)} of the series' days are still on the calendar"

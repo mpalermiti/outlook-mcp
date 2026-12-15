@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pytest
 
@@ -55,10 +55,12 @@ async def make_known(client, me: str, marker: str, address: str) -> None:
     pytest.fail("a letter put in Sent Items never made the pair someone written to")
 
 
-def invite(mailbox, sends, account: str, marker: str, hour: int) -> None:
-    """One invitation from the pair to the main account, counted first."""
+def invite(mailbox, sends, account: str, marker: str, hour: int, daily: int = 1) -> None:
+    """One invitation from the pair to the main account, counted first: to one meeting, or
+    to a series of ``daily`` days."""
     sends.authorize("the pair's invitation", [account], to=account)
-    mailbox.run("pair", "invite", "--marker", marker, "--hour", str(hour), "--allow-send")
+    asked = ("--marker", marker, "--hour", str(hour), "--daily", str(daily), "--allow-send")
+    mailbox.run("pair", "invite", *asked)
 
 
 def call_off(mailbox, sends, account: str, marker: str) -> None:
@@ -146,19 +148,16 @@ def planned_events(env: dict, section: str) -> list[str]:
     return [item["others_wrote"]["subject"] for item in listed["items"]]
 
 
-async def ids_of(client, titles: list[str], days: int) -> list[str]:
-    """The events with those titles on the account's calendar, over the next ``days``."""
-    found = []
-    for day in range(days):
-        start = live.slot(0, days=day)
-        window = {
-            "startDateTime": f"{live.typed(start)}:00Z",
-            "endDateTime": f"{live.typed(start + timedelta(days=1))}:00Z",
-            "$select": "id,subject",
-            "$orderby": "start/dateTime",
-            "$top": 100,
-        }
-        async with IntentGraph(client.credential, RequestBudget(5)) as graph:
-            rows = (await graph.get("/me/calendarView", window)).get("value") or []
-        found += [row["id"] for row in rows if row.get("subject") in titles]
-    return found
+async def occurrences(client, title: str, count: int) -> list[dict]:
+    """The days of the pair's series, oldest first, once every one is on the calendar."""
+    found: list[dict] = []
+    for _ in range(int(live.DELIVERY_WAIT) // 10):
+        found = await live.events_titled(client, title, live.slot(0), days=count)
+        if len(found) == count:
+            assert all(row["isOrganizer"] is False for row in found), "not the pair's"
+            return found
+        await asyncio.sleep(10)
+    pytest.fail(
+        f"{len(found)} of the series' {count} days are on the account's calendar. If none is, "
+        "the invitation went to Junk Email: mark the pair's mail as not junk, then run again."
+    )

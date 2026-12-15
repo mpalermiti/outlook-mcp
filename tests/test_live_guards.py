@@ -1456,8 +1456,8 @@ def _pairs_event(*people, **change) -> dict:
     return {**mine, **_organizer(PAIR), "attendees": _who(*people), **change}
 
 
-def _asked(marker=_MARKER, allow_send=True, hour=20) -> SimpleNamespace:
-    return SimpleNamespace(marker=marker, allow_send=allow_send, hour=hour)
+def _asked(marker=_MARKER, allow_send=True, hour=20, daily=1) -> SimpleNamespace:
+    return SimpleNamespace(marker=marker, allow_send=allow_send, hour=hour, daily=daily)
 
 
 def test_the_pairs_messages_are_counted_marked_or_not():
@@ -1487,6 +1487,19 @@ def test_the_pair_invites_at_the_hour_asked():
     (body,) = graph.bodies
     assert body["start"]["dateTime"][11:] == "18:00:00"
     assert body["end"]["dateTime"][11:] == "18:30:00"
+    assert "recurrence" not in body
+
+
+def test_the_pair_invites_to_a_daily_series_with_one_invitation():
+    """Ten meetings to answer for one send, and one cancellation takes them all back."""
+    graph = _PairCalendar()
+    live_mailbox.cmd_invite(_pair_box(graph), _asked(daily=10))
+    (body,) = graph.bodies
+    assert [a["emailAddress"]["address"] for a in body["attendees"]] == [MAIN]
+    assert body["recurrence"]["pattern"] == {"type": "daily", "interval": 1}
+    ends = body["recurrence"]["range"]
+    assert (ends["type"], ends["numberOfOccurrences"]) == ("numbered", 10)
+    assert ends["startDate"] == body["start"]["dateTime"][:10]
 
 
 @pytest.mark.parametrize(

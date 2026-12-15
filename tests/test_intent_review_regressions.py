@@ -529,7 +529,8 @@ async def test_s1b_the_name_on_an_old_letter_does_count(fake):
 @pytest.mark.xfail(
     strict=True,
     reason="P-SI1: an accept with no type annotation, no meetingMessageType and a localized "
-    "subject would be read as a letter. Outlook.com types every one seen (live, 2026-12-15)",
+    "subject would be read as a letter. Outlook.com types every one seen (live, 2026-12-15); "
+    "a decline's copy is still to be read",
 )
 async def test_p_si1_gate_a_localized_untyped_accept_does_not_make_a_stranger_known(fake):
     """V9. Fails on purpose: the limit that is left. `strict` makes the run fail if it
