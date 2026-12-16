@@ -360,12 +360,16 @@ async def _from_view(
 async def _with_their_series(graph: IntentGraph, invites: list[Invite], most: int) -> list[Invite]:
     """The invitations, each occurrence named by its id with whether anyone has answered its
     series. One request, the last of the call and with what requests are left (``most``): a
-    series that can't be read never costs the plan, and the summary says it "may" change."""
+    series that can't be read never costs the plan, and the summary says it "may" change.
+    Nor does it cost time: a 429 or a 503 is taken as it comes, not waited out."""
     due = [i.row for i in invites if i.series_response is None]
+    waits, graph.wait_when_throttled = graph.wait_when_throttled, False
     try:
         found = await rest_of_series.read(graph.get_many, due, most)
     except (GraphAPIError, httpx.HTTPError):
         found = {}
+    finally:
+        graph.wait_when_throttled = waits
     return [
         replace(i, series_response=found.get(i.row.get("seriesMasterId"), rest_of_series.UNREAD))
         if i.series_response is None
@@ -637,7 +641,8 @@ def _item(invite: Invite, asked: Asked, tell: bool, zone: str, account: str) -> 
         item["next"] = shapes.when_at(invite.start, zone)
         item["last_day"] = _last_day(invite.row, zone)
     if rest_of_series.reaches(asked.answer, event["type"]):
-        item[rest_of_series.KEY] = invite.series_response
+        # None for an occurrence from the view that doesn't name its series.
+        item[rest_of_series.KEY] = invite.series_response or rest_of_series.UNREAD
     return item
 
 

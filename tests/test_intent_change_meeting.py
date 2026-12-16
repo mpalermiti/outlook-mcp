@@ -61,7 +61,8 @@ def no_wait(monkeypatch):
         return None
 
     # Its wait is a default argument, bound when the module loads.
-    monkeypatch.setitem(throttle.send_with_retry.__kwdefaults__, "sleep", at_once)
+    for retry in (throttle.send_with_retry, throttle.retry_throttled_subrequests):
+        monkeypatch.setitem(retry.__kwdefaults__, "sleep", at_once)
 
 
 @pytest.fixture
@@ -1168,6 +1169,13 @@ async def test_a_series_it_cannot_read_may_change(box, plan_store, reply):
     env = await plan(box, plan_store, "accept", OCC)
     assert rest_lines(env) == [MAYBE]
     assert the_item(env)["series_response"] == "unread"
+
+
+async def test_an_occurrence_whose_series_is_not_named_may_change_one(box, plan_store):
+    make(box, "invited_series")
+    box.events[OCC]["seriesMasterId"] = None
+    env = await plan(box, plan_store, "accept", OCC)
+    assert rest_lines(env) == [MAYBE] and master_reads(box) == []
 
 
 async def test_the_series_id_is_never_taken_for_one_occurrence(box, plan_store):
@@ -2286,12 +2294,14 @@ async def test_a_change_of_people_alone_leaves_nothing_to_put_back(box, plan_sto
 
 async def test_a_proposal_for_one_day_that_needs_a_ninth_line_is_refused(box, plan_store):
     """Every line it could have: the two times, their zone, what happens to the rest, a note
-    and an overlap. Nothing is dropped unsaid; without the note it is a plan."""
+    and an overlap. Nothing is dropped unsaid: the refusal says to leave out the note, and
+    without it, it is a plan."""
     make(box, "invited_series")
     box.event(60, start=24 * 60 + 8 * 60 + 30)
     config = Config(timezone=LONG_ZONE)
-    with pytest.raises(ValueError, match="Change fewer things at once"):
+    with pytest.raises(ValueError, match="Leave out the note") as refused:
         await plan(box, plan_store, "propose_time", OCC, config=config, note="Hi", **FAR_APART)
+    assert "title" not in str(refused.value) and "people" not in str(refused.value)
     assert len(plan_store._entries) == 0 and writes(box) == []
     env = await plan(box, plan_store, "propose_time", OCC, config=config, **FAR_APART)
     assert len(env["plan"]["says"]) == SAYS_MAX_LINES

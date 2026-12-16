@@ -193,6 +193,8 @@ CHANGE_LESS = (
     f"{_TOO_MANY_LINES}. Change fewer things at once: the time, title and place in one plan, "
     "the people in another. If the people alone are too many, change fewer at once."
 )
+# A proposal reaches a ninth line only with a note, for one day of an unanswered series.
+NOTE_LESS = f"{_TOO_MANY_LINES}. Leave out the note: the proposal fits without it."
 CANT_NAME = (
     "This plan can't name everyone it would add, remove or answer ({reason}), so nothing was "
     "planned. Do it in Outlook."
@@ -708,7 +710,7 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
     if not item["event"]["organizer"]["known"]:
         lines.append("You haven't written to this organizer")
     if len(lines) > SAYS_MAX_LINES:
-        raise ValueError(CHANGE_LESS)
+        raise ValueError(NOTE_LESS if item["action"] == "propose_time" else CHANGE_LESS)
     return lines
 
 

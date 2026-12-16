@@ -72,7 +72,8 @@ def no_wait(monkeypatch):
         return None
 
     # Its wait is a default argument, bound when the module loads.
-    monkeypatch.setitem(throttle.send_with_retry.__kwdefaults__, "sleep", at_once)
+    for retry in (throttle.send_with_retry, throttle.retry_throttled_subrequests):
+        monkeypatch.setitem(retry.__kwdefaults__, "sleep", at_once)
 
 
 @pytest.fixture
@@ -687,6 +688,53 @@ async def test_a_batch_of_series_that_fails_whole_still_makes_the_plan(box, plan
     box.graph.on(r"/me/events/([^/]+)", down)
     env = await plan(box, plan_store, "accept", event_ids=[event_id(11), event_id(21)])
     assert rest_lines(env) == ["Outlook may mark the rest of 2 series tentative"]
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("n", [1, 3])
+async def test_a_busy_graph_never_holds_the_plan_up_for_that_line(
+    box, plan_store, monkeypatch, n, status
+):
+    """How a series reads is asked for once, and not waited for: the line says "may". A read
+    the plan needs is still waited for and made again."""
+    for series in range(1, n + 1):
+        box.series(series * 10, host=HOST, first=series * 60)
+    waited, refused = [], []
+    read = type(box)._get_event
+
+    async def wait(seconds):
+        waited.append(seconds)
+
+    def busy(seen, match):
+        if seen.params["$select"] == "responseStatus":
+            return error(status, "Busy")
+        if match.group(1) == event_id(11) and not refused:
+            refused.append(seen)
+            return error(status, "Busy")
+        return read(box, seen, match)
+
+    for retry in (throttle.send_with_retry, throttle.retry_throttled_subrequests):
+        monkeypatch.setitem(retry.__kwdefaults__, "sleep", wait)
+    box.graph.on(r"/me/events/([^/]+)", busy)
+    wanted = [event_id(series * 10 + 1) for series in range(1, n + 1)]
+    env = await plan(box, plan_store, "tentative", event_ids=wanted)
+    rest = "the series" if n == 1 else f"{n} series"
+    assert rest_lines(env) == [f"Outlook may mark the rest of {rest} tentative"]
+    assert len(items(plan_store, env)) == n and len(master_reads(box)) == n
+    assert len(waited) == 1  # for the event's own read, and for nothing since
+
+
+async def test_an_occurrence_whose_series_is_not_named_may_change_one(box, plan_store):
+    """Graph should always name it. When it doesn't, its series is one that wasn't read: the
+    plan is still made, whichever way the occurrence was found."""
+    box.series(10, host=HOST)
+    box.events[event_id(12)]["seriesMasterId"] = None
+    env = await plan(box, plan_store, "accept", all_known=True)
+    assert rest_lines(env) == [MAYBE]
+    read = {i["event"]["id"]: i.get("series_response") for i in items(plan_store, env)}
+    assert read == {event_id(10): None, event_id(12): "unread"}
+    env = await plan(box, plan_store, "accept", event_ids=[event_id(12)])
+    assert rest_lines(env) == [MAYBE]
 
 
 async def test_a_series_answered_by_hand_since_changes_nothing_approved(box, plan_store):

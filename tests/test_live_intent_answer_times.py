@@ -15,6 +15,9 @@ which takes every day back. Nothing is left on either calendar. About 10 minutes
   ten occurrences of one series,** not ten separate invitations, which would cost twenty
   sends over two days. Outlook may take longer, or shorter, over one series.
 - Then it waits as long as a sent response is given to arrive: nothing reaches the pair.
+- Last, it reads the ten days' ``type`` and says how many are an ``exception`` and how many
+  still an ``occurrence``: whether a day with an answer of its own can be told by it
+  (contracts §12.10, what can't be told apart).
 
 **What it decides:** a plan holds 20 events (§5.9) as long as 20 answers and their reads
 take under 45 s with twice that to spare. If not, the last assertion fails, saying what 20
@@ -167,6 +170,14 @@ async def test_ten_occurrences_are_answered_in_time_and_no_one_is_told(
         )
         many.nothing_came(pair_mailbox, title, before)
         assert sends.used == 1, "the guard counted a response"
+        # Ten reads, after everything timed or counted.
+        async with IntentGraph(client.credential, RequestBudget(DAYS)) as graph:
+            query = {"$select": "type"}
+            kinds = [(await graph.get(f"/me/events/{day}", query)).get("type") for day in days]
+        live.observe(
+            f"{DAYS} days answered tentative, one by one: {kinds.count('exception')} read as "
+            f"exception and {kinds.count('occurrence')} as occurrence"
+        )
         assert twenty * 2 < AT_MOST, f"20 answers would take {twenty:.1f} s: lower the cap"
     finally:
         if invited:

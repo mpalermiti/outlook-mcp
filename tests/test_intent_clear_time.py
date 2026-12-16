@@ -71,7 +71,8 @@ def no_wait(monkeypatch):
     async def at_once(seconds):
         return None
 
-    monkeypatch.setitem(throttle.send_with_retry.__kwdefaults__, "sleep", at_once)
+    for retry in (throttle.send_with_retry, throttle.retry_throttled_subrequests):
+        monkeypatch.setitem(retry.__kwdefaults__, "sleep", at_once)
 
 
 @pytest.fixture
@@ -302,6 +303,14 @@ async def test_two_days_of_a_series_are_each_answered(box, plan_store):
     done = await carry(box, plan_store, env)
     assert statuses(done) == [("done", None)] * 2
     assert box.told == [frozenset({HOST})] * 2
+
+
+async def test_an_occurrence_whose_series_is_not_named_may_change_one(box, plan_store):
+    asked(box, 10)
+    box.events[eid(11)]["seriesMasterId"] = None
+    env = await plan(box, plan_store, "tentative")
+    assert rest_lines(env) == ["Outlook may mark the rest of the series tentative"]
+    assert master_reads(box) == []
 
 
 NO_REST = {

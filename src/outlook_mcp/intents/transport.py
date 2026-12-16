@@ -131,7 +131,8 @@ class IntentGraph:
         self.budget = budget
         # False for `outlook_send` (review of #311, S1): a throttled request comes back as
         # its 429 at once, never waited out or sent again, so nothing in the call sleeps
-        # on a Retry-After and the draft is never sent after a wait no read covered.
+        # on a Retry-After and the draft is never sent after a wait no read covered. Also
+        # for answer_invites' last read, whose answer is worth no wait.
         self.wait_when_throttled = wait_when_throttled
         # The process-wide family and limiter unless given, looked up per call.
         self.id_family = id_family or _ids.ID_FAMILY
