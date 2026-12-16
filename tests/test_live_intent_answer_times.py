@@ -8,6 +8,9 @@ which takes every day back. Nothing is left on either calendar. About 10 minutes
 
 - One ``outlook_answer_invites`` plan answers the ten occurrences, each named by its id, so
   each is an answer of its own, and tells no one, through ``outlook_carry_out``.
+- Nobody has answered the series, so Outlook turns the other nine tentative after the first
+  answer (2026-12-16, §14). The plan says so before it is approved, and each day still gets
+  its own answer: ten writes, ten ``done``.
 - It times each answer and the whole run, and works out 20 from them. **What it times is
   ten occurrences of one series,** not ten separate invitations, which would cost twenty
   sends over two days. Outlook may take longer, or shorter, over one series.
@@ -53,6 +56,7 @@ pytestmark = [
 
 SENDS = 2  # the pair's invitation, and its cancellation
 DAYS = 10
+REST = "Outlook marks the rest of the series tentative"
 AT_MOST = 45.0  # seconds for a whole run, with twice the time to spare (§5.9)
 
 
@@ -142,12 +146,15 @@ async def test_ten_occurrences_are_answered_in_time_and_no_one_is_told(
             nonlocal began
             assert many.planned_events(env, "invites") == [title] * DAYS
             assert env["plan"]["route"] == "mailbox"
+            assert REST in env["plan"]["says"], "it doesn't say what happens to the rest"
             began = time.monotonic()
 
         monkeypatch.setattr(IntentGraph, "write", timed)
         monkeypatch.setattr(sends, "draft_lookup", look_begins)
         monkeypatch.setattr(sends, "before", look_ends)
-        await many.carried((client, config, me, plan_store), planned, all_ten, sends)
+        # Every item ends ``done``, none ``already_so``: ``carried`` holds them to it.
+        _, result = await many.carried((client, config, me, plan_store), planned, all_ten, sends)
+        assert len(result["items"]) == DAYS
         whole = time.monotonic() - began - sum(looks)
         assert len(looks) == DAYS, f"the guard looked {len(looks)} times"
         assert len(took) == DAYS, f"{len(took)} writes for {DAYS} answers"

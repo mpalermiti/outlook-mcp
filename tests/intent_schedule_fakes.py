@@ -602,6 +602,8 @@ class MeetingBox(OutlookComBox):
     meeting its organizer changes (the old list and the new), or the organizer of one that
     is answered with a response. An answer with a stale ``If-Match`` is refused, and a
     declined invitation leaves the calendar, as Outlook.com does both (live, 2026-12-15).
+    One occurrence accepted or marked tentative turns the rest of a series nobody has
+    answered tentative; one declined changes no other (live, 2026-12-16; ``_spread``).
     What Graph really sends is the live tests' to show. ``latest_first`` turns round the
     order ``/instances`` gives a series' occurrences in: Graph's isn't documented."""
 
@@ -736,7 +738,26 @@ class MeetingBox(OutlookComBox):
             return self._answer(seen, (202, None))
         row["responseStatus"] = {"response": _ANSWERS[match.group(2)], "time": utc(0)}
         row["@odata.etag"] = self.etag()
+        self._spread(row)
         return self._answer(seen, (202, None))
+
+    def _spread(self, row: dict) -> None:
+        """What accepting one occurrence, or answering it tentative, does in a series nobody
+        has answered: that one becomes an exception, and the series itself and every other
+        occurrence read as tentative, though the organizer is told of none of them. In a
+        series answered already nothing else changes here: that isn't measured."""
+        master = self.events.get(row["seriesMasterId"] or "")
+        if master is None:
+            return
+        accepted = row["responseStatus"]["response"] == "accepted"
+        row["type"], row["showAs"] = "exception", "busy" if accepted else "tentative"
+        if master["responseStatus"]["response"] not in ("none", "notResponded"):
+            return
+        for other in self.events.values():
+            if other is master or (other["seriesMasterId"] == master["id"] and other is not row):
+                other["responseStatus"] = {"response": "tentativelyAccepted", "time": utc(0)}
+                other["showAs"] = "tentative"
+                other["@odata.etag"] = self.etag()
 
 
 # ── Many events at once (§12.10, §12.11) ──────────────────────────────────

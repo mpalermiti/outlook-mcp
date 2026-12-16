@@ -1088,6 +1088,88 @@ async def test_series_scope_finds_the_master_from_an_occurrence(box, plan_store)
     assert the_item(env)["event"]["id"] == ONE and the_item(env)["scope"] == "series"
 
 
+REST = "Outlook marks the rest of the series tentative"
+MAYBE = "Outlook may mark the rest of the series tentative"
+ONE_DAY = {
+    "accept": "Can't be undone: accept, telling the organizer",
+    "tentative": "Can't be undone: answer tentative, telling the organizer",
+    "propose_time": "Can't be undone: answer tentative and propose a new time",
+}
+
+
+def rest_lines(env) -> list[str]:
+    return [line for line in env["plan"]["says"] if line.startswith("Outlook ")]
+
+
+def master_reads(box) -> list:
+    """The reads of the series for its answer alone."""
+    return [r for r in box.graph.operations if r.params.get("$select") == "responseStatus"]
+
+
+@pytest.mark.parametrize("do", ONE_DAY)
+async def test_answering_one_occurrence_says_what_outlook_does_to_the_rest(box, plan_store, do):
+    """In a series nobody has answered: said before the note, and it is what happens."""
+    make(box, "invited_series")
+    env = await plan(box, plan_store, do, OCC, note="Hi", **(MOVE if do == "propose_time" else {}))
+    says = env["plan"]["says"]
+    assert says[:2] == [ONE_DAY[do], "One occurrence of «Dinner»"]
+    assert says[-3:] == [f"Organizer: {HOST}", REST, "Note: «Hi»"]
+    (read,) = master_reads(box)
+    assert read.path == EVENT and read.in_batch  # with the first page of sent mail
+    await carry(box, plan_store, env)
+    others = [r for ref, r in box.events.items() if ref != OCC]
+    assert {r["responseStatus"]["response"] for r in others} == {"tentativelyAccepted"}
+
+
+NO_REST = {
+    "declined": ("decline", "notResponded", {"meeting": OCC}, 0),
+    "the whole series": ("accept", "notResponded", {"meeting": OCC, "scope": "series"}, 0),
+    "answered": ("accept", "tentativelyAccepted", {"meeting": OCC}, 1),
+}
+
+
+@pytest.mark.parametrize(("do", "response", "call", "read"), NO_REST.values(), ids=NO_REST)
+async def test_nothing_is_said_of_the_rest_when_nothing_happens_to_it(
+    box, plan_store, do, response, call, read
+):
+    box.series(1, subject="Dinner", host=HOST, response=response)
+    env = await plan(box, plan_store, do, **call)
+    assert env["outcome"] == "planned" and rest_lines(env) == []
+    assert len(master_reads(box)) == read
+
+
+async def test_an_answer_that_changes_nothing_reads_no_series(box, plan_store):
+    """One event; a proposal the organizer turned off, which declines; and an occurrence
+    answered that way already."""
+    make(box, "invited")
+    await plan(box, plan_store, "accept")
+    box.events.clear()
+    make(box, "invited_series")
+    box.events[OCC]["allowNewTimeProposals"] = False
+    env = await plan(box, plan_store, "propose_time", OCC, note="Friday?", **MOVE)
+    assert the_item(env)["action"] == "decline" and rest_lines(env) == []
+    box.events[OCC]["responseStatus"] = {"response": "accepted"}
+    assert (await plan(box, plan_store, "accept", OCC))["outcome"] == "nothing_to_do"
+    assert master_reads(box) == []
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [error(503, "ServiceUnavailable"), {"id": ONE}, {"responseStatus": {"response": "someday"}}],
+    ids=["not read", "no answer in it", "no answer it knows"],
+)
+async def test_a_series_it_cannot_read_may_change(box, plan_store, reply):
+    make(box, "invited_series")
+    read = type(box)._get_event
+    box.graph.on(
+        r"/me/events/([^/]+)",
+        lambda seen, match: reply if match.group(1) == ONE else read(box, seen, match),
+    )
+    env = await plan(box, plan_store, "accept", OCC)
+    assert rest_lines(env) == [MAYBE]
+    assert the_item(env)["series_response"] == "unread"
+
+
 async def test_the_series_id_is_never_taken_for_one_occurrence(box, plan_store):
     """Its id with the default scope would change every occurrence unsaid."""
     make(box, "series")
@@ -1492,6 +1574,8 @@ WORST = {
     "answer": ("invited_series", {"do": "accept", "scope": "series", "note": "n" * 300}),
     "untold": ("invited_series", {"do": "decline", "scope": "series", "tell_organizer": False}),
     "propose": ("invited", {"do": "propose_time", **FAR_APART, "note": "n" * 300}),
+    "answer one day": ("invited_series", {"do": "accept", "meeting": OCC, "note": "n" * 300}),
+    "propose for one day": ("invited_series", {"do": "propose_time", "meeting": OCC, **FAR_APART}),
     "cancel": ("series", {"do": "cancel", "scope": "series", "note": "n" * 300}),
     "skip": ("series", {"do": "skip", "meeting": OCC, "note": "n" * 300}),
     "end_series": ("series", {"do": "end_series", "end_after": "2026-12-11"}),
@@ -1505,12 +1589,13 @@ async def test_the_worst_case_of_every_other_action_fits(box, plan_store, case):
     make(box, kind)
     for row in box.events.values():
         row["subject"] = "S" * 200
-    box.event(60, start=24 * 60 + 13 * 60 + 30)
+    box.event(60, start=24 * 60 + 8 * 60 + 30)
     env = await plan(box, plan_store, config=Config(timezone=LONG_ZONE), **call)
     says = env["plan"]["says"]
     assert env["outcome"] == "planned" and len(says) <= SAYS_MAX_LINES
     assert max(map(display_width, says)) <= PROMPT_WIDTH
     assert f"Times in {LONG_ZONE}" in says and "(200 characters) «SSS" in says[1]
+    assert (says[-1] == "Overlaps 1 other event") is (call["do"] == "propose_time")
     if "note" in call:
         assert any(line.startswith("Note (300 characters): «nnn") for line in says)
 
@@ -2199,6 +2284,20 @@ async def test_a_change_of_people_alone_leaves_nothing_to_put_back(box, plan_sto
     assert receipts.expand(receipts.validate_receipt(done["receipt"], account=ACCOUNT)) == []
 
 
+async def test_a_proposal_for_one_day_that_needs_a_ninth_line_is_refused(box, plan_store):
+    """Every line it could have: the two times, their zone, what happens to the rest, a note
+    and an overlap. Nothing is dropped unsaid; without the note it is a plan."""
+    make(box, "invited_series")
+    box.event(60, start=24 * 60 + 8 * 60 + 30)
+    config = Config(timezone=LONG_ZONE)
+    with pytest.raises(ValueError, match="Change fewer things at once"):
+        await plan(box, plan_store, "propose_time", OCC, config=config, note="Hi", **FAR_APART)
+    assert len(plan_store._entries) == 0 and writes(box) == []
+    env = await plan(box, plan_store, "propose_time", OCC, config=config, **FAR_APART)
+    assert len(env["plan"]["says"]) == SAYS_MAX_LINES
+    assert env["plan"]["says"][-2:] == [REST, "Overlaps 1 other event"]
+
+
 # ── The stored plan's own check ───────────────────────────────────────────
 
 
@@ -2299,6 +2398,35 @@ TAMPERS = {
 }
 
 
+@pytest.mark.parametrize(
+    ("do", "meeting", "tamper"),
+    [
+        ("accept", OCC, lambda i: i.pop("series_response")),
+        ("accept", ONE, lambda i: i.update(series_response="unanswered")),
+        ("decline", OCC, lambda i: i.update(series_response="unanswered")),
+    ],
+    ids=["not said", "said of the series", "said of a decline"],
+)
+async def test_the_check_holds_what_is_said_of_a_series(box, plan_store, do, meeting, tamper):
+    make(box, "invited_series")
+    scope = {"scope": "series"} if meeting == ONE else {}
+    env = await plan(box, plan_store, do, meeting, **scope)
+    stored = json.loads(plan_store._entries[env["plan_id"]].blob)
+    plans.validate_plan(stored)
+    tamper(stored["items"][0])
+    with pytest.raises(ValueError, match="says what its series read as"):
+        change_meeting.check(stored)
+
+
+async def test_what_a_series_reads_as_is_one_of_three_words(box, plan_store):
+    make(box, "invited_series")
+    env = await plan(box, plan_store, "accept", OCC)
+    stored = json.loads(plan_store._entries[env["plan_id"]].blob)
+    stored["items"][0]["series_response"] = "tentativelyAccepted"
+    with pytest.raises(ValueError, match="series_response"):
+        plans.validate_plan(stored)
+
+
 @pytest.mark.parametrize("name", TAMPERS)
 async def test_the_check_refuses_a_plan_that_disagrees_with_itself(box, plan_store, name):
     case, tamper, caught_by = TAMPERS[name]
@@ -2357,6 +2485,10 @@ async def test_the_longest_planning_fits_its_ceiling(box, plan_store):
     assert series["outcome"] == "planned"
     moved = await plan(box, plan_store, "update", meeting=OCC, add=people, **MOVE)
     assert moved["outcome"] == "planned"
+    box.series(1, cal=KIDS, host="new@example.net")
+    untold = await plan(box, plan_store, "tentative", meeting=OCC, tell_organizer=False)
+    assert untold["outcome"] == "planned" and rest_lines(untold) == [REST]
+    assert untold["graph_requests"] == 10  # the series is read once, and searched for one
     most = max(series["graph_requests"], moved["graph_requests"])
     assert most == 15 <= budget.CEILINGS[TOOL] == 25
 

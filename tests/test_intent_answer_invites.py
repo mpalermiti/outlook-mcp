@@ -567,6 +567,137 @@ async def test_a_series_and_its_own_occurrence_are_not_answered_together(box, pl
         await plan(box, plan_store, event_ids=[event_id(10), event_id(12)])
 
 
+REST = "Outlook marks the rest of the series tentative"
+MAYBE = "Outlook may mark the rest of the series tentative"
+
+
+def rest_lines(env) -> list[str]:
+    return [line for line in env["plan"]["says"] if line.startswith("Outlook ")]
+
+
+def master_reads(box) -> list:
+    """The reads of a series for its answer alone, which its own plan items never are."""
+    return [r for r in box.graph.operations if r.params.get("$select") == "responseStatus"]
+
+
+@pytest.mark.parametrize("answer", ["accept", "tentative"])
+async def test_answering_one_of_an_unanswered_series_says_what_outlook_does(
+    box, plan_store, answer
+):
+    """Once for the series, however many of its occurrences are named, and it is what
+    happens: the one nobody answered reads as tentative after."""
+    box.series(10, host=HOST, response="notResponded")
+    env = await plan(box, plan_store, answer, event_ids=[event_id(11), event_id(12)])
+    words = {"accept": "accept", "tentative": "say tentative to"}[answer]
+    assert env["plan"]["says"] == [
+        f"Can't be undone: {words} 2 invitations",
+        "Each organizer is told",
+        "From: host@example.com (2)",
+        "Between Thu 3 Dec and Thu 10 Dec 2026 (America/Los_Angeles)",
+        REST,
+    ]
+    assert len(master_reads(box)) == 1
+    await carry(box, plan_store, env)
+    left = {n: box.events[event_id(n)]["responseStatus"]["response"] for n in (10, 13, 14)}
+    assert set(left.values()) == {"tentativelyAccepted"}
+    assert box.told == [frozenset({HOST})] * 2
+
+
+def asks_again(box) -> None:
+    """One occurrence of an accepted series that moved and wants a new answer."""
+    box.series(10, host=HOST, response="accepted")
+    again = {"type": "exception", "responseStatus": {"response": "notResponded"}}
+    box.events[event_id(12)].update(again)
+
+
+NO_REST = {
+    "declined": (lambda box: box.series(10, host=HOST), "decline", [11]),
+    "the whole series": (lambda box: box.series(10, host=HOST), "accept", [10]),
+    "one event": (lambda box: invite(box, 11), "accept", [11]),
+    "answered": (lambda box: box.series(10, host=HOST, response="accepted"), "tentative", [11]),
+    "found by the view": (asks_again, "tentative", None),
+}
+
+
+@pytest.mark.parametrize(("make", "answer", "chosen"), NO_REST.values(), ids=NO_REST)
+async def test_nothing_is_said_of_the_rest_when_nothing_happens_to_it(
+    box, plan_store, make, answer, chosen
+):
+    make(box)
+    before = {ref: dict(row["responseStatus"]) for ref, row in box.events.items()}
+    asked = {} if chosen is None else {"event_ids": [event_id(n) for n in chosen]}
+    env = await plan(box, plan_store, answer, **asked)
+    assert env["outcome"] == "planned" and rest_lines(env) == []
+    # Only an occurrence named by its id needs its series read for this.
+    assert len(master_reads(box)) == (answer == "tentative" and chosen is not None)
+    (item,) = items(plan_store, env)
+    await carry(box, plan_store, env)
+    after = {ref: row["responseStatus"] for ref, row in box.events.items()}
+    assert all(after[ref] == before[ref] for ref in after if ref != item["event"]["id"])
+
+
+def unread(box, *masters: int) -> None:
+    """Graph fails to give these series, and gives everything else."""
+    read = type(box)._get_event
+
+    def failing(seen, match):
+        if match.group(1) in {event_id(n) for n in masters}:
+            return error(503, "ServiceUnavailable")
+        return read(box, seen, match)
+
+    box.graph.on(r"/me/events/([^/]+)", failing)
+
+
+@pytest.mark.parametrize(
+    ("unanswered", "unreadable", "line"),
+    [
+        (1, 0, REST),
+        (3, 0, "Outlook marks the rest of 3 series tentative"),
+        (0, 1, MAYBE),
+        (0, 3, "Outlook may mark the rest of 3 series tentative"),
+        (1, 1, "Outlook marks the rest of 1 or 2 series tentative"),
+        (2, 3, "Outlook marks the rest of 2 to 5 series tentative"),
+    ],
+)
+async def test_the_line_counts_series_and_says_may_for_one_it_could_not_read(
+    box, plan_store, unanswered, unreadable, line
+):
+    """Beside them, one already answered, which is in neither count."""
+    numbers = range(1, unanswered + unreadable + 1)
+    for n in numbers:
+        box.series(n * 10, host=HOST, first=n * 60)
+    box.series(90, host=HOST, first=900, response="accepted")
+    unread(box, *(n * 10 for n in numbers if n > unanswered))
+    wanted = [event_id(n * 10 + 1) for n in (*numbers, 9)]
+    env = await plan(box, plan_store, "tentative", event_ids=wanted)
+    assert rest_lines(env) == [line]
+    assert len(items(plan_store, env)) == len(wanted)
+
+
+async def test_a_batch_of_series_that_fails_whole_still_makes_the_plan(box, plan_store):
+    """What the series read as is worth a word, not a plan."""
+    for n in (1, 2):
+        box.series(n * 10, host=HOST, first=n * 60)
+
+    def down(seen, match):
+        if seen.params["$select"] == "responseStatus":
+            raise httpx.ConnectError("gone")
+        return type(box)._get_event(box, seen, match)
+
+    box.graph.on(r"/me/events/([^/]+)", down)
+    env = await plan(box, plan_store, "accept", event_ids=[event_id(11), event_id(21)])
+    assert rest_lines(env) == ["Outlook may mark the rest of 2 series tentative"]
+
+
+async def test_a_series_answered_by_hand_since_changes_nothing_approved(box, plan_store):
+    """The line said more than will happen, which harms no one: no refusal."""
+    box.series(10, host=HOST)
+    env = await plan(box, plan_store, event_ids=[event_id(12)])
+    assert rest_lines(env) == [REST]
+    box.events[event_id(10)]["responseStatus"] = {"response": "accepted"}
+    assert statuses(await carry(box, plan_store, env)) == [("done", None)]
+
+
 def seldom(box, n: int) -> None:
     """A series that began two weeks ago and next takes place in seven weeks."""
     box.series(n, host=HOST, first=120 - 14 * DAY, count=12)
@@ -900,6 +1031,26 @@ async def test_a_long_list_left_out_never_takes_a_ninth_line(box, plan_store):
     says = env["plan"]["says"]
     assert fits(says) and len(says) == SAYS_MAX_LINES
     assert says[-1] == "Left out: 5 invitations, listed in the answer"
+
+
+async def test_the_line_about_the_rest_takes_one_of_the_organizers(box, plan_store):
+    """The fullest plan, with a series and one day of another: the organizers share one
+    line, still all counted, and nothing is refused."""
+    hosts = [f"a.very.long.mailbox.name.{n:02d}@department.example.com" for n in range(9)]
+    box.sent.append(letter(hosts, sender=ACCOUNT))
+    for n, host in enumerate(hosts, 1):
+        invite(box, n, host=host)
+    box.series(40, host=SAM, first=20 * DAY)
+    box.series(50, host=KIM, first=21 * DAY)
+    invite(box, 60, start=200, host=STRANGER)
+    invite(box, 61, start=300, cal=KIDS)
+    wanted = [event_id(n) for n in (*range(1, 10), 40, 51, 60, 61)]
+    env = await plan(box, plan_store, event_ids=wanted, note="N" * 300)
+    says = env["plan"]["says"]
+    assert fits(says) and len(says) == SAYS_MAX_LINES
+    assert says[2] == "From: kim@example.org, sam@example.com, and 9 more organizers"
+    assert says[4:6] == ["Includes 1 series: every occurrence is answered", REST]
+    assert says[-1] == "Left out: 1 from strangers, 1 on other calendars"
 
 
 def test_what_was_left_out_takes_a_second_line_only_with_room():
@@ -1407,6 +1558,205 @@ def after(n: int, box) -> plans.ActDeadline:
     return Deadline()
 
 
+async def four_days(box, plan_store, answer="tentative", **kwargs) -> dict:
+    """The four occurrences of a series nobody has answered, each named by its id."""
+    box.series(10, host=HOST, response="notResponded")
+    return await plan(
+        box, plan_store, answer, event_ids=[event_id(n) for n in range(11, 15)], **kwargs
+    )
+
+
+@pytest.mark.parametrize("told", [True, False])
+@pytest.mark.parametrize("answer", ["accept", "tentative", "decline"])
+async def test_each_day_of_an_unanswered_series_gets_its_own_answer(box, plan_store, answer, told):
+    """The first answer turns the rest tentative, and tells the organizer of itself alone.
+    "Tentative" is still given to each: what it reads as is this plan's own doing."""
+    env = await four_days(box, plan_store, answer, tell_organizer=told)
+    done = await carry(box, plan_store, env)
+    assert statuses(done) == [("done", None)] * 4
+    assert answered(box) == [event_id(n) for n in range(11, 15)]
+    assert box.told == [frozenset({HOST})] * 4 * told
+
+
+async def test_accepting_one_day_leaves_tentative_to_the_next_plan(box, plan_store):
+    """A plan of its own, after another one's answer: that one is not this plan's doing,
+    so what reads as tentative is answered already."""
+    env = await four_days(box, plan_store, "accept")
+    await carry(box, plan_store, env, skip=[2, 3, 4])
+    env = await plan(box, plan_store, "tentative", event_ids=[event_id(12)])
+    assert left_out(env) == {event_id(12): "already_so"}
+
+
+@pytest.mark.parametrize("first", ["done", "unknown_outcome", "cut short mid-write"])
+async def test_the_next_call_answers_the_days_the_first_never_reached(box, plan_store, first):
+    """The first call answered one day, or may have, and stopped. What the others read as
+    since is this plan's doing: each gets its own answer, and the first never a second."""
+    env = await four_days(box, plan_store)
+    if first == "cut short mid-write":
+
+        def stop(before):
+            box._spread(box.events[event_id(11)])  # made, and no one heard
+            raise asyncio.CancelledError
+
+        box.on_write = stop
+        with pytest.raises(asyncio.CancelledError):
+            await carry(box, plan_store, env)
+        box.on_write = None
+    else:
+        if first == "unknown_outcome":
+            box.lost[answer_path(11, "tentativelyAccept")] = error(503, "ServiceUnavailable")
+        done = await carry(box, plan_store, env, deadline=after(1, box))
+        assert [s for s, _ in statuses(done)] == [first] + ["not_attempted"] * 3
+    assert box.events[event_id(12)]["responseStatus"]["response"] == "tentativelyAccepted"
+    done = await carry(box, plan_store, env)
+    ended = "already_done" if first == "done" else "unknown_outcome"
+    assert [s for s, _ in statuses(done)] == [ended] + ["done"] * 3
+    assert answered(box) == [event_id(n) for n in range(11, 15)]
+
+
+async def test_an_answer_nobody_heard_back_about_may_have_turned_the_rest(box, plan_store):
+    """In the same call: the first may have been made, so what the others read as may be its
+    doing, and each still gets its own answer."""
+    env = await four_days(box, plan_store)
+    box.lost[answer_path(11, "tentativelyAccept")] = error(503, "ServiceUnavailable")
+    done = await carry(box, plan_store, env)
+    assert box.events[event_id(10)]["responseStatus"]["response"] == "tentativelyAccepted"
+    assert [s for s, _ in statuses(done)] == ["unknown_outcome"] + ["done"] * 3
+    assert answered(box) == [event_id(n) for n in range(11, 15)]
+
+
+async def test_a_day_the_first_call_could_not_read_is_answered_by_the_next(box, plan_store):
+    """Planned as unanswered, not read before the others went out, and tentative since."""
+    env = await four_days(box, plan_store)
+    read, failed = type(box)._get_event, []
+
+    def once(seen, match):
+        if match.group(1) == event_id(12) and not failed:
+            failed.append(seen)
+            return error(500, "InternalServerError")
+        return read(box, seen, match)
+
+    box.graph.on(r"/me/events/([^/]+)", once)
+    done = await carry(box, plan_store, env)
+    assert [s for s, _ in statuses(done)] == ["done", "not_attempted", "done", "done"]
+    done = await carry(box, plan_store, env)
+    assert [s for s, _ in statuses(done)] == [
+        "already_done",
+        "done",
+        "already_done",
+        "already_done",
+    ]
+    assert box.told == [frozenset({HOST})] * 4
+
+
+async def test_a_day_answered_by_hand_before_the_first_write_is_left_so(box, plan_store):
+    """It read as answered before this plan touched the series, so the person did it: no
+    answer from this call, nor from the one that finishes the rest."""
+    env = await four_days(box, plan_store)
+    box.events[event_id(12)]["responseStatus"] = {"response": "tentativelyAccepted"}
+    done = await carry(box, plan_store, env, deadline=after(1, box))
+    late = ["not_attempted"] * 2
+    assert [s for s, _ in statuses(done)] == ["done", "already_so", *late]
+    done = await carry(box, plan_store, env)
+    assert [s for s, _ in statuses(done)] == ["already_done", "already_so", "done", "done"]
+    assert answered(box) == [event_id(n) for n in (11, 13, 14)]
+
+
+async def test_a_day_accepted_by_hand_meanwhile_is_left_so(box, plan_store):
+    """An answer here never makes another day read as accepted: the person did."""
+    env = await four_days(box, plan_store, "accept")
+    box.on_write = lambda before: (
+        before == 1 and box.events[event_id(13)].update(responseStatus={"response": "accepted"})
+    )
+    done = await carry(box, plan_store, env)
+    assert [s for s, _ in statuses(done)] == ["done", "done", "already_so", "done"]
+    assert answered(box) == [event_id(n) for n in (11, 12, 14)]
+
+
+@pytest.mark.parametrize("why", ["another series", "a refused answer"])
+async def test_what_this_plan_did_not_touch_is_already_so(box, plan_store, why):
+    """Marked tentative by hand while the first answer went out: to another series, or to
+    this one and Graph refused it, so nothing here explains what the other day reads as."""
+    box.series(10, host=HOST)
+    box.series(20, host=HOST, first=300)
+    other = event_id(21) if why == "another series" else event_id(12)
+    if why == "a refused answer":
+        box.fail[answer_path(11, "tentativelyAccept")] = error(400, "ErrorInvalidRequest")
+    env = await plan(box, plan_store, "tentative", event_ids=[event_id(11), other])
+    box.on_write = lambda before: box.events[other].update(
+        responseStatus={"response": "tentativelyAccepted"}
+    )
+    done = await carry(box, plan_store, env)
+    first = "done" if why == "another series" else "failed"
+    assert [s for s, _ in statuses(done)] == [first, "already_so"]
+    assert answered(box) == [event_id(11)]
+
+
+SINCE = {
+    **MATERIAL,
+    "another attendee": lambda row: row["attendees"].append(
+        {"emailAddress": {"address": "new@example.com"}, "type": "required"}
+    ),
+}
+
+
+@pytest.mark.parametrize("when", ["during the run", "between two calls"])
+@pytest.mark.parametrize("change", SINCE.values(), ids=SINCE)
+async def test_a_day_turned_tentative_is_still_held_to_what_was_approved(
+    box, plan_store, change, when
+):
+    """Reading as answered never hides what else changed in it."""
+    env = await four_days(box, plan_store)
+
+    def meanwhile(before=0):
+        if before == 0:
+            change(box.events[event_id(12)])
+            box.events[event_id(12)]["@odata.etag"] = box.etag()
+
+    if when == "during the run":
+        box.on_write = meanwhile
+        done = await carry(box, plan_store, env)
+        assert statuses(done)[1] == ("failed", "changed_since")
+        assert answered(box) == [event_id(n) for n in (11, 13, 14)]
+        return
+    await carry(box, plan_store, env, deadline=after(1, box))
+    meanwhile()
+    with pytest.raises(PlanRefusedError) as refused:
+        await carry(box, plan_store, env)
+    assert refused.value.code == "plan_changed"
+    assert answered(box) == [event_id(11)]
+
+
+async def test_a_day_turned_tentative_that_has_begun_is_left_alone(box):
+    clock = [NOW]
+    plan_store = store.PlanStore(clock=lambda: clock[0])
+    box.series(10, host=HOST, first=10)
+    second = box.events[event_id(12)]
+    second["start"], second["end"] = ({"dateTime": utc(at), "timeZone": "UTC"} for at in (12, 40))
+    env = await plan(box, plan_store, "tentative", event_ids=[event_id(11), event_id(12)])
+    box.on_write = lambda before: clock.__setitem__(0, NOW + timedelta(minutes=12))
+    done = await carry(box, plan_store, env)
+    assert statuses(done) == [("done", None), ("failed", "begun")]
+    assert answered(box) == [event_id(11)]
+
+
+async def test_a_day_turned_tentative_is_never_sent_twice(box, plan_store):
+    """The second day's answer is lost on the way: unknown, and no later call repeats it."""
+    env = await four_days(box, plan_store)
+    box.lost[answer_path(12, "tentativelyAccept")] = httpx.ReadTimeout("slow")
+    box.fail[answer_path(13, "tentativelyAccept")] = error(400, "ErrorInvalidRequest")
+    done = await carry(box, plan_store, env)
+    assert [s for s, _ in statuses(done)] == ["done", "unknown_outcome", "failed", "done"]
+    done = await carry(box, plan_store, env)
+    assert [s for s, _ in statuses(done)] == [
+        "already_done",
+        "unknown_outcome",
+        "done",
+        "already_done",
+    ]
+    assert answered(box) == [event_id(n) for n in (11, 12, 13, 14, 13)]
+
+
 async def test_every_write_is_marked_in_flight_before_it_goes_out(box, plan_store):
     env = await ten(box, plan_store, 2)
     units = []
@@ -1457,6 +1807,27 @@ async def test_planning_stays_under_its_ceiling(box, plan_store):
     ids_ = [event_id(n) for n in range(1, 21)]
     env = await plan(box, plan_store, event_ids=ids_, unless_clash=True)
     assert env["graph_requests"] <= 50 <= budget.CEILINGS[TOOL]
+
+
+@pytest.mark.parametrize(("confirmed", "made"), [(True, 73), (False, 110)])
+async def test_one_day_of_20_series_stays_under_its_ceiling(box, plan_store, confirmed, made):
+    """Each series is read once for its answer, last, with what requests are left. When no
+    reply in a batch confirms its ids that is 16 of them, and the plan is still made: the
+    line says the others may change too."""
+    box.graph.batch_preference_applied = confirmed
+    box.sent = [letter([HOST], sender=ACCOUNT) for _ in range(400)]
+    box.sent += [letter([f"p{n}@example.com"], sender=ACCOUNT) for n in range(5)]
+    for n in range(20):
+        host = HOST if n < 15 else f"p{n - 15}@example.com"
+        box.series(100 + 10 * n, host=host, first=120 + 30 * n, minutes=20, count=2)
+    for n in range(101):  # two pages of the view for clashes, shown as free
+        box.event(700 + n, start=120 + 5 * n, minutes=5, show_as="free")
+    ids_ = [event_id(101 + 10 * n) for n in range(20)]
+    env = await plan(box, plan_store, event_ids=ids_, unless_clash=True)
+    assert len(items(plan_store, env)) == 20
+    assert env["graph_requests"] == made <= budget.CEILINGS[TOOL]
+    rest = "20" if confirmed else "16 to 20"
+    assert rest_lines(env) == [f"Outlook marks the rest of {rest} series tentative"]
 
 
 async def test_planning_20_series_by_id_stays_under_its_ceiling(box, plan_store):
@@ -1576,6 +1947,32 @@ async def test_a_series_is_never_stored_as_checked_for_clashes(box, plan_store):
     plans.validate_plan(good)
     with pytest.raises(ValueError, match="clash"):
         plans.validate_plan({**good, "unless_clash": True})
+
+
+REST_TAMPERED = {
+    "not said": lambda p: p["items"][0].pop("series_response"),
+    "not a word for it": lambda p: [
+        item.update(series_response="tentative") for item in p["items"][:2]
+    ],
+    "said of one event": lambda p: p["items"][2].update(series_response="unanswered"),
+    "one series, two answers": lambda p: p["items"][1].update(series_response="answered"),
+    "said of a decline": lambda p: [
+        p.update(answer="decline"),
+        *(item.update(answer="decline") for item in p["items"]),
+    ],
+}
+
+
+@pytest.mark.parametrize("change", REST_TAMPERED.values(), ids=REST_TAMPERED)
+async def test_what_a_plan_says_of_a_series_is_never_stored_wrong(box, plan_store, change):
+    box.series(10, host=HOST)
+    invite(box, 20, host=SAM)
+    ids_ = [event_id(n) for n in (11, 12, 20)]
+    good = stored(plan_store, await plan(box, plan_store, "accept", event_ids=ids_))
+    plans.validate_plan(good)
+    change(good)
+    with pytest.raises((ValueError, TypeError, KeyError)):
+        plans.validate_plan({**good, "says": answer_invites.summarize(good)})
 
 
 @pytest.mark.parametrize("change", TAMPERED.values(), ids=TAMPERED)

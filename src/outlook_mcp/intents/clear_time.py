@@ -13,6 +13,8 @@ person's own events. ``cancel`` declines the invitations, cancels the person's m
 which emails everyone on them, and deletes their events nobody else is on. ``move`` puts
 the person's own events in the earliest free slots of ``move_to``, inside their working
 hours, and leaves the invitations. A stranger's invitation is never answered (§2.5).
+``tentative`` on one occurrence of a series nobody has answered turns the rest of it
+tentative too, outside the window, and the summary says so (``rest_of_series``).
 
 **The summary** gives each kind of effect its own line, with how many people it emails.
 The meetings it cancels are named by title, and each meeting it moves has a line with its
@@ -39,6 +41,7 @@ from outlook_mcp.intents import (
     many_events,
     plans,
     private,
+    rest_of_series,
     shapes,
 )
 from outlook_mcp.intents import schedule as events
@@ -66,6 +69,9 @@ if TYPE_CHECKING:
 TOOL = "outlook_clear_time"
 HOWS = ("decline", "tentative", "cancel", "move")
 WINDOW_DAYS = 14
+# What finding out who the organizers are can take: the sent table's three pages, its first
+# read again without the eventMessage cast, and five searches.
+KNOWN_READS = 9
 SLOT_STEP = timedelta(minutes=5)  # a new start is on a multiple of five minutes
 WORKING_HOURS = "/me/mailboxSettings/workingHours"
 _WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -385,7 +391,7 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
         effects.append(f"{events.CANT_UNDO}move {what}")
     if own:
         effects.append(f"Move {_count(len(own), 'event')} of your own")
-    then = window_lines(plan["window"], zone)
+    then = window_lines(plan["window"], zone) + rest_of_series.lines(items)
     if moved:
         hours = plan["working_hours"] == "yours"
         within = "your working hours" if hours else "09:00 to 17:00 on weekdays"
@@ -464,7 +470,7 @@ def check(plan: Mapping[str, Any]) -> None:
     for item in plan["items"]:
         event, role = item["event"], item["role"]
         keys = _ITEM_KEYS | ({"move_to", "availability"} if moving else frozenset())
-        _must(set(item) == keys, "an item has exactly its own fields")
+        _must(set(item) - {rest_of_series.KEY} == keys, "an item has exactly its own fields")
         _must(event["own_calendar"] is True, "only the primary calendar's events are taken")
         _must(event["type"] != "seriesMaster", "a window holds occurrences, never a series")
         _must(
@@ -490,6 +496,7 @@ def check(plan: Mapping[str, Any]) -> None:
         if moving:
             others = "others_unknown" if event["attendees"] else "no_attendees"
             _must(item["availability"] == others, "whose time isn't known is said")
+    rest_of_series.check(plan["items"])
     _must(len(told) <= 1, "the organizers are all told, or none is")
     _must(note is None or (not moving and _reads_note(plan["items"])), "a note has a reader")
     if moving:
@@ -516,7 +523,12 @@ FIELDS = {
     # Whose hours a move keeps to: the mailbox's, or Monday to Friday, 09:00 to 17:00.
     "working_hours": Field(_check_hours),
 }
-plans.register("clear_time", plans.PlanKind(summarize=summarize, check=check, fields=FIELDS))
+plans.register(
+    "clear_time",
+    plans.PlanKind(
+        summarize=summarize, check=check, fields=FIELDS, item_fields=rest_of_series.FIELDS
+    ),
+)
 
 
 # ── The plan tool ─────────────────────────────────────────────────────────
@@ -551,8 +563,11 @@ def _told(row: Mapping[str, Any], account: str) -> list[str]:
     return invitees.told([], events.attendee_addresses(row), account)
 
 
-def _item(row: Mapping[str, Any], how: str, tell: bool, account: str) -> dict[str, Any]:
-    """One event as the plan acts on it. ``ValueError`` for one nobody can read whole."""
+def _item(
+    row: Mapping[str, Any], how: str, tell: bool, account: str, series: Mapping[str, str]
+) -> dict[str, Any]:
+    """One event as the plan acts on it. ``ValueError`` for one nobody can read whole.
+    ``series``: what ``rest_of_series.read`` found."""
     event = events.event_ref_of(row, own_calendar=True, account=account)
     answer, meeting, own = ACTIONS[how]
     if event["is_organizer"]:
@@ -564,13 +579,17 @@ def _item(row: Mapping[str, Any], how: str, tell: bool, account: str) -> dict[st
             "send_response": False,
         }
     event["organizer"] = shapes.who(event["organizer"]["address"], known=True)
-    return {
+    item = {
         "event": event,
         "role": "attendee",
         "action": answer,
         "notify": [event["organizer"]["address"]] if tell else [],
         "send_response": tell,
     }
+    if rest_of_series.reaches(answer, event["type"]):
+        read = series.get(str(event["series_master_id"]), rest_of_series.UNREAD)
+        item[rest_of_series.KEY] = read
+    return item
 
 
 async def plan_clear(
@@ -605,6 +624,7 @@ async def plan_clear(
     spent = RequestBudget(budget.CEILINGS[TOOL])
     hours = taken = known = None
     new: frozenset[str] = frozenset()
+    series: dict[str, str] = {}
     async with IntentGraph(graph_client.credential, spent) as graph:
         lookup = Lookup(
             graph=graph,
@@ -640,6 +660,12 @@ async def plan_clear(
                     left.add(row["id"], str(reason), row, span and span[0])
             found.sort(key=lambda pair: (pair[1][0], pair[0]["id"]))
             invitations = [row for row, _ in found if row["isOrganizer"] is False]
+            answer = ACTIONS[asked.how][0]
+            due = [row for row in invitations if response_of(row) != RESPONSE.get(str(answer))]
+            if rest_of_series.reaches(answer, "occurrence"):
+                # With the first page of sent mail, and what it and the searches leave.
+                most = spent.limit - spent.spent - KNOWN_READS
+                series = await rest_of_series.read(lookup.get_many_with_sent_table, due, most)
             if invitations:
                 known = await many_events.written_to(lookup, invitations)
             mine = [row for row, _ in found if row["isOrganizer"] is True]
@@ -672,7 +698,7 @@ async def plan_clear(
         item, slot = None, None
         if reason is None:
             try:
-                item = _item(row, asked.how, tell, account)
+                item = _item(row, asked.how, tell, account, series)
             except (TypeError, ValueError):
                 reason = "unreadable"  # never planned on a guess
         if item is not None and len(items) == EVENTS_MAX:

@@ -19,6 +19,11 @@ meeting is answered, cancelled or moved the same way whichever tool planned it:
    has begun by then is left alone too: a plan can be approved after it starts.
 3. An item that fails never stops or repeats another: each has its own result, and a write
    whose outcome Graph never gave is never sent again.
+4. Accepting one occurrence of a series nobody has answered, or marking it tentative, turns
+   the others tentative (``rest_of_series``). One of them this plan is to answer tentative
+   still gets its own answer: what it reads as is this plan's doing, and no answer
+   was sent for it. One that read as answered before this plan touched its series is the
+   person's own answer, and is left.
 """
 
 from __future__ import annotations
@@ -35,7 +40,7 @@ import httpx
 
 from outlook_mcp.calendar_resolver import still_on
 from outlook_mcp.errors import GraphAPIError, PlanRefusedError
-from outlook_mcp.intents import act, change_meeting, plans, private, shapes
+from outlook_mcp.intents import act, change_meeting, plans, private, rest_of_series, shapes
 from outlook_mcp.intents.budget import BudgetExhausted
 from outlook_mcp.intents.change_meeting import Live
 from outlook_mcp.intents.draft_summary import (
@@ -320,6 +325,8 @@ SERIES_BEGUN = (
     "sent for it. Plan it again to answer the rest."
 )
 CHANGED_SINCE = "It changed while the others were being done, so it was left alone ({what})."
+# Kept as what an item read as (``Claim.saw``) when that was already as planned.
+BY_HAND_ALREADY = "already_so"
 # What an item ends as before any write: its status, code and message.
 Held = Mapping[int, tuple[str, str, str]]
 
@@ -395,9 +402,28 @@ async def _read_now(graph: IntentGraph, items: list[Mapping[str, Any]]) -> list[
     return found
 
 
-def _settle(claim: Claim, index: int, item: Mapping[str, Any], live: Live) -> dict | None:
-    """``change_meeting.settle``, saying of an invitation that is gone what that can mean."""
-    settled = change_meeting.settle(claim, index, item, live)
+def _turned(claim: Claim, index: int, item: Mapping[str, Any], changed_series: set[str]) -> bool:
+    """Whether this plan is why an item could read as answered as asked: it answered another
+    occurrence of the series (``changed_series``), which turns the rest tentative, and this
+    one didn't read so before that. A plan gives one answer, so the other's was this one's.
+    A series answered before the plan counts too: what an answer does there isn't measured,
+    and writing an answer that was approved is safer than dropping it."""
+    return (
+        item["action"] == rest_of_series.TURNED
+        and _series(item) in changed_series
+        and claim.seen(index) != BY_HAND_ALREADY
+    )
+
+
+def _settle(
+    claim: Claim, index: int, item: Mapping[str, Any], live: Live, changed_series: set[str]
+) -> dict | None:
+    """``change_meeting.settle``, saying of an invitation that is gone what that can mean,
+    and not taking this plan's own doing for an answer the person gave (``_turned``)."""
+    turned = _turned(claim, index, item, changed_series)
+    settled = change_meeting.settle(claim, index, item, live, turned)
+    if settled is not None and settled["status"] == "already_so":
+        claim.saw(index, BY_HAND_ALREADY)
     if settled is not None and live.body is None and item["role"] == "attendee":
         return act.item_result_for(claim, index, "gone", settled["code"], NOT_ON_CALENDAR)
     return settled
@@ -447,7 +473,7 @@ async def run(
         if _series(changes[index]) in changed_series:
             changes[index] = _as_read_first(changes[index], claim.seen(index), live)
         try:
-            settled = _settle(claim, index, changes[index], live)
+            settled = _settle(claim, index, changes[index], live, changed_series)
         except PlanRefusedError as refusal:
             changed.append(str(refusal.fields["changes"]))
             continue
@@ -484,7 +510,7 @@ async def run(
             if _series(item) in changed_series:
                 item = _as_read_first(item, claim.seen(index), again)
             try:
-                settled = _settle(claim, index, item, again)
+                settled = _settle(claim, index, item, again, changed_series)
                 claim.check_live_route({**untouched, index: change_meeting.facts_of(again)})
             except PlanRefusedError as refusal:
                 what = CHANGED_SINCE.format(what=refusal.fields["changes"])
@@ -504,5 +530,6 @@ async def run(
             continue
         results[index], _ = await change_meeting.write_item(graph, claim, index, item, live)
         wrote = True
-        changed_series.add(_series(item))
+        if results[index]["status"] in ("done", "unknown_outcome"):
+            changed_series.add(_series(item))
     return [results[index] for index in range(len(changes))]

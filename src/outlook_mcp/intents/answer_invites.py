@@ -19,6 +19,9 @@ summary and listed in the answer.
 its occurrences are one item, the series, and answering it answers every one, as the
 summary says. When it is answered, an unanswered occurrence is answered alone. With
 ``unless_clash`` a whole series is left out: its later occurrences can't be checked.
+``event_ids`` can also name one occurrence of an unanswered series. Accepting it, or
+answering it tentative, turns the rest tentative, and the summary says so
+(``rest_of_series``).
 
 **Who is told.** Each invitation's organizer, once, unless ``tell_organizer`` is false or
 ``mail_send`` is withheld (D5), and then nobody: such a plan is ``outlook_carry_out``'s.
@@ -31,14 +34,25 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from outlook_mcp.calendar_resolver import still_on
 from outlook_mcp.errors import GraphAPIError
-from outlook_mcp.intents import act, budget, change_meeting, many_events, plans, private, shapes
+from outlook_mcp.intents import (
+    act,
+    budget,
+    change_meeting,
+    many_events,
+    plans,
+    private,
+    rest_of_series,
+    shapes,
+)
 from outlook_mcp.intents import schedule as events
 from outlook_mcp.intents.budget import BudgetExhausted, RequestBudget
 from outlook_mcp.intents.change_meeting import ONE_OF_A_SERIES, RESPONSE
@@ -147,10 +161,12 @@ def _ask(
 @dataclass(frozen=True)
 class Invite:
     """One invitation that may be answered: the event an answer names, and when it takes
-    place (a series', its next unanswered occurrence)."""
+    place (a series', its next unanswered occurrence). For one occurrence, whether anyone
+    has answered its series, once known (``rest_of_series``)."""
 
     row: dict
     span: Span
+    series_response: str | None = None
 
     @property
     def start(self) -> datetime:
@@ -333,12 +349,29 @@ async def _from_view(
         if reason is not None or master.get("type") != "seriesMaster":
             left.add(key, reason or "unreadable", first, span[0])
         elif response_of(master) not in ("none", "notResponded"):
-            found += [Invite(row, span) for row, span in group]
+            found += [Invite(row, span, rest_of_series.ANSWERED) for row, span in group]
         elif asked.unless_clash:
             left.add(key, "series_unchecked", first, span[0])
         else:
             found.append(Invite(master, span))
     return found, known
+
+
+async def _with_their_series(graph: IntentGraph, invites: list[Invite], most: int) -> list[Invite]:
+    """The invitations, each occurrence named by its id with whether anyone has answered its
+    series. One request, the last of the call and with what requests are left (``most``): a
+    series that can't be read never costs the plan, and the summary says it "may" change."""
+    due = [i.row for i in invites if i.series_response is None]
+    try:
+        found = await rest_of_series.read(graph.get_many, due, most)
+    except (GraphAPIError, httpx.HTTPError):
+        found = {}
+    return [
+        replace(i, series_response=found.get(i.row.get("seriesMasterId"), rest_of_series.UNREAD))
+        if i.series_response is None
+        else i
+        for i in invites
+    ]
 
 
 # ── Clashes ───────────────────────────────────────────────────────────────
@@ -490,14 +523,16 @@ def dates_line(items: list[Mapping[str, Any]], zone: str) -> str:
 
 def summarize(plan: Mapping[str, Any]) -> list[str]:
     """``says`` for an answer_invites plan (§12.10), at most 8 lines of ``PROMPT_WIDTH``.
-    The organizers get at least two lines, and what was left out a second one only when
-    there is room: neither ever refuses a plan."""
+    The organizers get at least two lines, or one when a plan answers both a whole series
+    and an occurrence of another, with a note and something left out. What was left out gets
+    a second one only when there is room: neither ever refuses a plan."""
     items, note = plan["items"], plan["agent_wrote"]["note"]
     first = [effect(plan["answer"], len(items)), told_line(plan["send_response"])]
     then = [dates_line(items, plan["zone"])]
     if n := sum(1 for item in items if item["event"]["type"] == "seriesMaster"):
         each = "every occurrence" if n == 1 else "every occurrence of each"
         then.append(f"Includes {n} series: {each} is answered")
+    then += rest_of_series.lines(items)
     if note is not None:
         then.append(events.shown_line("Note", note, colon=True))
     room = SAYS_MAX_LINES - len(first) - len(then)
@@ -527,7 +562,8 @@ def check(plan: Mapping[str, Any]) -> None:
         event, organizer = item["event"], item["organizer"]
         series = event["type"] == "seriesMaster"
         _must(
-            set(item) == _ITEM_KEYS | (_SERIES_KEYS if series else frozenset()),
+            set(item) - {rest_of_series.KEY}
+            == _ITEM_KEYS | (_SERIES_KEYS if series else frozenset()),
             "an answer has exactly its own fields",
         )
         _must((item["answer"], item["send_response"]) == (answer, told), "one answer for all")
@@ -542,6 +578,7 @@ def check(plan: Mapping[str, Any]) -> None:
         _must(item["notify"] == ([organizer["address"]] if told else []), "notify is who is told")
         _must(item["clashes_with"] == [], "what clashes is left out")
         _must(event["series_master_id"] not in masters, "a series answers its occurrences")
+    rest_of_series.check(plan["items"])
     starts = [(_when(item), item["event"]["id"]) for item in plan["items"]]
     _must(starts == sorted(starts), "invitations are in start order")
     many_events.check_left(plan)
@@ -559,6 +596,7 @@ ITEM_FIELDS = {
     # person (null when it has none, or Graph gives only a count).
     "next": Field(shapes.check_when),
     "last_day": Field(_day_or_none),
+    **rest_of_series.FIELDS,
 }
 plans.register(
     "answer_invites",
@@ -598,6 +636,8 @@ def _item(invite: Invite, asked: Asked, tell: bool, zone: str, account: str) -> 
     if event["type"] == "seriesMaster":
         item["next"] = shapes.when_at(invite.start, zone)
         item["last_day"] = _last_day(invite.row, zone)
+    if rest_of_series.reaches(asked.answer, event["type"]):
+        item[rest_of_series.KEY] = invite.series_response
     return item
 
 
@@ -651,6 +691,8 @@ async def plan_answers(
                     if last - first > CLASH_SPAN:
                         raise ValueError(CLASH_TOO_FAR)
                     rows, more = await _view(lookup, first, last)
+                if asked.answer != "decline":
+                    found = await _with_their_series(graph, found, spent.limit - spent.spent)
             else:
                 rows, more = await _view(lookup, moment, moment + AHEAD)
                 found, known = await _from_view(lookup, asked, rows, tz, moment, left)

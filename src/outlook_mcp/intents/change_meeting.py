@@ -64,6 +64,7 @@ from outlook_mcp.intents import (
     preconditions,
     private,
     receipts,
+    rest_of_series,
     shapes,
 )
 from outlook_mcp.intents import schedule as events
@@ -79,6 +80,7 @@ from outlook_mcp.intents.envelope import (
 )
 from outlook_mcp.intents.people import plain_address
 from outlook_mcp.intents.resolver import Lookup
+from outlook_mcp.intents.rest_of_series import ONE_OF_A_SERIES
 from outlook_mcp.intents.says import PROMPT_WIDTH, SAYS_MAX_LINES, cleaned, display_width, slot_line
 from outlook_mcp.intents.shapes import Field
 from outlook_mcp.intents.transport import IntentGraph, counted
@@ -114,7 +116,6 @@ _ANSWER_PATH = {
     "tentative": "tentativelyAccept",
     "propose_time": "tentativelyAccept",
 }
-ONE_OF_A_SERIES = ("occurrence", "exception")
 # Which `do` takes each argument.
 _TAKEN_BY = {
     "start": ("update", "propose_time"),
@@ -696,6 +697,7 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
         lines.append(f"No occurrence after {last:%a} {last.day} {last:%b %Y}")
     elif item["scope"] == SERIES:
         lines.append("Every occurrence of the series")
+    lines += rest_of_series.lines(plan["items"])
     if words["note"] is not None:
         lines.append(events.shown_line("Note", words["note"], colon=True))
     if n := len(item["conflicts"]):
@@ -761,8 +763,9 @@ def check(plan: Mapping[str, Any]) -> None:
     event, action, role = item["event"], item["action"], item["role"]
     answering, kind = role == "attendee", event["type"]
     wanted = _ITEM_KEYS | ({"send_response"} if answering else set())
-    optional = {"looks_like", "warnings", "calendar_id"}
+    optional = {"looks_like", "warnings", "calendar_id", rest_of_series.KEY}
     _must(set(item) - optional == wanted, "a change has exactly its own fields")
+    rest_of_series.check(plan["items"])
     _must(set(item["agent_wrote"]) == {"note", "title"}, "the agent's words are a note and a title")
     _must(event["own_calendar"] is True, "only an event on your own calendar is changed")
     note, organizer = item["agent_wrote"]["note"], event["organizer"]
@@ -843,6 +846,7 @@ ITEM_FIELDS = {
     "subject_length": Field(_length),
     "looks_like": invitees.LOOKS_LIKE,
     "warnings": Field(_warnings),
+    **rest_of_series.FIELDS,
 }
 plans.register(
     "change_meeting", plans.PlanKind(summarize=summarize, check=check, item_fields=ITEM_FIELDS)
@@ -1126,6 +1130,14 @@ async def _answer(
             raise ValueError(NOTE_WITHHELD)
         tell, said["told"] = False, "allow_categories withholds mail_send"
     host = event["organizer"]["address"]
+    response = (row.get("responseStatus") or {}).get("response")
+    no_proposals = asked.do == "propose_time" and row.get("allowNewTimeProposals") is False
+    action = "decline" if no_proposals else asked.do
+    answered_so = action in RESPONSE and response == RESPONSE[action]
+    if rest_of_series.reaches(action, event["type"]) and not answered_so:
+        # With the first page of sent mail, which the next line reads anyway.
+        found = await rest_of_series.read(lookup.get_many_with_sent_table, [row], 1)
+        item[rest_of_series.KEY] = found.get(event["series_master_id"], rest_of_series.UNREAD)
     known = await _written_to(lookup, host)
     if tell and not known:
         raise ValueError(STRANGER_PROPOSAL if asked.do == "propose_time" else STRANGER)
@@ -1135,8 +1147,8 @@ async def _answer(
         span = _new_span(asked, event)
         if span is None:
             raise ValueError("That is the meeting's time already: propose another, or accept it.")
-        if row.get("allowNewTimeProposals") is False:
-            item["action"], item["warnings"] = "decline", [PROPOSALS_OFF]
+        if no_proposals:
+            item["action"], item["warnings"] = action, [PROPOSALS_OFF]
             said["proposal"] = (
                 "The organizer turned proposals off for this meeting, so this declines it. Only "
                 "your note tells them a time that works: give it there."
@@ -1147,8 +1159,7 @@ async def _answer(
                 "end": shapes.when_at(span[1], zone),
             }
     said["organizer"] = host
-    response = (row.get("responseStatus") or {}).get("response")
-    if item["action"] in RESPONSE and response == RESPONSE[item["action"]]:
+    if answered_so:
         return Made(item, [], said, "The meeting is answered that way already: nothing to send.")
     return Made(item, [], said)
 
@@ -1371,10 +1382,14 @@ def _also_changed(item: Mapping[str, Any], live: Live, classified: Mapping[str, 
     return what
 
 
-def settle(claim: Claim, index: int, item: Mapping[str, Any], live: Live) -> dict | None:
+def settle(
+    claim: Claim, index: int, item: Mapping[str, Any], live: Live, turned: bool = False
+) -> dict | None:
     """One item against its event as read now, before any write: its ``ItemResult`` when
     there is nothing to write (gone, or already so), ``None`` to go ahead. Anything
-    material that changed refuses the whole plan (§5.10 step 4)."""
+    material that changed refuses the whole plan (§5.10 step 4). ``turned``: its answer as
+    read now is only what this plan's answer to another occurrence did
+    (``rest_of_series``), so it is not ``already_so``; everything else is held the same."""
     event, action = item["event"], item["action"]
     body = live.body
     classified = None if body is None else _as_classified(body, claim.plan["account"])
@@ -1390,7 +1405,7 @@ def settle(claim: Claim, index: int, item: Mapping[str, Any], live: Live) -> dic
         after={"recurrence_end": item["after"]["recurrence_end"]}
         if action == "end_series"
         else None,
-        response=RESPONSE.get(action),
+        response=None if turned else RESPONSE.get(action),
     )
     if verdict.status == "gone":
         return act.item_result_for(claim, index, "gone", "already_gone", GONE)

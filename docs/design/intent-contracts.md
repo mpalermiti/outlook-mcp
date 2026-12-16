@@ -302,7 +302,7 @@ Ceilings, in counted requests. The read tools' arithmetic is on their pages in �
 | follow_up | 6 | |
 | save_contact | 10 | |
 | schedule, change_meeting | 25. As built, schedule's is 10; with people (7b) 18 (§12.12) | change_meeting 13, as built (§12.9) |
-| clear_time | 30 | 15 (§12.11) |
+| clear_time | 30 | 15, or as many as fill the 30 with `tentative` on days of series (§12.11) |
 | answer_invites | 30; 40 from 7b step 0 (review of #309, S5: headroom); 110 from 7b-2 step 4 (a series named by its id is looked for on the default calendar, then for its next occurrence) | 108 (§12.10) |
 | tidy | 30, or 130 with `has_unsubscribe_header` when P-F5 fails (§4.3) | |
 | undo | 5; as built 40 + 2 per reversal, at most 240, 1 more per event (the view that lists it; 7b-2 step 4, when a receipt first names many), and 10 more for the inbox rules listing when a rule is undone (at most 250; §5.4, §12.12) | 82 for 20 events (§12.10) |
@@ -943,14 +943,16 @@ items: list[{event: EventRef, organizer: Who, answer, send_response,
              clashes_with: list[{id, start: When, end: When}],   always [] (what clashes is left out)
              notify: list[address],   [organizer] when send_response is true, else []
                                       (decided in 7b step 0, §12.10)
-             next?: When, last_day?: date | null}][≤20]   a series: its first occurrence
+             next?: When, last_day?: date | null,   a series: its first occurrence
                                       answered here, and the last day it can fall on (as built)
+             series_response?}][≤20]  one occurrence accepted or answered tentative: below
 left_out: {reason: count}             every one left out (as built)
 agent_wrote: {note: string | null}    a note needs send_response: true
 needs: calendar_write; plus {mail_send, "answer invitations", emails: true}
        when send_response is true
 ```
 - Stranger invites always go to `skipped`.
+- **`series_response`** (as built, 2026-12-16): `"unanswered"`, `"answered"` or `"unread"`, whether anyone has answered the series one occurrence is of, as its master reads. It is there exactly when an item accepts, answers tentative or proposes a time for an `occurrence` or `exception`, in this type, clear_time and change_meeting, and all items of one series agree. `says` takes the line about the rest of the series from it (§12.10).
 - With `unless_clash`, clashing invites go to `skipped` with reason `clash`; the answer's `skipped` section names up to five events each clashes with.
 - The full page is §12.10.
 
@@ -2776,7 +2778,7 @@ An event read without an `attendees` list counts as having attendees (7a nit 7).
 5. `update`: "Rename it «T»", "Where: «place»".
 6. `update` with people: "Adds: a@example.com (first time), b@example.org", continued "Also adds: …"; "Removes: c@example.com", continued "Also removes: …". People added and removed are named in full, and an added lookalike gets its two lines (§9.3).
 7. An answer: "Organizer: host@example.com".
-8. "Every occurrence of the series", for `scope: "series"`; "No occurrence after Fri 18 Dec 2026", for `end_series` (the date given may be a day the series skips, so it is never called the last one's). It is a date in the zone the time line names.
+8. "Every occurrence of the series", for `scope: "series"`; "No occurrence after Fri 18 Dec 2026", for `end_series` (the date given may be a day the series skips, so it is never called the last one's). It is a date in the zone the time line names. For one occurrence accepted, answered tentative or given a new time to propose, in a series nobody has answered: "Outlook marks the rest of the series tentative" (§12.10, *One day of an unanswered series*).
 9. "Note: «…»", with its length when the slot changes it.
 10. The warnings, one line each: "Overlaps 2 other events"; "Proposals are off, so this declines instead"; "You haven't written to this organizer". That the organizer isn't told is line 1's, said once (**decided in step 3b**).
 
@@ -2787,8 +2789,8 @@ An event read without an `attendees` list counts as having attendees (7a nit 7).
 | `update` | effect 1, event 1, was and now 2, zone 1, rename 1, place 1, overlaps 1 = 8, or 7 with the zone on a time line. "Every occurrence of the series" never meets a new time, which a series refuses. That leaves no line, or one, for people; a change of people alone has 5 of the 8 for them |
 | `cancel`, `skip` | effect 1, event 1, when 1, zone 1, series 1, note 1 = 6 |
 | `end_series` | effect 1, event 1, when 1, zone 1, last date 1 = 5 |
-| an answer | effect 1, event 1, when 1, zone 1, organizer 1, series 1, note or stranger 1 = 7 (a stranger's is never told, so it takes no note) |
-| `propose_time` | effect 1, event 1, when 1, proposes 1, zone 1, organizer 1, note 1, overlaps 1 = 8; with proposals off, effect 1, event 1, when 1, zone 1, organizer 1, note 1, proposals off 1 = 7 |
+| an answer | effect 1, event 1, when 1, zone 1, organizer 1, series (every occurrence, or the rest of it) 1, note or stranger 1 = 7 (a stranger's is never told, so it takes no note) |
+| `propose_time` | effect 1, event 1, when 1, proposes 1, zone 1, organizer 1, note 1, overlaps 1 = 8. For one occurrence of a series nobody has answered, the rest of the series 1 = 9: refused when it needs every one of them, a plan without the note; with proposals off, effect 1, event 1, when 1, zone 1, organizer 1, note 1, proposals off 1 = 7 |
 
 **Carry-out** (`run_change_meeting`, the type's one runner, which either act tool runs: §12.8):
 - **Reads (§5.10 step 4):** the event (a series' master is the one its plan names) and whether the calendar the plan found still lists it and is still the user's (§5.4). Each row of §5.10's table applies, and the route is recomputed from the live reads.
@@ -2830,6 +2832,7 @@ An event read without an `attendees` list counts as having attendees (7a nit 7).
 - **`understood` also says** `organizer` (whom an answer concerns), `new_to_you` (how many on the meeting the user never wrote to), `first_time_unconfirmed`, `not_invited` and `not_on_the_event` (people left out of `add` and `remove`, with why), `title` (a name taken as the event's own), and `proposal` (a proposal that became a decline).
 - **The `conflicts` section is there only for a new or proposed time:** without one the calendar isn't read, and no section claims it is free.
 - **The runner's pieces take one item each** (`read_live`, `facts_of`, `settle`, `write_item`), for answer_invites and clear_time.
+- **One occurrence accepted, answered tentative or proposed a time** (2026-12-16): the series' master is read for its answer, in one request with the first page of sent mail, and `says` has the line about the rest of the series (§12.10). One request more is counted, none more goes out, and the longest planning stays 15: an answer reads no new people. A proposal that would need a ninth line is refused as any plan here is ("Change fewer things at once"). It takes a zone with a line of its own, a note and an overlap together.
 - **Measured:** 13 requests to plan at the longest (ceiling 25), 4 to carry out (ceiling 6). Cancelling a meeting of 12 answers in 2,440 characters, adding six people to one in 3,139. The tool costs 272 proxy tokens, over the ~200 target: its schema alone is 171 (eight actions, thirteen arguments), and the description names both roles' actions.
 - **Live, 2026-12-15:** `tests/test_live_intent_change_meeting_own.py` (`live_write`: skipping, ending a series, changing and deleting an event of one's own) passed: 3 tests, 0 sends, nothing left behind. It ran before the last date became the person's (review S1, above) and in one zone, UTC, so a series kept in another zone than the plan's is proven on the fake only.
 - **Live, 2026-12-15, between two personal accounts: all three files passed.**
@@ -2895,19 +2898,21 @@ An event read without an `attendees` list counts as having attendees (7a nit 7).
 3. The organizers, with counts, as tidy shows senders: "From: sam@example.com (2), kim@example.org", continued "Also from: …", then "And 3 more organizers" when they don't fit. They are existing participants, all people the user has written to (the rule above §12.7).
 4. "Between Mon 8 Dec and Fri 19 Dec 2026" (local dates), ending ", and later" when a series it answers goes on past the last date shown (review S5).
 5. "Includes 1 series: every occurrence is answered", when an item is a series master.
-6. "Note: «…»".
-7. What was left out, in fixed short words and a fixed order, packed into at most two lines ("Left out: …", then "Also left out: …"). The words are "3 from strangers", "1 with a warning" (a blocking warning), "2 already answered", "1 yours", "1 on other calendars", "2 clashing" and "30 past 20". When they don't fit, one line takes their place: "Left out: 35 invitations, listed in the answer" (review S5). A long list of what was left out never refuses a plan.
+6. "Outlook marks the rest of the series tentative", when an item accepts, or answers tentative, one occurrence of a series nobody has answered (as built: *One day of an unanswered series*, below).
+7. "Note: «…»".
+8. What was left out, in fixed short words and a fixed order, packed into at most two lines ("Left out: …", then "Also left out: …"). The words are "3 from strangers", "1 with a warning" (a blocking warning), "2 already answered", "1 yours", "1 on other calendars", "2 clashing" and "30 past 20". When they don't fit, one line takes their place: "Left out: 35 invitations, listed in the answer" (review S5). A long list of what was left out never refuses a plan.
 
-**Line budget, recounted at 8** (step 4; it was counted against 10). The effect, who is told, the dates, the series and the note are 5 lines at most, and each is there only when it applies.
-- **The organizers get at least 2 lines,** and whatever else is free. The last one ends ", and 12 more organizers" when they don't all fit, and the answer's `invites` section lists every one. An address is never cut: one too long for a line is counted with the rest.
+**Line budget, recounted at 8** (step 4; it was counted against 10). The effect, who is told, the dates, the series, the rest of a series and the note are 6 lines at most, and each is there only when it applies.
+- **The organizers get at least 2 lines,** and whatever else is free; 1 in the fullest plan, which names both a series and one occurrence of another. The last one ends ", and 12 more organizers" when they don't all fit, and the answer's `invites` section lists every one. An address is never cut: one too long for a line is counted with the rest.
 - **What was left out gets 1 line, and a second only when there is room.** Its one line, when the words don't fit, is the count: "Left out: 35 invitations, listed in the answer".
 - **The zone** ends the dates line when it fits.
 
-| | effect | told | dates | series | note | left out | organizers |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| the fullest | 1 | 1 | 1 | 1 | 1 | 1 | 2 |
-| no series, no note | 1 | 1 | 1 | — | — | 1 or 2 | 4 or 3 |
-| nothing left out either | 1 | 1 | 1 | — | — | — | 5 |
+| | effect | told | dates | series | the rest | note | left out | organizers |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| the fullest | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| a series, or one occurrence of one | 1 | 1 | 1 | 1 in all | | 1 | 1 | 2 |
+| no series, no note | 1 | 1 | 1 | — | — | — | 1 or 2 | 4 or 3 |
+| nothing left out either | 1 | 1 | 1 | — | — | — | — | 5 |
 
 So no answer_invites plan is refused for its length: every one left out or not named is counted, and every answer is in line 1's count.
 
@@ -2923,6 +2928,7 @@ So no answer_invites plan is refused for its length: every one left out or not n
 - `event_ids`: the batch 20, a view each to find them on the default calendar 20, the sent table 3, Q7 5, and the clash view 2: 50. A series is found by one of its occurrences, 1 more, and then looked up for its next one, 2 at most (one `$batch` for the next 31 days, and one for later for those with none there): 108 for 20 of them, without the clash view. Measured: 101, with one page of sent mail and no search;
 - one not on the default calendar costs the same, however many calendars there are: none is listed;
 - a daily or weekly series with none in those 31 days and more than 100 after them: a page for each 100 more, since the next occurrence is the earliest of them all and `/instances` promises no order. One whose pages can't all be read is left out (`unreadable`), never shown with a date that could be wrong;
+- whether anyone has answered the series of each occurrence named, 1 a series, read last and only with the requests left, so it never stops a plan. Measured for one occurrence of each of 20 series with a clash view: 73; when the batches don't confirm immutable ids, 16 of the 20 are read and the total is 110;
 - past the ceiling nothing is planned, and the error says to name fewer at once;
 - `from` and `all_known`: the view 2, the series masters at most 20 (one batch), the sent table 3, Q7 5. Their view is also the clash view.
 
@@ -2970,7 +2976,13 @@ With `unless_clash` and `event_ids`, the invitations must lie within 31 days of 
 - **An occurrence moved by this plan** can give its siblings a new version. A sibling whose version alone moved is written under the new one; any other difference is `changed_since`. This holds across calls: the store keeps a digest of what each event held when the plan was first checked (no content), so a run cut short after it moved one occurrence of a series is finished by the same call. Only what was never written is ever tried, so nothing moves twice. An event no run has read as planned has no digest, and a new version of it refuses the plan.
 - **The receipt** has a `cannot_undo` entry for each answer that told someone. One that told nobody leaves none, as in change_meeting.
 
-*Tests:* this page's list, in `test_intent_answer_invites.py`. *Live:* `test_live_intent_many_events_queries.py` (`live`, read-only: the calendar each event is found on), `test_live_intent_many_events.py` (`live_send`, 9; P-SI1 a's decline) and `test_live_intent_answer_times.py` (`live_send`, 2; P-LAT1's response half). Not run.
+*One day of an unanswered series* (`intents/rest_of_series.py`, 2026-12-16; also clear_time's and change_meeting's):
+- **What Outlook.com does** (measured, §14): accepting one occurrence, or answering it tentative, turns the series and every other occurrence tentative. Declining one changes no other. The answers measured told no one, and the organizer's side showed none of it; what a told answer says of the other occurrences isn't measured.
+- **Said before approval:** "Outlook marks the rest of the series tentative", or "… the rest of 3 series tentative". It is never there for a decline, a whole series, a single event, or a series already answered. Each series' master is read once for its answer. One that can't be read is never guessed at: "Outlook may mark the rest of the series tentative", or, with others that were read, "Outlook marks the rest of 1 or 2 series tentative". An unreadable one never refuses a plan. If the series is answered between the plan and the carry-out, the plan still holds.
+- **Each occurrence still gets its own answer.** Before, a plan answering several days "tentative" wrote the first, found the others tentative, and called them `already_so`: only one day's answer went to the organizer. Now an occurrence that this plan is to answer tentative is written even when it reads so, if this plan answered, or may have answered (`unknown_outcome`), another one of its series first. It holds across calls, as for a move. Everything else about it is still checked: its time, organizer, people, name and calendar, and whether it has begun.
+- **`already_so` stays** for one that read as answered before this plan changed its series (the store keeps that), for a series it didn't touch, when the other occurrence's answer was refused, and for `accept`, since no answer makes another occurrence read as accepted. **What can't be told apart:** an occurrence the person marks tentative themselves after this plan's first answer. It gets the answer they approved.
+
+*Tests:* this page's list, in `test_intent_answer_invites.py`. *Live:* `test_live_intent_many_events_queries.py` (`live`, read-only: the calendar each event is found on), `test_live_intent_many_events.py` (`live_send`, 9; P-SI1 a's decline) and `test_live_intent_answer_times.py` (`live_send`, 2; P-LAT1's response half). Not run, but for the last: it ran on 2026-12-16, before the fix above, and found what it fixes (§14).
 
 ### 12.11 `outlook_clear_time`
 
@@ -3032,13 +3044,14 @@ Then:
   - The user's own events without attendees get a line each when room is left, and otherwise share one: "And 3 of your own events, from Mon 15 Dec 2026 11:00". They email no one, and undo patches them back.
   - Then "Within your working hours; others' time not known";
 - "Times in America/Los_Angeles";
+- for `tentative`, "Outlook marks the rest of the series tentative" when it answers one occurrence of a series nobody has answered (§12.10, *One day of an unanswered series*);
 - "Note: «…»";
 - what was left out, in fixed short words packed into at most two lines ("Left out: 2 yours, 1 all day, 1 from strangers", then "Also left out: …"). The words are "N yours", "N not yours", "N all day", "N from strangers", "N with a warning", "N already so", "N with no free slot" and "N past 20". When they don't fit, one line takes their place: "Left out: 9 events, listed in the answer". A long list of what was left out never refuses a plan.
 
 **Line budget, recounted at 8** (step 4; it was counted against 10). Every kind of effect is counted on a line, with everyone it could email; nothing that emails someone is left out of a count. The zone ends the window's line when it fits, and takes one of its own otherwise. What was left out gets 1 line, and a second only when there is room.
 - **`cancel` names the meetings it cancels,** by title and in start order, one a line ("Cancel «Standup»"), on the lines left after the effects, the window and the note. When they don't all fit, the last ends " and 4 more, listed in the answer". A title is cut by its slot. The own events it deletes are counted, not named: they email no one, and the answer lists them.
 - **`move` gives every meeting with attendees its own line** with its new time, or the plan is refused: "Move fewer meetings at once". The user's own events each have a line when all of them fit; otherwise none does, and their effect line says from when: "Move 6 events of your own, from Mon 7 Dec 2026 10:00".
-- **`decline` and `tentative`** have room to spare.
+- **`decline`** has room to spare; `tentative` uses all 8 at the fullest, with the line about the rest of a series.
 
 | | effects | window | zone | hours | note | left out | lines for the events |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -3046,7 +3059,8 @@ Then:
 | `cancel`, meetings alone, the zone on the window's line | 1 | 1 | — | — | — | — | 6 |
 | `move`, the fullest | 2 | 1 | 1 | 1 | — | 1 | 2 |
 | `move`, meetings alone, the zone on the window's line | 1 | 1 | — | 1 | — | — | 5 |
-| `decline`, `tentative`, the fullest | 2 | 1 | 1 | — | 1 | 2 | — |
+| `decline`, the fullest | 2 | 1 | 1 | — | 1 | 2 | — |
+| `tentative`, the fullest | 2, and the rest of the series 1 | 1 | 1 | — | 1 | 2 | — |
 
 `cancel`'s four effect lines (cancel, delete, decline, who is told) would leave none for a title in the fullest plan. There, and only there, who is told joins the line it is about: "Can't be undone: decline 1 invitation, each organizer told". So at least one meeting cancelled is always named.
 
@@ -3058,7 +3072,8 @@ Then:
 - the view 2;
 - the sent table 3;
 - Q7 5 for the organizers, and 5 for the people on the user's own meetings;
-- a move answers no organizer, and reads the working hours 1 and `move_to`'s view 2: 13.
+- a move answers no organizer, and reads the working hours 1 and `move_to`'s view 2: 13;
+- `tentative` also reads each series it answers an occurrence of, in one request with the first page of sent mail. It reads as many as leave 9 for the sent table (3, and 1 more when the eventMessage cast is refused) and the searches (5), so it can fill the 30. One past that counts as not read: the line says "may".
 
 To carry out, 2 × events + 2, plus 2 for a move's view (§12.8; as built 7 × events + 4, plus the 2; §12.10). To undo 20 moves: 42 to plan and 61 to carry out, or 82 and 101 when the batches don't confirm immutable ids; the ceilings are 100 and 104. Working hours aren't read again: the slots were planned inside them.
 
@@ -3077,7 +3092,7 @@ To carry out, 2 × events + 2, plus 2 for a move's view (§12.8; as built 7 × e
 **As built (7b-2 step 4)** (`intents/clear_time.py`, over `many_events.py`; carrying out is §12.10's As built). Where the build makes a choice this page doesn't, it takes the one that emails fewer people, or refuses.
 - **More is left out, and said:** an event already begun (`begun`), since cancelling or moving it would email people who are in it, and one that begins before its turn comes is left alone as well (§12.10, *Carrying out*); and one Graph didn't give in full (`unreadable`). An all-day event is left out whatever it shows. One shown as free, cancelled or declined is not looked at.
 - **A window of more than 200 events is refused,** rather than cleared in part.
-- **`understood.new_to_you`** says how many of the people on the user's own meetings that this emails the user never wrote to, each once, found as change_meeting finds them: the sent table, then a search for each of the first five it doesn't hold. Anyone past those counts as new. It is there whenever such people are emailed, 0 included. Planning still makes 15 requests at most.
+- **`understood.new_to_you`** says how many of the people on the user's own meetings that this emails the user never wrote to, each once, found as change_meeting finds them: the sent table, then a search for each of the first five it doesn't hold. Anyone past those counts as new. It is there whenever such people are emailed, 0 included. Planning still makes 15 requests at most, `tentative` on days of series apart (above).
 - **Refused before any request:** `tell_organizer: false` with `move`, which answers no one; a note with `move`; `move_to` without `move`, and the reverse; a `move_to` that overlaps `window`.
 - **A note needs a reader:** with nobody to read it (nothing cancelled with attendees, and no one told) the plan is refused. With `tell_organizer: false` it goes with the cancellations alone.
 - **`tell_organizer: false` never quiets a cancellation:** cancelling emails everyone on the meeting, and the summary's first line says so.
@@ -3089,7 +3104,7 @@ To carry out, 2 × events + 2, plus 2 for a move's view (§12.8; as built 7 × e
 - **"; others' time not known"** is on the hours line only when a meeting with attendees moves.
 - **At carry-out** the slots are held to `move_to`'s view as it is then, before any write: a slot taken is `failed`, `slot_taken`; one past what the view gives is `not_attempted`, `slot_unconfirmed`. Both leave that event where it was, and the rest go ahead. Events nobody else is on go first, then those that email people.
 - **What undo can put back:** an event of the user's own that moved, while it is as this left it. Not a meeting whose move emailed people, not a deletion, an answer or a cancellation.
-- **One occurrence of a series** in the window is one item, and only it changes.
+- **One occurrence of a series** in the window is one item, and only it changes. `tentative` is the exception: in a series nobody has answered, Outlook turns the rest tentative, outside the window too, and the summary says so. Two occurrences of it in the window each get their own answer (§12.10).
 
 *Tests:* this page's list, in `test_intent_clear_time.py`. *Live:* `test_live_intent_many_events_queries.py` (`live`, read-only: working hours, and a day that holds events planned, for a cancel and for a move; it skips, saying why, when no day of the next 60 holds one to four of the account's own) and `test_live_intent_many_events.py` (`live_send`). Not run.
 
@@ -3407,7 +3422,7 @@ Fetched 2026-11-26. "Allowed" means the "Delegated (personal Microsoft account)"
 | 3: change_meeting, schedule with people | `live_send` (11) | **P-EC1**: what a cancelled event reads as. **P-B1 (b)**: a stale `If-Match` on an accept. **P-E1**: a proposal reaches the organizer | **P-SI1 (a)'s Sent Items half**: the main account's Sent Items is read after its accept and decline, GET only, at no extra send (decided in step 0). It was a release gate for 1.38, since answer_invites' and clear_time's stranger rule rests on the sent table's letters-only rule, and is closed for all but a decline (2026-12-15): the copies of an invitation and of a cancellation (p56), and of the two answers told (an accept, and a tentative with a proposal), are typed. **The decline's half is open:** step 4's test reads its copy (next rows). **As built** (step 3b): the organizer's file 5 sends, the attendee's 6 at most, so 11 over two runs; P-B1 (b)'s accept asks for no response, so it sends nothing. **Passed, 2026-12-15** (§12.9, As built) |
 | 3: **the no-response check** (review of #309, S8) | `live_send` (**0** by design) | P-SI1's no-response half. The main account answers with `send_response: false` and the pair's inbox count must not change: the check is that **nothing arrives**. It uses invitations the pair has already sent for P-LAT1's response half and step 3, and adds no send. As built, `tests/test_live_intent_change_meeting_attendee.py` makes it three times on the one invitation that test answers, for an untold tentative, accept and decline, each before a told answer of its kind has been sent (step 3b's review, S3). Each time, after as long as a sent response is given to arrive, the pair's Inbox, Junk Email and Deleted Items hold as many messages as before, the marked ones are the same, and the pair's meeting shows the same answer. The proposal and the accept that are told must each arrive alone | a **gate for step 3's merge**: no plan tool may answer anything on the mailbox route (`outlook_carry_out`) before it passes. **Passed, 2026-12-15**, for all three answers |
 | 4: answer_invites, clear_time | `live_send` (10; as built 9) | nothing new: the paths are 3's. As built, `tests/test_live_intent_many_events.py`: the pair invites the main account twice; one plan answers both untold, and nothing arrives; one accepts both, and two acceptances arrive; clear_time declines one and cancels a meeting the main account organizes. **P-SI1 (a)'s decline half**, the release gate still open: the told decline's copy in Sent Items must carry a meeting type (GET only, no extra send) | two reads new here, `live`, no sends: which calendar an event read by its id is found on, for events of the default one and of another, and the working hours (`tests/test_live_intent_many_events_queries.py`). The four `live_send` files of steps 3 and 4, and 7a's `test_live_intent_schedule_people.py`, check the first on an event of their own before anything is sent |
-| P-LAT1's response half | `live_send` (2) | **P-LAT1**, responses: the time per answer, extrapolated to 20 (above). Each answer goes without a response, so the run also asserts that the pair receives none of them (the no-response check). As built, `tests/test_live_intent_answer_times.py`: the pair sends one invitation, to a daily series of ten, and one cancellation takes it back, so it makes 2 sends and leaves nothing behind. **It times ten occurrences of one series**, each answered by its own id, not ten separate invitations: those would cost 20 sends over two days. What it can't show is whether Outlook takes longer over separate meetings | |
+| P-LAT1's response half | `live_send` (2) | **P-LAT1**, responses: the time per answer, extrapolated to 20 (above). Each answer goes without a response, so the run also asserts that the pair receives none of them (the no-response check). As built, `tests/test_live_intent_answer_times.py`: the pair sends one invitation, to a daily series of ten, and one cancellation takes it back, so it makes 2 sends and leaves nothing behind. **It times ten occurrences of one series**, each answered by its own id, not ten separate invitations: those would cost 20 sends over two days. What it can't show is whether Outlook takes longer over separate meetings | **What one answer does to the rest of a series** (2026-12-16; this test, and the evals probes p64 and p65, immutable ids, every answer untold). In a series nobody has answered (the master and each occurrence `notResponded`): accepting one occurrence makes it an `exception`, `accepted` and busy, and turns the master and every other occurrence `tentativelyAccepted`, still listed, shown tentative. Answering one tentative does the same to the rest. Declining one takes it off the calendar and changes no other. The organizer's side shows no answer. The first run's ten answers ended `done` once and `already_so` nine times; the fix is in §12.10, As built, and the test now asks for ten `done`. **Not run since.** Not measured: the same with answers that are told, and with a proposal |
 | Leftovers that send nothing | `live_write` (0) | **P-MK1**: how soon the marker filter finds a new event (0, 1, 5 and 30 s). **P-T1**: one `transactionId` twice never makes two events. Both are schedule's fast-retry guards | |
 
 About 47 sends in all (step 2's check rose from 4 to 10, with its positive control), about 66 with reruns. As built, step 4 makes 9 and P-LAT1 2, so about 38, about 57 with reruns. The plan's own estimate was 41 and about 60: 7b-1 about 18 with reruns, now about 24, and 7b-2 about 45.
@@ -3535,7 +3550,7 @@ This lands in the same commit as the first tool that uses the plan store. It rep
 | The read-receipt setting (§12.12, S7) | the check that clears `mark_read` and `delete` rules needs the main test account's Outlook.com read-receipt setting on "always send a response". Graph can't set it; a person does, by hand, as two writes on the account's day. The same person opens the positive-control message by hand; without its receipt the run is void (R2-3) | before step 2's live run; until then those rules stay refused |
 | P-RL1, the S5 read-receipt question | §14's 7b table: one run, with the read-receipt setting above. Until the check passes with it, tidy's `mark_read` and `delete` rules stay refused (§12.12) | 7b-1 step 2 |
 | P-EC1, P-B1 (b), P-E1, P-SI1 (a)'s Sent Items half, the no-response check | §14's 7b table. **All passed on 2026-12-15** (§12.9, As built), but for P-SI1 (a)'s decline: no decline was told. That half of the release gate for 1.38 is **open** until step 4's `tests/test_live_intent_many_events.py` has run. P-B1 (b) put `If-Match` on the three answers (step 4); on `/cancel` it stays unmeasured, with the read just before as the precondition | **done** |
-| P-LAT1's response half, P-MK1, P-T1 | §14's 7b table. P-LAT1's is written (step 4, `tests/test_live_intent_answer_times.py`) and not run | 7b-2 |
+| P-LAT1's response half, P-MK1, P-T1 | §14's 7b table. P-LAT1's ran on 2026-12-16 (step 4, `tests/test_live_intent_answer_times.py`) and showed what one answer does to the rest of a series; it runs again with the fix, which also gives the times | 7b-2 |
 | Which calendar an event read by its id is on | Settled by p60 (§5.4): only a calendar's own view says. Step 4 looks for each event on the default calendar, when it was named by its id and again at carry-out (§12.10). `tests/test_live_intent_many_events_queries.py` checks both on real events, GET only. Every `live_send` file that plans a change to an event first checks it on an event of its own that nobody else is on, and stops there if it fails: nothing is sent | **built**; the live files have not run |
 | INSTRUCTIONS at 3,968 of 4,000 characters (measured with every group loaded; `test_intent_guidance.py`); 3,979 after 7b step 1 | 7b's guidance (send only what compose returned; a far-reaching plan needs the person's yes) replaces text rather than adding it (§12.7). Step 1's is in (§12.7, As built) | each 7b step that adds a bullet |
 | Schema budget | the 13 intent tools use 2,289 proxy tokens. The 5 new tools come to about 800, at about 200 each, and each PR raises the ceiling by what it adds, naming it in `test_tool_surface_budget.py`. Step 1: `outlook_send` 104, the 14 at 2,394; 103 and 2,393 once `handle` replaced `draft_id` (after P-UI1); 94 and 2,375 on merging 1.36.2 (a one-row description, `additionalProperties: false`). Step 2: `outlook_carry_out_far_reaching` 122, the 15 at 2,515 (ceiling 2,516); 114 and 2,490 on merging 1.36.2 (carry_out's one-row description, `additionalProperties: false`), ceiling 2,508. Step 3a: no new tool, schedule's description one token longer, the 15 at 2,506, no raise. Step 3b: `outlook_change_meeting` 272, the 16 at 2,781 (ceiling 2,782). Step 4: `outlook_answer_invites` 205 and `outlook_clear_time` 187, the 18 at 3,173 (ceiling 3,174) | done: 7b adds no more tools |

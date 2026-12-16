@@ -259,6 +259,90 @@ async def test_one_item_for_each_occurrence_in_the_window(box, plan_store):
     assert writes(box) == [("POST", f"{EVENT}{eid(11)}/cancel")]
 
 
+REST = "Outlook marks the rest of the series tentative"
+
+
+def asked(box, n: int, hour: float = 10, **kwargs) -> None:
+    """A series someone invited the user to, with an occurrence on Friday."""
+    box.series(n, host=HOST, first=friday(hour), minutes=30, **kwargs)
+
+
+def rest_lines(env) -> list[str]:
+    return [line for line in says(env) if line.startswith("Outlook ")]
+
+
+def master_reads(box) -> list:
+    """The reads of a series for its answer alone."""
+    return [r for r in box.graph.operations if r.params.get("$select") == "responseStatus"]
+
+
+async def test_tentative_on_one_day_of_a_series_says_what_outlook_does(box, plan_store):
+    """The rest of it is outside the window, and reads as tentative after: said before."""
+    asked(box, 10)
+    env = await plan(box, plan_store, "tentative")
+    assert says(env) == [
+        "Can't be undone: say tentative to 1 invitation",
+        "Each organizer is told",
+        "Window: Fri 4 Dec 00:00 to Sat 5 Dec 2026 00:00",
+        "Times in America/Los_Angeles",
+        REST,
+    ]
+    (read,) = master_reads(box)
+    assert read.in_batch  # with the first page of sent mail
+    await carry(box, plan_store, env)
+    left = {n: box.events[eid(n)]["responseStatus"]["response"] for n in (10, 12, 13)}
+    assert set(left.values()) == {"tentativelyAccepted"}
+
+
+async def test_two_days_of_a_series_are_each_answered(box, plan_store):
+    """The first answer turns the second tentative, and tells the organizer of itself."""
+    two_of_a_series(box, host=HOST)
+    env = await plan(box, plan_store, "tentative")
+    assert rest_lines(env) == [REST] and len(master_reads(box)) == 1
+    done = await carry(box, plan_store, env)
+    assert statuses(done) == [("done", None)] * 2
+    assert box.told == [frozenset({HOST})] * 2
+
+
+NO_REST = {
+    "declined": ("decline", lambda box: asked(box, 10), 0),
+    "declined to clear the time": ("cancel", lambda box: asked(box, 10), 0),
+    "one event": ("tentative", lambda box: invite(box, 1, 10), 0),
+    "answered": ("tentative", lambda box: asked(box, 10, response="accepted"), 1),
+    "the rest was turned already": (
+        "tentative",
+        lambda box: (asked(box, 10, response="tentativelyAccepted"), invite(box, 1, 12)),
+        0,
+    ),
+}
+
+
+@pytest.mark.parametrize(("how", "make", "read"), NO_REST.values(), ids=NO_REST)
+async def test_nothing_is_said_of_the_rest_when_nothing_happens_to_it(
+    box, plan_store, how, make, read
+):
+    make(box)
+    env = await plan(box, plan_store, how)
+    assert env["outcome"] == "planned" and rest_lines(env) == []
+    assert len(master_reads(box)) == read
+
+
+async def test_a_series_it_cannot_read_may_change(box, plan_store):
+    asked(box, 10)
+    asked(box, 20, 12)
+    read = type(box)._get_event
+    box.graph.on(
+        r"/me/events/([^/]+)",
+        lambda seen, match: (
+            error(503, "ServiceUnavailable")
+            if match.group(1) == eid(20)
+            else read(box, seen, match)
+        ),
+    )
+    env = await plan(box, plan_store, "tentative")
+    assert rest_lines(env) == ["Outlook marks the rest of 1 or 2 series tentative"]
+
+
 # ── What is in the window, and what is left out ───────────────────────────
 
 
@@ -712,6 +796,27 @@ async def test_the_line_budget_of_each_how(box, plan_store, how):
     assert fits(says(env))
 
 
+async def test_the_fullest_tentative_still_says_what_happens_to_the_rest(box, plan_store):
+    """A window in a zone that needs its own line, several series, a note, and two lines of
+    what was left out: 8 lines, and none is cut."""
+    for n in range(3):
+        asked(box, 10 * (n + 1), 10 + n)
+    for n in range(90, 120):
+        invite(box, n, 14, host=STRANGER)
+    own(box, 120, 15)
+    own(box, 121, 12).update(isAllDay=True)
+    invite(box, 122, 16, response="tentativelyAccepted")
+    unreadable = invite(box, 123, 17)
+    unreadable["@odata.etag"] = None
+    for n in range(130, 150):
+        invite(box, n, 18)
+    config = Config(timezone="America/Argentina/ComodRivadavia")
+    window = "2026-12-04T10:00:00/2026-12-05T11:30:00"
+    env = await plan(box, plan_store, "tentative", window=window, config=config, note="N" * 400)
+    assert fits(says(env)) and len(says(env)) == SAYS_MAX_LINES
+    assert rest_lines(env) == ["Outlook marks the rest of 3 series tentative"]
+
+
 async def test_the_answer_lists_each_event_by_the_number_skip_takes(box, plan_store):
     a_friday(box)
     env = await plan(box, plan_store)
@@ -1022,9 +1127,10 @@ def after(n: int, box) -> plans.ActDeadline:
     return Deadline()
 
 
-def two_of_a_series(box) -> None:
+def two_of_a_series(box, host: str | None = None) -> None:
     """Two occurrences of one series on Friday; moving one gives the other a new version."""
-    box.series(10, first=friday(10), attendees=(SAM,), subject="Standup")
+    whose = {"host": host} if host else {"attendees": (SAM,)}
+    box.series(10, first=friday(10), subject="Standup", **whose)
     box.events[eid(12)].update(
         start={"dateTime": utc(friday(14)), "timeZone": "UTC"},
         end={"dateTime": utc(friday(15)), "timeZone": "UTC"},
@@ -1337,6 +1443,40 @@ async def test_the_most_planning_asks_for(box, plan_store, how, most):
     assert env["understood"]["new_to_you"] == 6
 
 
+@pytest.mark.parametrize("cast", [True, False])
+async def test_the_most_a_tentative_plan_asks_for(box, plan_store, cast):
+    """20 series read with the first page of sent mail, and what must follow still fits:
+    the sent table read again without its cast, its other pages, and five searches. Past
+    that a series isn't read, and the line says it may change too."""
+    full = [letter(["sam@example.com"], sender=ACCOUNT)] * 100
+
+    def pages(seen, match):
+        if seen.search:
+            return {"value": [letter([seen.search], sender=ACCOUNT)] if HOST in seen.search else []}
+        if not cast and "eventMessage" in (seen.params.get("$select") or ""):
+            return error(400, "BadRequest")
+        n = int(seen.params.get("$skip") or 0)
+        link = f"https://graph.microsoft.com/v1.0/me/mailFolders/sentitems/messages?$skip={n + 1}"
+        return {"value": full, "@odata.nextLink": link}
+
+    box.graph.on("/me/mailFolders/sentitems/messages", pages)
+    box.sent = [letter([SAM], sender=ACCOUNT)]
+    for n in range(21):
+        box.series(
+            100 + 10 * n,
+            host=SAM if n < 20 else STRANGER,
+            first=friday(8) + 30 * n,
+            minutes=20,
+            count=1,
+        )
+    for n in range(4):
+        invite(box, n + 1, 19, host=f"s{n}@example.net")
+    env = await plan(box, plan_store, "tentative")
+    assert len(items(plan_store, env)) == 20
+    assert env["graph_requests"] == 29 + (not cast) <= budget.CEILINGS[TOOL]
+    assert rest_lines(env) == ["Outlook marks the rest of 20 series tentative"]
+
+
 # ── The plan type's own check ─────────────────────────────────────────────
 
 TAMPERED = {
@@ -1397,4 +1537,28 @@ async def test_a_plan_that_breaks_a_rule_is_never_stored(box, plan_store, how, c
     change(good)
     with pytest.raises((ValueError, TypeError, KeyError)):
         good["route"], good["needs"] = plans.route(good), plans.needs(good)
+        plans.validate_plan({**good, "says": clear_time.summarize(good)})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda p: p["items"][0].pop("series_response"),
+        lambda p: [item.update(series_response="tentative") for item in p["items"][:2]],
+        lambda p: p["items"][1].update(series_response="answered"),
+        lambda p: p["items"][2].update(series_response="unanswered"),
+        lambda p: (
+            p.update(how="decline"),
+            [item.update(action="decline") for item in p["items"]],
+        ),
+    ],
+    ids=["not said", "not a word for it", "two answers", "of one event", "of a decline"],
+)
+async def test_what_a_plan_says_of_a_series_is_never_stored_wrong(box, plan_store, change):
+    two_of_a_series(box, host=HOST)
+    invite(box, 1, 16)
+    good = stored(plan_store, await plan(box, plan_store, "tentative"))
+    plans.validate_plan(good)
+    change(good)
+    with pytest.raises((ValueError, TypeError, KeyError)):
         plans.validate_plan({**good, "says": clear_time.summarize(good)})
