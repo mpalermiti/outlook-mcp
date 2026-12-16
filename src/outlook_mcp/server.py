@@ -2723,7 +2723,7 @@ async def outlook_answer_invites(
     tell_organizer: bool = True,
 ) -> dict:
     """Plan one answer to up to 20 invitations. Changes nothing: returns `says` to approve
-    and a plan_id. Choose them by event_ids, from (an address), or all_known: true, from
+    and a plan_id. Choose by event_ids, from (an address), or all_known: true, from
     everyone you've written to; the last two read the next 30 days. Strangers' are never
     answered. unless_clash leaves out what overlaps something."""
     return await intent_answer_invites.plan_answers(
