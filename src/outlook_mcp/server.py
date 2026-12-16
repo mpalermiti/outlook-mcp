@@ -621,7 +621,7 @@ async def outlook_search_mail(
     cursor: str | None = None,
     concise: bool = False,
 ) -> dict:
-    """Full-text search mail with KQL across all folders (or one, if `folder` is set).
+    """Full-text KQL search in `folder`, or all folders except Junk Email and Deleted Items.
 
     Use this for "find emails about X"; use outlook_list_inbox for structured filters scoped to a
     single folder.
