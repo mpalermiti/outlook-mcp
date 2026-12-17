@@ -30,7 +30,7 @@ These are intent tools, still an opt-in preview. Without the `intents` group, th
 **Checked live**, between two personal accounts:
 - Passed on 2026-12-15: inviting people, changing and cancelling a meeting, answering one, proposing a time, and that an answer asked to tell no one sends nothing.
 - Passed on 2026-12-16: ten answers in one plan, telling no one, in 9.2 seconds (the third of the three runs above).
-- Several answers that tell the organizers, and clearing a window: TBD.
+- Passed on 2026-12-17: two answers in one plan that told the organizers, and clearing a window that held an invitation and a meeting of the account's own. Each answer, decline and cancellation arrived once. Moving a meeting other people are in with `outlook_clear_time` hasn't been run live.
 - The project's eval on 2026-12-17: 16 calendar requests, each run twice, with writes kept dry. The intent tools did what was asked in 28 of 32 runs, 1.34.0's classic tools in 22. One request couldn't be scored for the classic tools; without it, 26 of 30 against 22 of 30.
 
 ### Added
