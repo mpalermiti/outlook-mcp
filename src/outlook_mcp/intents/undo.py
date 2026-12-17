@@ -995,11 +995,13 @@ def _preview(plan: Mapping[str, Any]) -> dict:
 
 
 def _planning_limit(todo: list[Mapping[str, Any]]) -> int:
-    """The requests planning may make (§1.8): 40, 2 per reversal read by its id, and the
-    inbox rules listing's ``RULE_PAGES`` when a rule is read (once, however many rules),
-    within the tool's ceiling: 250, a receipt's 100 changes and its rule's listing."""
+    """The requests planning may make (§1.8): 40, 2 per reversal read by its id, 1 more per
+    event (the calendar view that lists it), and the inbox rules listing's ``RULE_PAGES``
+    when a rule is read (once, however many rules), within the tool's ceiling: 250, a
+    receipt's 100 changes and its rule's listing."""
     rules = sum(1 for rev in todo if rev["kind"] == "rule")
-    share = 40 + 2 * (len(todo) - rules) + (inbox_rules.RULE_PAGES if rules else 0)
+    views = sum(1 for rev in todo if rev["kind"] == "event")
+    share = 40 + 2 * (len(todo) - rules) + views + (inbox_rules.RULE_PAGES if rules else 0)
     return min(budget.CEILINGS[TOOL], share)
 
 
@@ -1354,7 +1356,11 @@ async def run_undo(graph: IntentGraph, claim: Claim, deadline: plans.ActDeadline
         if any(r["op"] in ("move_back", "draft_to_deleted_items") for r in revs):
             known = await tidy.well_known_ids(graph)
         reads = await read_items(graph, revs, carrying=True)
-        facts: dict[int, Any] = {}
+        # ``None``: nothing will be written to it. An event an earlier call put back, or
+        # one left out, isn't read again, and must not refuse the rest.
+        facts: dict[int, Any] = dict.fromkeys(
+            i for i, item in enumerate(items) if item["kind"] == "event"
+        )
         for rev, live in zip(revs, reads, strict=True):
             if rev["kind"] == "event":
                 facts[rev["index"]] = (

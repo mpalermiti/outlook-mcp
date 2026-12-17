@@ -127,8 +127,25 @@ UNDO_LEFT_OUT = (
     "folder_in_bin",
     "folder_unusable",
 )
+# Why an event was left out of a plan over many (§12.10, §12.11): whose it is, no slot to
+# move it to, it has begun, a series whose clashes can't all be checked, or something the
+# plan needs to know that Graph didn't give.
+MANY_EVENTS_LEFT_OUT = (
+    "yours",
+    "not_yours",
+    "not_your_calendar",
+    "no_free_slot",
+    "begun",
+    "series_unchecked",
+    "unreadable",
+)
 # Why an item was left out of a plan (§5.1).
-SKIPPED_REASONS = WARNING_CODES | {"over_cap", "clash", "already_so"} | set(UNDO_LEFT_OUT)
+SKIPPED_REASONS = (
+    WARNING_CODES
+    | {"over_cap", "clash", "already_so"}
+    | set(UNDO_LEFT_OUT)
+    | set(MANY_EVENTS_LEFT_OUT)
+)
 FLAG_STATUSES = ("notFlagged", "flagged", "complete")
 _ENUMS: dict[str, frozenset[str]] = {
     "role": frozenset(ROLES),

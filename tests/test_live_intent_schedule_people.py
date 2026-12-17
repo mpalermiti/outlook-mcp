@@ -44,6 +44,7 @@ from outlook_mcp.intents.transport import IntentGraph
 from outlook_mcp.permissions import CATEGORY_CALENDAR_WRITE, CATEGORY_MAIL_SEND
 from outlook_mcp.tools.calendar_write import delete_event
 from tests.conftest import LIVE_SEND_SUBJECT
+from tests.live_change_meeting import calendar_is_told
 from tests.live_guard import settings_from
 
 pytestmark = [pytest.mark.live_send, pytest.mark.asyncio]
@@ -190,6 +191,9 @@ async def test_an_invitation_then_a_change_reach_the_pair(client, config, me, se
     plan_store = store.PlanStore()
     event_id = None
     try:
+        # The change below goes ahead only if the calendar lists the event.
+        await calendar_is_told(client, config, marker)
+
         # ── Create with one invitee ──
         env = await _plan(
             client, config, me, plan_store, _slot(17), people=[pair], body=BODY, **common

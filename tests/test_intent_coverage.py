@@ -584,7 +584,14 @@ def test_descriptions_claim_no_more_than_the_answer_holds():
     while it reads at most five."""
     # The read tools: the private tools write, and answer with a receipt, not coverage;
     # the plan tools (read-only too) answer with a plan, and the act tool with its items.
-    plan_tools = {"outlook_tidy", "outlook_schedule", "outlook_change_meeting", "outlook_undo"}
+    plan_tools = {
+        "outlook_tidy",
+        "outlook_schedule",
+        "outlook_change_meeting",
+        "outlook_answer_invites",
+        "outlook_clear_time",
+        "outlook_undo",
+    }
     intent = [
         n
         for n, g in toolsets.TOOL_GROUPS.items()

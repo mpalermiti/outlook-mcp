@@ -47,7 +47,7 @@ import pytest
 
 from outlook_mcp.auth import saved_username
 from outlook_mcp.errors import GraphAPIError
-from outlook_mcp.intents import change_meeting, ids, resolver, store
+from outlook_mcp.intents import change_meeting, ids, store
 from outlook_mcp.intents.budget import RequestBudget
 from outlook_mcp.intents.people import is_meeting_type
 from outlook_mcp.intents.transport import IntentGraph
@@ -164,15 +164,6 @@ async def _stale_accept(client, event_id: str, stale: str) -> str:
     return "taken: the header is ignored"
 
 
-async def _responses_sent(client, marker: str) -> list[dict]:
-    """The main account's Sent Items rows for its answers, read with the sent table's own
-    query."""
-    async with IntentGraph(client.credential, RequestBudget(5)) as graph:
-        body = await graph.get(resolver.SENT_PATH, {**resolver._SENT_QUERY, "$top": 25})
-    rows = [r for r in body.get("value") or [] if marker in (r.get("subject") or "")]
-    return [r for r in rows if r["subject"] != f"{marker} letter"]
-
-
 async def test_an_invitation_is_answered_in_every_way(client, send_config, me, sends, pair_mailbox):
     """Six sends at most."""
     reason = sends.reserve(SENDS)
@@ -196,6 +187,7 @@ async def test_an_invitation_is_answered_in_every_way(client, send_config, me, s
         return (await live.event(client, event_id))["responseStatus"]["response"]
 
     try:
+        await live.calendar_is_told(client, config, marker)
         sends.authorize("the pair's invitation", [settings.account], to=settings.account)
         invited = True
         pair_mailbox.run("pair", "invite", "--marker", marker, "--allow-send")
@@ -268,7 +260,7 @@ async def test_an_invitation_is_answered_in_every_way(client, send_config, me, s
             live.observe("a declined invitation leaves the calendar: no told decline was sent")
 
         # ── The responses in Sent Items are no letters (P-SI1 a) ──
-        rows = await _responses_sent(client, marker)
+        rows = await live.responses_sent(client, marker)
         live.observe(f"P-SI1 a, {len(rows)} told responses left a copy in Sent Items")
         # By its type alone: an English subject prefix would hide a localized one's gap.
         typed = all(is_meeting_type(r) for r in rows)

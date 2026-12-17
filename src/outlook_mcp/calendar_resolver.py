@@ -285,8 +285,9 @@ async def still_on(
 ) -> list[bool]:
     """For each ``(event, calendar)``, whether the calendar ``event_calendars`` found it on
     (its id, ``None`` for the default one) still lists it and is still the user's own: what
-    a carry-out checks of its plan. No other calendar is looked at, so an event moved since
-    is ``False``, as is one on someone else's calendar, which is never read."""
+    a carry-out checks of its plan, and a plan that takes only the default calendar's
+    events. No other calendar is looked at, so an event moved since is ``False``, as is one
+    on someone else's calendar, which is never read."""
     sought = await _sought(reads, [event for event, _ in placed])
     calendars = [calendar for _, calendar in placed]
     own = await _own_calendars(reads) if any(calendars) else []

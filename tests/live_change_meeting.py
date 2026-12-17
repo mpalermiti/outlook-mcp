@@ -15,10 +15,12 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from kiota_abstractions.api_error import APIError
 
+from outlook_mcp.calendar_resolver import event_calendars, still_on
 from outlook_mcp.errors import PlanRefusedError
-from outlook_mcp.intents import act, change_meeting
+from outlook_mcp.intents import act, change_meeting, many_events, resolver
 from outlook_mcp.intents.budget import RequestBudget
 from outlook_mcp.intents.transport import IntentGraph
+from outlook_mcp.tools.calendar_write import create_event, delete_event
 from tests.live_guard import settings_from
 
 TOOLS = frozenset({"outlook_change_meeting", "outlook_carry_out", "outlook_carry_out_far_reaching"})
@@ -33,6 +35,8 @@ EVERYWHERE = (*RECEIVED, "--folder", "sentitems")
 # How often a change is planned: Outlook.com can save an event again by itself shortly
 # after a write (found live, 7a step 4), and a moved etag refuses the change.
 CARRY_TRIES = 3
+# How often an event just made is looked for on its calendar, 5 seconds apart.
+PLACE_TRIES = 12
 
 
 def observe(what: str) -> None:
@@ -130,6 +134,15 @@ async def events_titled(client, title: str, day: datetime, days: int = 1) -> lis
     return [row for row in body.get("value") or [] if row.get("subject") == title]
 
 
+async def responses_sent(client, marker: str) -> list[dict]:
+    """The account's Sent Items rows for its answers to ``marker``'s meetings, read with
+    the sent table's own query."""
+    async with IntentGraph(client.credential, RequestBudget(5)) as graph:
+        body = await graph.get(resolver.SENT_PATH, {**resolver._SENT_QUERY, "$top": 25})
+    rows = [r for r in body.get("value") or [] if marker in (r.get("subject") or "")]
+    return [r for r in rows if r["subject"] != f"{marker} letter"]
+
+
 async def purge_deleted(client, event_id: str) -> None:
     """Remove a deleted or cancelled event for good. Outlook.com moves one to Deleted
     Items, where ``/me/events`` no longer reaches it (found live, 7a step 4)."""
@@ -139,6 +152,49 @@ async def purge_deleted(client, event_id: str) -> None:
     except APIError as error:
         if error.response_status_code != 404:
             raise
+
+
+async def calendar_is_told(client, config, marker: str, *, daily: bool = False) -> None:
+    """Fail here, before anything is sent, if an event named by its id isn't found on the
+    default calendar: no plan by id, and no carry-out, would go ahead. One marked event
+    nobody else is on, made, read as the tools read it, and removed. With ``daily`` it is a
+    series of two days, and each day is named by its own id too."""
+    start, title, days = slot(6), f"{marker} placed", 2 if daily else 0
+    series = {
+        "pattern": {"type": "daily", "interval": 1},
+        "range": {
+            "type": "numbered",
+            "startDate": start.date().isoformat(),
+            "numberOfOccurrences": days,
+        },
+    }
+    made = await create_event(
+        client.sdk_client,
+        subject=title,
+        start=f"{typed(start)}:00",
+        end=f"{typed(start + timedelta(minutes=30))}:00",
+        timezone="UTC",
+        body=BODY,
+        recurrence=series if daily else None,
+        config=config,
+    )
+    try:
+        for _ in range(PLACE_TRIES):
+            named = [made["event_id"]]
+            if daily:
+                named += [row["id"] for row in await events_titled(client, title, start, days)]
+            async with IntentGraph(client.credential, RequestBudget(40)) as graph:
+                rows = [await graph.get(*many_events.event_read(ref)) for ref in named]
+                planning = await event_calendars(graph, rows)
+                carrying = await still_on(graph, [(row, None) for row in rows])
+            found = planning == [(True, None)] * len(rows) and all(carrying)
+            if found and len(named) == 1 + days:
+                return
+            await asyncio.sleep(5)
+        pytest.fail("an event of the account's own was not found on its default calendar")
+    finally:
+        await delete_event(client.sdk_client, made["event_id"], config=config)
+        await purge_deleted(client, made["event_id"])
 
 
 def only(row: dict, address: str) -> bool:

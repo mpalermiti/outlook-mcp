@@ -121,6 +121,8 @@ class _Entry:
     outcome: str | None = None
     results: list[dict] | None = field(default=None, repr=False)
     receipts: list[dict] | None = field(default=None, repr=False)
+    # What an item's event held when a run first read it as planned: a digest, no content.
+    seen: dict[int, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)
@@ -488,6 +490,20 @@ class Claim:
         with self._store._lock:
             return {i: _EARLIER[s] for i, s in enumerate(self._entry.units) if s != PENDING}
 
+    def now(self) -> datetime:
+        """The time as the store tells it, at the moment of asking."""
+        return self._store._clock()
+
+    def saw(self, index: int, digest: str) -> None:
+        """Keep what an item read as, for a later run of this plan (``seen``)."""
+        with self._store._lock:
+            self._holding()
+            self._entry.seen[index] = digest
+
+    def seen(self, index: int) -> str | None:
+        with self._store._lock:
+            return self._entry.seen.get(index)
+
     def check_live_route(self, live: plans.LiveFacts) -> None:
         """§5.10 step 4: refuse when live state makes the route stricter than this tool's."""
         plans.check_live_route(self.plan, self.tool, live)
@@ -545,8 +561,9 @@ class Claim:
         """Record the run's ``ItemResult``s and receipts; return the outcome.
 
         ``finished`` unless an item failed or wasn't tried, which leaves ``partly``
-        for a rerun. A finished plan's outcome and receipts are kept until it
-        expires, for a repeat call with the same summary.
+        for a rerun, or the plan as it was when nothing in it has been done, or may have
+        been: a later refusal never says part of it was. A finished plan's outcome and
+        receipts are kept until it expires, for a repeat call with the same summary.
         """
         with self._store._lock:
             self._holding()
@@ -561,7 +578,11 @@ class Claim:
             unfinished = any(r["status"] in _UNFINISHED for r in results)
             self._keep_skips()
             entry = self._entry
-            entry.state = PARTLY if unfinished else FINISHED
+            untouched = not {DONE, IN_FLIGHT} & set(entry.units)
+            if unfinished and untouched:
+                entry.state = self._prior
+            else:
+                entry.state = PARTLY if unfinished else FINISHED
             entry.outcome = outcome
             entry.results = json.loads(json.dumps(results))
             entry.receipts = json.loads(json.dumps(made)) if made else None
@@ -582,7 +603,8 @@ class Claim:
                 self._entry.state = PARTLY if self._wrote else self._prior
 
     def _keep_skips(self) -> None:
-        """This run did something: its skips become final for every later run."""
+        """This run did something, or said what it left out: its skips become final for
+        every later run."""
         for index in self.skip:
             if self._entry.units[index] == PENDING:
                 self._entry.units[index] = SKIPPED

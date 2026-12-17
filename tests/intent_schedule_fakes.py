@@ -24,7 +24,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from outlook_mcp.intents.schedule import zone_of
-from tests.intent_fakes import GRAPH, FakeGraph, error, kql_matches, page
+from tests.intent_fakes import GRAPH, FakeGraph, _paged, error, kql_matches, page
 from tests.intent_tidy_fakes import ACCOUNT, NOW, TidyMailbox
 
 PRIMARY = "AAMkCalPrimary"
@@ -600,9 +600,15 @@ class MeetingBox(OutlookComBox):
     master's edited and deleted occurrences, which a read gives only when ``$select`` names
     them. ``told`` lists everyone each write emailed, one entry a write: the attendees of a
     meeting its organizer changes (the old list and the new), or the organizer of one that
-    is answered with a response. What Graph really sends is the live tests' to show."""
+    is answered with a response. An answer with a stale ``If-Match`` is refused, and a
+    declined invitation leaves the calendar, as Outlook.com does both (live, 2026-12-15).
+    One occurrence accepted or marked tentative turns the rest of a series nobody has
+    answered tentative; one declined changes no other (live, 2026-12-16; ``_spread``).
+    What Graph really sends is the live tests' to show. ``latest_first`` turns round the
+    order ``/instances`` gives a series' occurrences in: Graph's isn't documented."""
 
     told: list[frozenset[str]] = field(default_factory=list)
+    latest_first: bool = False
 
     def invitation(self, n: int, *, host: str = HOST, response: str = "none", **kwargs) -> dict:
         kwargs.setdefault("attendees", (ACCOUNT, "kim@example.org"))
@@ -669,9 +675,8 @@ class MeetingBox(OutlookComBox):
             and _parse(e["start"]["dateTime"]) <= end
             and _parse(e["end"]["dateTime"]) >= start
         ]
-        rows.sort(key=lambda e: e["start"]["dateTime"])
-        top = int(seen.params.get("$top") or 10)
-        return page([self._selected(e, seen) for e in rows[:top]])
+        rows.sort(key=lambda e: e["start"]["dateTime"], reverse=self.latest_first)
+        return _paged([self._selected(e, seen) for e in rows], seen, seen.path)
 
     def _patch_event(self, seen, match):
         row = self.events.get(match.group(1))
@@ -722,8 +727,108 @@ class MeetingBox(OutlookComBox):
             return error(404, "ErrorItemNotFound")
         if row["isOrganizer"] is True:
             return error(400, "ErrorInvalidRequest", "You can't respond to your own meeting")
+        if self._stale(seen, row):  # held on an answer too (P-B1 b, live 2026-12-15)
+            return error(412, "ErrorIrresolvableConflict")
         if seen.body.get("sendResponse", True):
             self._tell({row["organizer"]["emailAddress"]["address"]})
+        if match.group(2) == "decline":  # it leaves the calendar (live, 2026-12-15)
+            for other in [e for e in self.events.values() if e["seriesMasterId"] == row["id"]]:
+                del self.events[other["id"]]
+            del self.events[row["id"]]
+            return self._answer(seen, (202, None))
         row["responseStatus"] = {"response": _ANSWERS[match.group(2)], "time": utc(0)}
         row["@odata.etag"] = self.etag()
+        self._spread(row)
         return self._answer(seen, (202, None))
+
+    def _spread(self, row: dict) -> None:
+        """What accepting one occurrence, or answering it tentative, does in a series nobody
+        has answered: that one becomes an exception, and the series itself and every other
+        occurrence read as tentative, though the organizer is told of none of them. In a
+        series answered already nothing else changes here: that isn't measured."""
+        master = self.events.get(row["seriesMasterId"] or "")
+        if master is None:
+            return
+        accepted = row["responseStatus"]["response"] == "accepted"
+        row["type"], row["showAs"] = "exception", "busy" if accepted else "tentative"
+        if master["responseStatus"]["response"] not in ("none", "notResponded"):
+            return
+        for other in self.events.values():
+            if other is master or (other["seriesMasterId"] == master["id"] and other is not row):
+                other["responseStatus"] = {"response": "tentativelyAccepted", "time": utc(0)}
+                other["showAs"] = "tentative"
+                other["@odata.etag"] = self.etag()
+
+
+# ── Many events at once (§12.10, §12.11) ──────────────────────────────────
+
+WORKING_HOURS = {
+    "daysOfWeek": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+    "startTime": "09:00:00.0000000",
+    "endTime": "17:00:00.0000000",
+    "timeZone": {"name": "Pacific Standard Time"},
+}
+
+
+@dataclass
+class ManyBox(MeetingBox):
+    """MeetingBox with what a plan over many events reads: a calendar view in start order
+    that answers its ``$select``, and the mailbox's working hours.
+    ``on_write`` is called before each write is made, with how many came before it. With
+    ``siblings``, moving one occurrence gives its series' others a new version, and
+    nothing else, as a series kept in one item would."""
+
+    working_hours: dict | tuple = field(default_factory=lambda: dict(WORKING_HOURS))
+    on_write: object = None
+    siblings: bool = False
+
+    def fake(self) -> FakeGraph:
+        graph = super().fake()
+        graph.on(r"/me/mailboxSettings/workingHours", self._working_hours)
+        return graph
+
+    def _working_hours(self, seen, match):
+        return self.working_hours
+
+    def _view(self, seen, match):
+        """The tools ask for the view in start order; the calendar lookup only searches it."""
+        looking = seen.params.get("$select") == "id,seriesMasterId"
+        assert looking or seen.params.get("$orderby") == "start/dateTime"
+        answer = super()._view(seen, match)
+        if isinstance(answer, dict):
+            answer["value"] = [self._selected(self.events[e["id"]], seen) for e in answer["value"]]
+        return answer
+
+    def _get_event(self, seen, match):
+        """Asked for its calendar too, an event names the default one, whichever it is on:
+        what Outlook.com answers (p60)."""
+        answer = super()._get_event(seen, match)
+        if isinstance(answer, dict) and "calendar" in (seen.params.get("$expand") or ""):
+            answer["calendar"] = {"id": self._default()["id"]}
+        return answer
+
+    def _writing(self) -> None:
+        if callable(self.on_write):
+            self.on_write(len(self.writes))
+
+    def _patch_event(self, seen, match):
+        self._writing()
+        answer = super()._patch_event(seen, match)
+        row = self.events.get(match.group(1), {})
+        if self.siblings and row.get("seriesMasterId"):
+            for other in self.events.values():
+                if other["seriesMasterId"] == row["seriesMasterId"] and other is not row:
+                    other["@odata.etag"] = self.etag()
+        return answer
+
+    def _delete_event(self, seen, match):
+        self._writing()
+        return super()._delete_event(seen, match)
+
+    def _cancel_event(self, seen, match):
+        self._writing()
+        return super()._cancel_event(seen, match)
+
+    def _answer_event(self, seen, match):
+        self._writing()
+        return super()._answer_event(seen, match)

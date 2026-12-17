@@ -64,6 +64,7 @@ from outlook_mcp.intents import (
     preconditions,
     private,
     receipts,
+    rest_of_series,
     shapes,
 )
 from outlook_mcp.intents import schedule as events
@@ -79,6 +80,7 @@ from outlook_mcp.intents.envelope import (
 )
 from outlook_mcp.intents.people import plain_address
 from outlook_mcp.intents.resolver import Lookup
+from outlook_mcp.intents.rest_of_series import ONE_OF_A_SERIES
 from outlook_mcp.intents.says import PROMPT_WIDTH, SAYS_MAX_LINES, cleaned, display_width, slot_line
 from outlook_mcp.intents.shapes import Field
 from outlook_mcp.intents.transport import IntentGraph, counted
@@ -107,14 +109,13 @@ NEAR = timedelta(days=2)
 PROPOSALS_OFF = "no_new_time_proposals"
 
 # What each answer reads as in Graph's `responseStatus`.
-_RESPONSE = {"accept": "accepted", "decline": "declined", "tentative": "tentativelyAccepted"}
+RESPONSE = {"accept": "accepted", "decline": "declined", "tentative": "tentativelyAccepted"}
 _ANSWER_PATH = {
     "accept": "accept",
     "decline": "decline",
     "tentative": "tentativelyAccept",
     "propose_time": "tentativelyAccept",
 }
-_ONE_OF_A_SERIES = ("occurrence", "exception")
 # Which `do` takes each argument.
 _TAKEN_BY = {
     "start": ("update", "propose_time"),
@@ -192,6 +193,8 @@ CHANGE_LESS = (
     f"{_TOO_MANY_LINES}. Change fewer things at once: the time, title and place in one plan, "
     "the people in another. If the people alone are too many, change fewer at once."
 )
+# A proposal reaches a ninth line only with a note, for one day of an unanswered series.
+NOTE_LESS = f"{_TOO_MANY_LINES}. Leave out the note: the proposal fits without it."
 CANT_NAME = (
     "This plan can't name everyone it would add, remove or answer ({reason}), so nothing was "
     "planned. Do it in Outlook."
@@ -201,6 +204,7 @@ UNRECORDABLE = (
     "Change it in Outlook."
 )
 GONE = "Already cancelled or deleted: nothing was sent."
+NO_VERSION = "Graph gave this event without its version, so nothing was sent. Try again."
 
 
 # ── Typed input (§3, §12.9) ───────────────────────────────────────────────
@@ -228,7 +232,7 @@ class Asked:
     tell: bool
 
 
-def _note(note: object) -> str | None:
+def note_of(note: object) -> str | None:
     if note is None:
         return None
     if not isinstance(note, str):
@@ -292,7 +296,7 @@ def _ask(now: datetime, zone: str, *, meeting: object, do: str, scope: str, **gi
             )
         if do == "propose_time":
             raise ValueError("A proposal is sent to the organizer: leave out tell_organizer.")
-    note = _note(given["note"])
+    note = note_of(given["note"])
     if note is not None and given["tell"] is not True:
         raise ValueError(NOTE_NEEDS_A_RESPONSE)
     title = held = None
@@ -398,14 +402,14 @@ def _refuse_wrong_role(do: str, row: Mapping[str, Any], account: str) -> None:
 
 def _refuse_wrong_scope(asked: Asked, row: Mapping[str, Any]) -> None:
     kind = row.get("type")
-    if asked.scope == SERIES and kind not in (*_ONE_OF_A_SERIES, "seriesMaster"):
+    if asked.scope == SERIES and kind not in (*ONE_OF_A_SERIES, "seriesMaster"):
         raise ValueError("This event doesn't repeat: leave out scope, or cancel it.")
     if asked.scope == OCCURRENCE and kind == "seriesMaster":
         raise ValueError(
             "That id is the whole series'. Pass one occurrence's id (outlook_agenda gives them), "
             "or scope: series to act on every occurrence."
         )
-    if asked.do == "skip" and kind not in _ONE_OF_A_SERIES:
+    if asked.do == "skip" and kind not in ONE_OF_A_SERIES:
         raise ValueError("This event doesn't repeat, so there is no occurrence to skip: cancel it.")
 
 
@@ -595,7 +599,7 @@ def _effect(item: Mapping[str, Any]) -> str:
     people = f"{n} {'person' if n == 1 else 'people'}"
     if action == "propose_time":
         what = "answer tentative and propose a new time"
-    elif action in _RESPONSE:
+    elif action in RESPONSE:
         answer = "answer tentative" if action == "tentative" else action
         told = item["send_response"]
         what = answer + (", telling the organizer" if told else "; the organizer is not told")
@@ -622,7 +626,7 @@ def _event_line(item: Mapping[str, Any]) -> str:
     """ "Meeting «Dinner»", with its length when the slot cuts it. One occurrence of a
     series says that it is one."""
     event = item["event"]
-    if event["type"] in _ONE_OF_A_SERIES:
+    if event["type"] in ONE_OF_A_SERIES:
         label = "One occurrence of"
     else:
         mine = item["role"] == "organizer" and not event["attendees"]
@@ -695,6 +699,7 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
         lines.append(f"No occurrence after {last:%a} {last.day} {last:%b %Y}")
     elif item["scope"] == SERIES:
         lines.append("Every occurrence of the series")
+    lines += rest_of_series.lines(plan["items"])
     if words["note"] is not None:
         lines.append(events.shown_line("Note", words["note"], colon=True))
     if n := len(item["conflicts"]):
@@ -705,7 +710,7 @@ def summarize(plan: Mapping[str, Any]) -> list[str]:
     if not item["event"]["organizer"]["known"]:
         lines.append("You haven't written to this organizer")
     if len(lines) > SAYS_MAX_LINES:
-        raise ValueError(CHANGE_LESS)
+        raise ValueError(NOTE_LESS if item["action"] == "propose_time" else CHANGE_LESS)
     return lines
 
 
@@ -760,16 +765,17 @@ def check(plan: Mapping[str, Any]) -> None:
     event, action, role = item["event"], item["action"], item["role"]
     answering, kind = role == "attendee", event["type"]
     wanted = _ITEM_KEYS | ({"send_response"} if answering else set())
-    optional = {"looks_like", "warnings", "calendar_id"}
+    optional = {"looks_like", "warnings", "calendar_id", rest_of_series.KEY}
     _must(set(item) - optional == wanted, "a change has exactly its own fields")
+    rest_of_series.check(plan["items"])
     _must(set(item["agent_wrote"]) == {"note", "title"}, "the agent's words are a note and a title")
     _must(event["own_calendar"] is True, "only an event on your own calendar is changed")
     note, organizer = item["agent_wrote"]["note"], event["organizer"]
 
     _must((item["scope"] == SERIES) is (kind == "seriesMaster"), "a series plan names its master")
-    _must(action != "skip" or kind in _ONE_OF_A_SERIES, "only an occurrence is skipped")
+    _must(action != "skip" or kind in ONE_OF_A_SERIES, "only an occurrence is skipped")
     _must(
-        action not in ("cancel", "delete") or kind not in _ONE_OF_A_SERIES,
+        action not in ("cancel", "delete") or kind not in ONE_OF_A_SERIES,
         "cancelling one occurrence is skipping it",
     )
     _must(action != "cancel" or event["attendees"], "a meeting that is cancelled has attendees")
@@ -842,6 +848,7 @@ ITEM_FIELDS = {
     "subject_length": Field(_length),
     "looks_like": invitees.LOOKS_LIKE,
     "warnings": Field(_warnings),
+    **rest_of_series.FIELDS,
 }
 plans.register(
     "change_meeting", plans.PlanKind(summarize=summarize, check=check, item_fields=ITEM_FIELDS)
@@ -1125,6 +1132,14 @@ async def _answer(
             raise ValueError(NOTE_WITHHELD)
         tell, said["told"] = False, "allow_categories withholds mail_send"
     host = event["organizer"]["address"]
+    response = (row.get("responseStatus") or {}).get("response")
+    no_proposals = asked.do == "propose_time" and row.get("allowNewTimeProposals") is False
+    action = "decline" if no_proposals else asked.do
+    answered_so = action in RESPONSE and response == RESPONSE[action]
+    if rest_of_series.reaches(action, event["type"]) and not answered_so:
+        # With the first page of sent mail, which the next line reads anyway.
+        found = await rest_of_series.read(lookup.get_many_with_sent_table, [row], 1)
+        item[rest_of_series.KEY] = found.get(event["series_master_id"], rest_of_series.UNREAD)
     known = await _written_to(lookup, host)
     if tell and not known:
         raise ValueError(STRANGER_PROPOSAL if asked.do == "propose_time" else STRANGER)
@@ -1134,8 +1149,8 @@ async def _answer(
         span = _new_span(asked, event)
         if span is None:
             raise ValueError("That is the meeting's time already: propose another, or accept it.")
-        if row.get("allowNewTimeProposals") is False:
-            item["action"], item["warnings"] = "decline", [PROPOSALS_OFF]
+        if no_proposals:
+            item["action"], item["warnings"] = action, [PROPOSALS_OFF]
             said["proposal"] = (
                 "The organizer turned proposals off for this meeting, so this declines it. Only "
                 "your note tells them a time that works: give it there."
@@ -1146,8 +1161,7 @@ async def _answer(
                 "end": shapes.when_at(span[1], zone),
             }
     said["organizer"] = host
-    response = (row.get("responseStatus") or {}).get("response")
-    if item["action"] in _RESPONSE and response == _RESPONSE[item["action"]]:
+    if answered_so:
         return Made(item, [], said, "The meeting is answered that way already: nothing to send.")
     return Made(item, [], said)
 
@@ -1156,7 +1170,7 @@ def _cancel(asked: Asked, item: dict[str, Any]) -> Made:
     """``cancel`` and ``skip``. One occurrence cancelled is one skipped; an event nobody
     else is on is deleted, and there is no one to read a note."""
     event = item["event"]
-    if event["type"] in _ONE_OF_A_SERIES:
+    if event["type"] in ONE_OF_A_SERIES:
         item["action"] = "skip"
     elif not event["attendees"]:
         item["action"] = "delete"
@@ -1258,7 +1272,7 @@ _ROWS = {
     "tentative": "respond",
 }
 # 4xx answers that don't say nothing went out: a 408 can follow a write Graph made, and
-# so can a 409 to a POST, which has no precondition to conflict with.
+# so can a 409 to a POST: a stale version is refused with a 412 (P-B1 b), never a 409.
 _POST_UNSURE = frozenset({408, 409})
 _PATCH_UNSURE = frozenset({408})
 
@@ -1343,7 +1357,7 @@ def _also_changed(item: Mapping[str, Any], live: Live, classified: Mapping[str, 
     if body.get("isOrganizer") is not event["is_organizer"]:
         what.append("who organizes it changed")
     if body.get("type", event["type"]) != event["type"] and not (
-        event["type"] in _ONE_OF_A_SERIES and body.get("type") in _ONE_OF_A_SERIES
+        event["type"] in ONE_OF_A_SERIES and body.get("type") in ONE_OF_A_SERIES
     ):
         what.append("it repeats differently now")
     if body.get("isAllDay") is True:
@@ -1370,10 +1384,14 @@ def _also_changed(item: Mapping[str, Any], live: Live, classified: Mapping[str, 
     return what
 
 
-def settle(claim: Claim, index: int, item: Mapping[str, Any], live: Live) -> dict | None:
+def settle(
+    claim: Claim, index: int, item: Mapping[str, Any], live: Live, turned: bool = False
+) -> dict | None:
     """One item against its event as read now, before any write: its ``ItemResult`` when
     there is nothing to write (gone, or already so), ``None`` to go ahead. Anything
-    material that changed refuses the whole plan (§5.10 step 4)."""
+    material that changed refuses the whole plan (§5.10 step 4). ``turned``: its answer as
+    read now is only what this plan's answer to another occurrence did
+    (``rest_of_series``), so it is not ``already_so``; everything else is held the same."""
     event, action = item["event"], item["action"]
     body = live.body
     classified = None if body is None else _as_classified(body, claim.plan["account"])
@@ -1389,7 +1407,7 @@ def settle(claim: Claim, index: int, item: Mapping[str, Any], live: Live) -> dic
         after={"recurrence_end": item["after"]["recurrence_end"]}
         if action == "end_series"
         else None,
-        response=_RESPONSE.get(action),
+        response=None if turned else RESPONSE.get(action),
     )
     if verdict.status == "gone":
         return act.item_result_for(claim, index, "gone", "already_gone", GONE)
@@ -1444,7 +1462,7 @@ def _received(item: Mapping[str, Any]) -> list[dict]:
     return [receipts.cannot_undo("received", item["event"]["id"])] if item["notify"] else []
 
 
-def _outcome_unknown(
+def outcome_unknown(
     claim: Claim, index: int, item: Mapping[str, Any], code: str | None = None
 ) -> dict:
     """A write whose outcome Graph never gave: in flight for good, never sent again."""
@@ -1460,7 +1478,11 @@ async def write_item(
     graph: IntentGraph, claim: Claim, index: int, item: Mapping[str, Any], live: Live
 ) -> tuple[dict, bool]:
     """One item's one write, after ``settle`` let it through: its ``ItemResult``, and
-    whether the run should stop. Never sent again unless Graph answered 429."""
+    whether the run should stop. Never sent again unless Graph answered 429.
+
+    An answer names the version ``live`` was read with, which Graph holds it to (P-B1 b,
+    live 2026-12-15): one changed since is refused, and no one is told. Not the planned
+    version, which Outlook moves by itself. ``/cancel`` names none: it is unmeasured."""
     event, action, body = item["event"], item["action"], live.body
     path = event_path(event["id"])
     etag = event["etag"]
@@ -1482,8 +1504,12 @@ async def write_item(
         ending = {"recurrence": _ending(body, item["after"]["recurrence_end"])}
         call = lambda: graph.write("PATCH", path, ending, if_match=etag)  # noqa: E731
     elif item["role"] == "attendee":
-        answer = _answer_body(item)
-        call = lambda: graph.write("POST", f"{path}/{_ANSWER_PATH[action]}", answer)  # noqa: E731
+        answer, read = _answer_body(item), private.etag(body.get("@odata.etag"))
+        if read is None:
+            failed = act.item_result_for(claim, index, "failed", "no_version", NO_VERSION)
+            return failed, False
+        to = f"{path}/{_ANSWER_PATH[action]}"
+        call = lambda: graph.write("POST", to, answer, if_match=read)  # noqa: E731
     elif event["attendees"]:
         note = item["agent_wrote"]["note"]
         comment = {} if note is None else {"comment": note}
@@ -1509,7 +1535,7 @@ async def write_item(
         unsure=unsure,
     )
     if done["status"] == "unknown_outcome":
-        return _outcome_unknown(claim, index, item, done["code"]), stop
+        return outcome_unknown(claim, index, item, done["code"]), stop
     return done, stop
 
 
@@ -1521,7 +1547,7 @@ async def run_change_meeting(
     earlier = claim.earlier()
     if earlier.get(0) == "unknown_outcome" and 0 not in claim.skip:
         # An earlier call was cut short during its write: never sent again.
-        return [_outcome_unknown(claim, 0, item)]
+        return [outcome_unknown(claim, 0, item)]
     if 0 in earlier:
         return [act.item_result_for(claim, 0, earlier[0])]
     if 0 in claim.skip:

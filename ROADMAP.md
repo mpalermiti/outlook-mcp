@@ -52,11 +52,12 @@ authority." Predates v1; not a regression.
 
 1.37 (7b part 1) ships `outlook_send`, and `outlook_carry_out_far_reaching` for a tidy
 that adds an inbox rule or a Focused Inbox override and for an undo that deletes a rule
-tidy made. 7b part 2 (1.38) has begun: `outlook_schedule` with people, or on someone
-else's calendar, and `outlook_change_meeting` (change, cancel or end a meeting; answer one,
-or propose a time) are built. Next: answering several invitations at once and clearing
-time, each through `outlook_carry_out_far_reaching`, with its own eval; a rule
-that marks read or deletes still comes back `blocked`. Design: `docs/design/intent-contracts.md` (§5.2, §9.3, decisions D5 and D8), and
+tidy made. 7b part 2 (1.38) is built: `outlook_schedule` with people, or on someone
+else's calendar, `outlook_change_meeting` (change, cancel or end a meeting; answer one,
+or propose a time), `outlook_answer_invites` (one answer to up to 20 invitations) and
+`outlook_clear_time` (free a window by declining, cancelling or moving what is in it),
+each through `outlook_carry_out_far_reaching` when it emails someone. Next: their live
+runs and their eval; a rule that marks read or deletes still comes back `blocked`. Design: `docs/design/intent-contracts.md` (§5.2, §9.3, decisions D5 and D8), and
 7b's pages, §12.7 to §12.13 (#309). Those pages counted their summaries against 10 lines;
 since 1.36.2 a summary has at most 8, and each step recounts its page against 8 before it
 builds (§18).

@@ -48,13 +48,30 @@ CEILINGS = {
     # occurrence of a series, the default calendar's view, the calendar listing, and a view
     # of each other calendar of the user's own), the calendar view for a new time, the sent
     # table (3 pages), five searches of older sent mail, and a series' occurrences round its
-    # new last date (2): 25 (§1.8). Measured: 15 with one other calendar.
+    # new last date (2): 25 (§1.8). Measured: 15 with one other calendar. An answer to one
+    # occurrence reads its series once more, and nothing that only an update reads.
     "outlook_change_meeting": 25,
+    # answer_invites reads two pages of the calendar view and at most 20 series, the sent
+    # table (3 pages) and five searches of older sent mail: 30. Invitations named by id are
+    # looked for on the default calendar, a view each: 20 take 50 with the clash view. A
+    # series named by its id is looked for by an occurrence, and then for its next one,
+    # twice at most: 5 reads each, 108 for 20 of them (§12.10), and 2 over. Last, whether
+    # anyone has answered each series one occurrence of which is named (``rest_of_series``),
+    # with what is left: past that it isn't known, and the summary says "may".
+    "outlook_answer_invites": 110,
+    # clear_time reads two pages of the window's view, the sent table (3), five searches
+    # for organizers and five for the people on the user's meetings: 15. A move answers no
+    # one, and reads the working hours and two pages of where things go: 13 (§12.11).
+    # ``tentative`` also reads each series it answers a day of, as many as leave room for
+    # the sent table and the searches (``clear_time.KNOWN_READS``).
+    "outlook_clear_time": 30,
     # undo reads each item a receipt names once, in `$batch`es (a sub-response that
     # doesn't confirm its id family is read again alone), which calendar lists an event
-    # (as change_meeting does, for the one a receipt names), the well-known folders and
-    # each folder a message goes back to, walked to the top:
-    # 40 + 2 per reversal, at most 100 reversals. A rule tidy made is found in the inbox
+    # (as change_meeting does; a move by clear_time names up to 20), the well-known folders
+    # and each folder a message goes back to, walked to the top:
+    # 40 + 2 per reversal, at most 100 reversals, and 1 more per event: 20 events take 42,
+    # or 82 when the batches don't confirm the id family, one of them on another calendar
+    # of the user's own. A rule tidy made is found in the inbox
     # rules listing instead, read once, at most 10 pages (live, 2026-12-13: a GET of a
     # missing rule answers 500): 10 more. A call uses only its own share.
     "outlook_undo": 250,

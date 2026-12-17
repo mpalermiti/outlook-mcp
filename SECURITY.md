@@ -154,7 +154,15 @@ outlook-mcp is designed with security in mind:
   everyone Outlook could; whoever is added or removed is named in full; the event is read
   again, and any material change since refuses the plan; one write goes out, once. An
   invitation from someone the user has never written to is only answered without telling
-  them, since an answer confirms that the address reads its mail. A rule needs `mail_rules` and
+  them, since an answer confirms that the address reads its mail. And so are an
+  `outlook_answer_invites` and an `outlook_clear_time` plan that email someone (not yet in a
+  release), which act on up to 20 events: the summary counts each kind of effect and
+  everyone it could email, names the organizers answered, the meetings cancelled and each
+  moved meeting's new time, and counts what was left out. A stranger's invitation is never
+  in one, told or not. Every event is read again before anything is written, any material
+  change since refuses the plan, and each is read once more just before its own write: one
+  that changed meanwhile is left alone, none is sent twice, and one that fails stops and
+  hides none of the others. A rule needs `mail_rules` and
   `mailbox_settings_write`, never forwards, redirects or stops the rules after it, and one
   that would mark mail read or delete it is refused in this version. Each plan and each send is approved on its own. A
   summary is at most 8 lines of at most 62 columns as the prompt draws them; both carry-out
