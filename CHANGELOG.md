@@ -22,13 +22,16 @@ These are intent tools, still an opt-in preview. Without the `intents` group, th
 - Accepting one day of a series nobody has answered, or marking it tentative, makes Outlook mark the rest of the series tentative. The summary of any plan that does this says so before you approve: "Outlook marks the rest of the series tentative", or "may mark" when the series couldn't be read. Measured on a personal account on 2026-12-16, with answers that told no one. Declining one day changes no other.
 - When you answer "tentative" for a day Outlook had already turned tentative, does the organizer receive it? TBD: being measured.
 - In one of three live runs that answered ten days of one series, two of the ten answers were refused. They were reported as `failed`. The cause is open; the next run, on the same code, answered all ten. Check each item's result, and plan a failed one again.
+- Say "I can't make trivia, let Jordan know" about a weekly meeting, and the assistant may draft a reply without asking whether you mean one week or all of them. In the eval it did so every time. Nothing is sent until you approve the draft; to be sure, say which date.
+- `outlook_schedule` refuses to invite someone you have never written to if their address is longer than about 40 characters (about 35 for a second such person). Invite them in Outlook instead.
+- When `outlook_clear_time` moves something, it picks the earliest free working hour in the window you move it to, not the same time of day: a lunch can land at 8 AM. The plan gives each new time before you approve. To steer it, give a narrower window to move to.
 - The longest summaries of these plans haven't been measured on Claude Code's approval prompt. They keep to the 8 lines of 62 columns that 1.37.0's longest plans fit in.
 
 **Checked live**, between two personal accounts:
 - Passed on 2026-12-15: inviting people, changing and cancelling a meeting, answering one, proposing a time, and that an answer asked to tell no one sends nothing.
 - Passed on 2026-12-16: ten answers in one plan, telling no one, in 9.2 seconds (the third of the three runs above).
 - Several answers that tell the organizers, and clearing a window: TBD.
-- The project's eval of the meeting tools: TBD.
+- The project's eval on 2026-12-17: 16 calendar requests, each run twice, with writes kept dry. The intent tools did what was asked in 28 of 32 runs, 1.34.0's classic tools in 22. One request couldn't be scored for the classic tools; without it, 26 of 30 against 22 of 30.
 
 ### Added
 - `outlook_read_message` and `outlook_read_messages` return `internet_message_id`, the message's Message-ID header (`<abc@example.com>`), in every format, `concise` included (#315). It is the same in every mailbox the message reached, so it matches one message across accounts or against an exported `.eml`, and `outlook_read_message` takes it back to read the message. It costs no extra request. It is empty when the message has none. The sender writes this header, so it is cleaned of control characters, as the subject is.
