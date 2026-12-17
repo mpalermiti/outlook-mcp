@@ -4,10 +4,77 @@ All notable changes to outlook-graph-mcp are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.38.0] — TBD
+
+Your assistant can now work with meetings other people are in: invite them, move or cancel a meeting, answer one invitation or twenty, and clear an afternoon. Each change starts as a plan. Nothing happens until you approve its summary, which says how many people Outlook will email, or whether the organizers are told.
+
+These are intent tools, still an opt-in preview. Without the `intents` group, three things change: two read tools return a message's Message-ID, `outlook_search_mail` says which folders it skips, and the check that guards other people's calendars now works (**Fixed**, below).
+
+96 tools, up from 93. 71 load by default, as before.
+
+**What to do**
+- Upgrade, then restart your MCP client. You don't need to sign in again: the permissions asked for are the same.
+- To try the meeting tools, run `outlook-mcp toolsets classic,intents` and restart the client.
+- If you set `allow_categories`, a plan that emails someone needs `mail_send` as well as `calendar_write`. If your list has `calendar_write` but not `mail_send`, read **Fixed** too.
+- If you chose "Yes, and don't ask again" for `outlook_carry_out_far_reaching` in Claude Code, take it back (see **Security**). That tool now also emails people.
+
+**Known limits**
+- Accepting one day of a series nobody has answered, or marking it tentative, makes Outlook mark the rest of the series tentative. The summary of any plan that does this says so before you approve: "Outlook marks the rest of the series tentative", or "may mark" when the series couldn't be read. Measured on a personal account on 2026-12-16, with answers that told no one. Declining one day changes no other.
+- When you answer "tentative" for a day Outlook had already turned tentative, does the organizer receive it? TBD: being measured.
+- In one of three live runs that answered ten days of one series, two of the ten answers were refused. They were reported as `failed`. The cause is open; the next run, on the same code, answered all ten. Check each item's result, and plan a failed one again.
+- The longest summaries of these plans haven't been measured on Claude Code's approval prompt. They keep to the 8 lines of 62 columns that 1.37.0's longest plans fit in.
+
+**Checked live**, between two personal accounts:
+- Passed on 2026-12-15: inviting people, changing and cancelling a meeting, answering one, proposing a time, and that an answer asked to tell no one sends nothing.
+- Passed on 2026-12-16: ten answers in one plan, telling no one, in 9.2 seconds (the third of the three runs above).
+- Several answers that tell the organizers, and clearing a window: TBD.
+- The project's eval of the meeting tools: TBD.
 
 ### Added
-- `outlook_read_message` and `outlook_read_messages` return `internet_message_id`, the message's Message-ID header (`<abc@example.com>`), in every format, `concise` included (#315). It is the same in every mailbox the message reached, so it matches one message across accounts or against an exported `.eml`, and either tool's answer can be read back by it with `outlook_read_message`. Graph already sends it, so it costs no extra request. It is empty when the message has none. The sender writes this header, so it is cleaned of control characters as the subject is.
+- `outlook_read_message` and `outlook_read_messages` return `internet_message_id`, the message's Message-ID header (`<abc@example.com>`), in every format, `concise` included (#315). It is the same in every mailbox the message reached, so it matches one message across accounts or against an exported `.eml`, and `outlook_read_message` takes it back to read the message. It costs no extra request. It is empty when the message has none. The sender writes this header, so it is cleaned of control characters, as the subject is.
+
+### Added (preview)
+- **Invite people with `outlook_schedule`.** Plans that invite people, change an event with attendees, or write to a calendar someone else owns can now be carried out. They were shown for review only.
+  - `people` takes up to 50 addresses. The summary names every one in full, marked "(first time)" or "(lookalike)" after a check of your Sent Items, with what a lookalike looks like. It never says "and 2 more".
+  - A plan that can't name everybody in its 8 lines is refused, and says what to do: invite fewer, add them in Outlook, or leave out the place, the note or `show_as`; for a change, make the change and add the people as two plans. A first-time address takes about a line, so the simplest invitation holds six of them. People you have written to share lines.
+  - Your own address and people already on the event are left out of the invitation, and `understood.not_invited` says so. People already on it are counted in the summary, not named.
+  - The first line says what can't be undone: "Can't be undone: invite 3 people to «Lunch»", "Can't be undone: email this change to 5 people", or, on someone else's calendar, "Can't be undone: add the event «Lunch»" and "On someone else's calendar: its owner sees it". A title too long for that line gets one of its own, with its length.
+  - A change sends only what changes, and keeps everyone already on the meeting.
+  - When `key` is an event's id, or names a meeting someone else organizes, it points to `outlook_change_meeting`.
+  - Planning takes at most 18 requests, up from 10.
+- **Change one meeting with `outlook_change_meeting`.** It takes the event's id, never words.
+  - Your own event: `update` (a new time, title or place, people added or removed), `cancel`, `skip` one occurrence, or `end_series` after a date. A meeting you're invited to: `accept`, `decline`, `tentative`, or `propose_time`. The event says which you are; the other side's actions are refused, naming the organizer.
+  - The first line says what happens and how many people Outlook emails: "Can't be undone: cancel it, emailing all 5 attendees". Everyone who could be emailed is counted, also when only people are added or removed, so the number is never too low. Those added or removed are named by address, marked as in `outlook_schedule`. A plan that needs more than 8 lines is refused, saying how to split it.
+  - When the organizer turned proposals off, `propose_time` is planned as a decline with your note, and the summary says so.
+  - `end_after` is a date in your time zone, the one the summary shows, also when the series is kept in another. The occurrences on or before it stay.
+  - Not in this version: all-day events, events on someone else's calendar, a new time for a whole series, ending a series that has edited or deleted occurrences (Outlook would put them back as they were), and adding or removing people on one.
+- **Answer up to 20 invitations with `outlook_answer_invites`.**
+  - `answer` is `accept`, `decline` or `tentative`. Choose the invitations one way: `event_ids`, `from` (one address, never a name), or `all_known: true` (everyone you have written to). The last two take the unanswered ones of the next 30 days.
+  - The summary says how many invitations, whether the organizers are told, who they are, between which dates, the note, and what was left out, counted by reason. Organizers that don't all fit end "and 3 more organizers"; the answer lists every one.
+  - Left out: strangers' invitations, an organizer with a lookalike or other blocking warning, your own events, anything your default calendar doesn't list (also when named by its id), all-day invitations, those already answered that way, and, past 20, the latest.
+  - `unless_clash` leaves out an invitation that overlaps something you are busy with, or an earlier one in the same plan. It also leaves out a whole series, since the occurrences past what was read can't be checked: answer it without `unless_clash`, or pass the ids of its occurrences.
+  - A series still unanswered is answered once, for every occurrence, and the summary says so. An unanswered occurrence of an answered series is answered alone. A series you name by its id shows its next occurrence, not the date it first began.
+  - Several days of one series answered in one plan each get their own answer, also those Outlook marked tentative after the first.
+- **Free a window of time with `outlook_clear_time`.**
+  - `window` is up to 14 days of your primary calendar, at most 20 events. Events shown as free, declined or cancelled take no time and aren't touched. All-day events and those already begun are left alone.
+  - `how` is `decline` or `tentative` (the invitations; your own events stay), `cancel` (invitations declined, your meetings cancelled, your events nobody else is on deleted) or `move` (your own events, to `move_to`; the invitations stay).
+  - The summary gives each kind of effect its own line and counts everyone it could email: "Can't be undone: cancel 2 meetings, emailing 7 people". It names the meetings it cancels, in order, and ends "and 3 more, listed in the answer" when they don't all fit. Each meeting it moves has a line with its new time; a plan whose meetings don't all fit is refused.
+  - A moved event goes to the earliest free slot of its own length in `move_to`, inside the working hours set in your mailbox (Monday to Friday, 09:00 to 17:00, when they can't be read; the summary says which). Other people's free time isn't checked, and the summary says so.
+  - Events nobody else is on go first. A new time taken since leaves that event where it was. A move cut short is finished by the same call, two occurrences of one series included.
+- **What all four share**
+  - *Who carries it out.* Whatever emails someone, or is on someone else's calendar, needs `calendar_write` and `mail_send`, checked when planning and again before any request when carrying out, and goes to `outlook_carry_out_far_reaching`. The rest goes to `outlook_carry_out`.
+  - *Without `mail_send`,* an answer to an invitation is planned without telling the organizer, and says so. An invitation to others, a proposal, a cancellation, a change that emails people, or a note with an answer comes back for review only.
+  - *Strangers.* An answer tells the organizer that your address reads its mail. So an invitation from someone you have never written to is left out by `outlook_answer_invites` and `outlook_clear_time`, told or not, and `outlook_change_meeting` answers it only with `tell_organizer: false`. Only a letter to the organizer's exact address in Sent Items makes them known; having accepted before doesn't.
+  - *Read again first.* The event and whose calendar it is on are read again before anything is written. If it moved, was renamed, or has other attendees, another organizer or another calendar, the plan is refused and nothing is sent. One cancelled or deleted since is reported.
+  - *Many events.* Each is its own write, read once more just before it. One that changed meanwhile, or has begun by its turn, is left alone and reported, so a plan approved late never cancels a meeting people are in. One that fails stops none of the others.
+  - *Sent once.* When Microsoft Graph doesn't say whether a write went through (no answer, a 5xx, a 408 or 409, or a call cut short), the result is `unknown_outcome`, and it is never sent again, also when the plan is run again. Only a 429, which means Graph refused it, is sent again. A new event is first looked for by the mark its plan put on it, and recorded as made if it is there. This now holds for an event of your own too, which was reported as unknown without a look.
+  - *The version just read.* An answer names it, and Outlook refuses the answer if the event changed in that moment (measured on a personal account, 2026-12-15): nothing is sent, and the result is `changed_since`.
+  - *A declined invitation leaves your calendar.* One that is gone is reported as "cancelled, deleted, or already declined", since Graph can't say which. What the plan itself declined is reported as done.
+  - *Undo.* A change that emailed nobody can be undone, such as an event of your own that moved. Invitations, emailed changes, cancellations, answers and deletions can't: the first line says so, the receipt records the emails people received, and `outlook_undo` leaves them out with what to do by hand. So does an event added to, or changed on, someone else's calendar.
+  - *A very full calendar.* A plan that needs more Graph requests than one call may make, as with hundreds of events in two days, stops and reports every item: what was done, and what is `not_attempted` with code `out_of_requests`. Calling again does the rest, and nothing is sent twice.
+
+### Changed
+- `outlook_search_mail`'s description now says that a search without `folder` skips Junk Email and Deleted Items (#293, from @benjamin-di, with thanks). The search itself is the same.
 
 ### Fixed
 - `outlook_update_event` and `outlook_attach_to_event` now find out which calendar an event is really on. Since 1.31.3 both are meant to need `mail_send` when the event is on a calendar someone else owns. To tell, they asked Microsoft Graph for the event's calendar, and Outlook.com names your default calendar even when the event is on another one. The default calendar is yours, so under a policy that allows `calendar_write` and withholds `mail_send`, the check had nothing to refuse.
@@ -16,50 +83,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   - The lookup still happens only under such a policy. It takes two reads for an event on your default calendar, where it took one (three for a repeating series), and at least one more for any other.
   - Not affected: `outlook_create_event` with a `calendar`, which reads the owner from the list of your calendars.
 
-### Added (preview)
-- `outlook_schedule` plans that invite people can now be carried out, by `outlook_carry_out_far_reaching`, as can one that changes an event with attendees and one for a calendar someone else owns (7b-2 step 3). They were shown for review only.
-  - `people` takes up to 50 addresses. Each is checked against your Sent Items, as a draft's recipients are, and the summary names every one in full, marked "(first time)" or "(lookalike)", with what a lookalike looks like. A plan never says "and 2 more": one that can't name everybody in its 8 lines is refused when planned, and the refusal says what to do (invite fewer, add them in Outlook, or leave out the place, the note or `show_as`; for a change, make the change and add the people as two plans). A first-time address takes about a line, so the simplest invitation holds six of them; people you have written to share lines. Your own address and people already on the event are left out, and `understood.not_invited` says so.
-  - The summary opens with what can't be undone: "Can't be undone: invite 3 people to «Lunch»", "Can't be undone: email this change to 5 people", or, on someone else's calendar, "Can't be undone: add the event «Lunch»" and "On someone else's calendar: its owner sees it". A title too long for that line gets one of its own, with its length. People already on an event are counted, not named.
-  - Needs `calendar_write` and `mail_send`, checked when planning and again before any request when carrying out. Without `mail_send` the plan is for review only.
-  - The calendar and the event are read again before the write. A calendar whose owner changed, an event edited since, or one with other attendees refuses the plan, and nothing is sent. A change to a meeting sends only what changes, and keeps everyone already on it.
-  - An invitation goes once. When Graph doesn't say whether it did (no answer, a 5xx, a 408 or 409, or a call cut short), the event is looked for by the mark the plan put on it: found, it is recorded as made; not found, the result is `unknown_outcome`, says the invitations may have gone out, and is never sent again, also when the plan is run again. Only a 429, which means Graph refused it, is sent again. This now holds for an event of your own too, which was reported as unknown without a look.
-  - The receipt records the event or the change, and what can't be undone: emails people received, and an event added to, or changed on, someone else's calendar. `outlook_undo` leaves such an event out, with what to do by hand.
-  - Planning takes at most 18 requests, up from 10.
-- `outlook_change_meeting` plans one change to one event, for you to approve (7b-2 step 3). It takes the event's id, never words. Tools: 93 to 94; still 71 by default.
-  - An event you organize: `update` (a new time, title or place, people added or removed), `cancel`, `skip` one occurrence, or `end_series` after a date. A meeting you're invited to: `accept`, `decline`, `tentative`, or `propose_time`. The event says which you are; the other side's actions are refused, naming the organizer.
-  - The summary's first line says what happens and how many people Outlook emails: "Can't be undone: cancel it, emailing all 5 attendees". Everyone who could be emailed is counted, also when only people are added or removed, so the number is never too low. Those added or removed are named by address, with the marks `outlook_schedule` uses. Every effect keeps its line; a plan that needs more than 8 is refused, saying how to split it.
-  - Whatever emails someone needs `mail_send` and goes to `outlook_carry_out_far_reaching`; the rest goes to `outlook_carry_out`. Without `mail_send`, an answer is planned without telling the organizer, and says so; a proposal, a cancellation or a change that emails comes back for review only.
-  - An invitation from someone you have never written to is answered only with `tell_organizer: false`: an answer tells them the address reads its mail. Having accepted it before doesn't change that.
-  - Carrying out reads the event and its calendar again. One moved, renamed, given other attendees, another organizer or another calendar since refuses the plan; one cancelled or deleted since is reported, and nothing is sent. Then one write goes out, once: when Graph doesn't say whether it took, the result is `unknown_outcome` and it is never sent again.
-  - An answer also names the version of the event just read, and Outlook refuses it if the event changed in that moment (measured on a personal account, 2026-12-15): nothing is sent, and the result is `changed_since`.
-  - A change that emailed nobody can be undone. Anything else says "Can't be undone" first, and the receipt records the emails people received.
-  - When the organizer turned proposals off, `propose_time` is planned as a decline with your note, and the summary says so.
-  - `end_after` is a date in your time zone, the one the summary shows, also when the series is kept in another: the occurrences that stay are those on or before it.
-  - Not in this version: all-day events, events on someone else's calendar, a new time for a whole series, ending a series that has edited or deleted occurrences (Outlook would put them back as they were), and adding or removing people on one.
-- `outlook_answer_invites` plans one answer to up to 20 invitations, for you to approve (7b-2 step 4). Tools: 94 to 95; still 71 by default.
-  - `answer` is `accept`, `decline` or `tentative`. The invitations are chosen one way: `event_ids`, `from` (one address, never a name), or `all_known: true` (everyone you have written to). The last two take the unanswered ones of the next 30 days.
-  - The summary says how many invitations, whether each organizer is told, who they are, between which dates, the note, and what was left out, counted by reason. Organizers that don't all fit end "and 3 more organizers"; the answer lists every one.
-  - A stranger's invitation is never answered, whether or not the organizer would be told and whatever was answered before. Only a letter to the organizer's exact address in Sent Items makes them known. Also left out: an organizer with a lookalike or other blocking warning, your own events, anything your default calendar doesn't list (also when named by its id), all-day invitations, those already answered that way, and, past 20, the latest.
-  - `unless_clash` leaves out an invitation that overlaps something you are busy with, or an earlier one in the same plan. It also leaves out a whole series, since the occurrences past what was read can't be checked: answer it without `unless_clash`, or pass the ids of its occurrences.
-  - A series still unanswered is answered once, for every occurrence, and the summary says so. An unanswered occurrence of an answered series is answered alone. A series you name by its id shows its next occurrence, not the date it first began.
-  - Accepting one day of a series nobody has answered, or marking it tentative, makes Outlook mark the rest of the series tentative (measured on a personal account, 2026-12-16, with answers that told no one; declining one day changes no other). The summary says so before you approve it: "Outlook marks the rest of the series tentative", or "may mark" when the series couldn't be read. `outlook_clear_time` with `tentative` and `outlook_change_meeting` say it too. Several days answered in one plan each still get their own answer, also those Outlook marked tentative after the first.
-  - Without `mail_send`, the answers are planned without telling the organizers, and the summary says so; with a `note`, the plan comes back for review only.
-  - Carrying out reads every invitation again. One that moved, was renamed, or has another organizer or calendar refuses the plan, before anything is sent. Then each answer is its own write, read once more just before it: one that changed meanwhile, or has begun by then, is left alone and reported. A failed answer stops none of the others, and one whose outcome Graph didn't give is reported as `unknown_outcome` and never sent again.
-  - Outlook takes a declined invitation off your calendar. One that is gone is reported as "cancelled, deleted, or already declined", since Graph can't say which; what the plan itself declined is reported as done.
-- `outlook_clear_time` plans freeing a window of time, for you to approve (7b-2 step 4). Tools: 95 to 96; still 71 by default.
-  - `window` is up to 14 days of your primary calendar, at most 20 events. Events shown as free, declined or cancelled take no time and aren't touched; all-day events and those already begun are left alone.
-  - `how` is `decline` or `tentative` (the invitations; your own events stay), `cancel` (invitations declined, your meetings cancelled, your events nobody else is on deleted) or `move` (your own events, to `move_to`; the invitations stay).
-  - The summary gives each kind of effect its own line and counts everyone it could email: "Can't be undone: cancel 2 meetings, emailing 7 people". It names the meetings it cancels, in order, and ends "and 3 more, listed in the answer" when they don't all fit. Each meeting it moves has a line with its new time; a plan whose meetings don't all fit is refused.
-  - A moved event goes to the earliest free slot of its own length in `move_to`, inside the working hours set in your mailbox (Monday to Friday, 09:00 to 17:00, when they can't be read; the summary says which). Other people's free time isn't checked, and the summary says so.
-  - A stranger's invitation is never answered, as in `outlook_answer_invites`. Without `mail_send`, invitations are answered without telling the organizers; a cancellation, a move or a note that would email someone comes back for review only.
-  - Carrying out is as for `outlook_answer_invites`: everything is read again first, each event is its own write, checked once more just before it, sent once, and one that fails stops none of the others. An event that has begun by its turn is left alone, so a plan approved late never cancels a meeting people are in. A move cut short is finished by the same call, two occurrences of one series included. Events nobody else is on go first. A new time taken since leaves that event where it was.
-  - An event of your own that was moved can be undone; a meeting that emailed people, and anything deleted, can't.
-- A plan that needs more Microsoft Graph requests than one call may make, as on a calendar with hundreds of events in two days, stops and reports every item: what was done, and what is `not_attempted` with code `out_of_requests`. Calling again does the rest, and nothing is sent twice.
-- `outlook_schedule` points to `outlook_change_meeting` when its `key` is an event's id, or names a meeting someone else organizes.
-
 ### Fixed (preview)
 - `outlook_find` no longer says it searched every folder when it didn't. Microsoft Graph leaves Junk Email and Deleted Items out of a search over the whole mailbox (measured on a personal account, 2026-12-14), so "Searched mail in every folder. Complete: nothing matched" could be said of a message sitting in Junk. A search by words with no `folder` now says "Searched mail in every folder but Junk Email and Deleted Items (pass either as folder)". A search inside one folder, a listing without words and a lookup by Message-ID are worded as before.
-- `outlook_undo` has relied on the same wrong answer since 1.36.0, and is fixed the same way: an event on a calendar that isn't yours, or that can't be told to be, is left out with what to do by hand. The plan keeps the calendar it found, and the carry-out refuses if the event is no longer on it.
+- `outlook_undo` has relied on the same wrong calendar since 1.36.0, and is fixed the same way: an event on a calendar that isn't yours, or that can't be told to be, is left out with what to do by hand. The plan keeps the calendar it found, and the carry-out refuses if the event is no longer on it.
+
+### Security
+- Claude Code offers "Yes, and don't ask again for this tool in this project" at `outlook_carry_out_far_reaching`'s approval prompt. Since this release that tool also invites people, changes and cancels meetings, and answers invitations, so choosing it lets every later plan of those kinds run with no prompt saying who is emailed, or how many. Leave it unchosen, and take it back if you chose it on 1.37. SECURITY.md says how, and how to keep the prompt anyway (an `ask` rule for `mcp__outlook__outlook_carry_out_far_reaching`).
 
 ## [1.37.1] — 2026-12-14
 

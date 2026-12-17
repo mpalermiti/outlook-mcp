@@ -130,7 +130,7 @@ outlook-mcp is designed with security in mind:
   to one fixed `graph.microsoft.com` path built from a validated, percent-encoded message
   ID, follows no redirects, refuses a compressed body, and stops reading past 10 MiB. The
   bytes go back to the client as a resource blob and are never written to disk.
-- **Intent tools act in the user's own mailbox, and send only what the user approved**
+- **Intent tools act in the user's own mailbox, and reach other people only as the user approved**
   (opt-in `intents` group). The plan tools change nothing. `outlook_carry_out` acts only when
   given a plan's summary lines exactly as the server wrote them, and refuses a plan that
   would email anyone or keep acting after the call. Plans wait in the server's memory (at
@@ -144,21 +144,22 @@ outlook-mcp is designed with security in mind:
   from `outlook_tidy`, or undoing such a rule; since 1.37.0) is carried out only by
   `outlook_carry_out_far_reaching`, under a summary whose first line reads "From now on,
   without asking: …". So is an `outlook_schedule` plan that invites people, emails a change
-  to a meeting or writes to a calendar someone else owns (not yet in a release): its first
+  to a meeting or writes to a calendar someone else owns (since 1.38.0): its first
   line reads "Can't be undone: …", every new invitee is named by address in full or the
   plan is refused, people already on the event are counted, it needs `mail_send`, the event
   and whose calendar it is are read again before the write, and an invitation whose outcome
   Graph didn't give is looked for, never sent again. So is an `outlook_change_meeting` plan
-  that emails someone (not yet in a release): a change to a meeting, its cancellation, or
+  that emails someone (since 1.38.0): a change to a meeting, its cancellation, or
   an answer to an invitation. Its first line says how many people it emails, counting
-  everyone Outlook could; whoever is added or removed is named in full; the event is read
+  everyone Outlook could, or whether the organizer is told; whoever is added or removed is named in full; the event is read
   again, and any material change since refuses the plan; one write goes out, once. An
   invitation from someone the user has never written to is only answered without telling
   them, since an answer confirms that the address reads its mail. And so are an
-  `outlook_answer_invites` and an `outlook_clear_time` plan that email someone (not yet in a
-  release), which act on up to 20 events: the summary counts each kind of effect and
+  `outlook_answer_invites` and an `outlook_clear_time` plan that email someone (since
+  1.38.0), which act on up to 20 events: the summary counts each kind of effect and
   everyone it could email, names the organizers answered, the meetings cancelled and each
-  moved meeting's new time, and counts what was left out. A stranger's invitation is never
+  moved meeting's new time, and counts what was left out. Organizers and cancelled meetings
+  that don't fit are counted on the last line and listed in the answer. A stranger's invitation is never
   in one, told or not. Every event is read again before anything is written, any material
   change since refuses the plan, and each is read once more just before its own write: one
   that changed meanwhile is left alone, none is sent twice, and one that fails stops and
@@ -181,8 +182,10 @@ outlook-mcp is designed with security in mind:
   `outlook_carry_out_far_reaching` carries out (measured 2026-12-12 with a stub server in
   front of the tool's definition from the build at `a6a57fc`, with its one-row description: a tidy
   that adds a rule at 8 lines, the longest rule it carries out, an override at 8 lines and
-  an undo of a rule, each with a row or more to spare). An event that reaches people holds to
-  the same 8 lines of 62 columns; its own longest summary has not been measured on the prompt.
+  an undo of a rule, each with a row or more to spare). The plans
+  that reach people (an event with invitees, a change to a meeting, answers to invitations, a
+  window cleared) hold to the same 8 lines of 62 columns; their own longest summaries have not
+  been measured on the prompt.
 - **"Don't ask again" ends the per-plan or per-send approval** (intent tools). Claude Code
   2.1.346 offers "Yes, and don't ask again for this tool in this project" at
   `outlook_carry_out`'s, `outlook_carry_out_far_reaching`'s and `outlook_send`'s approval
@@ -192,7 +195,8 @@ outlook-mcp is designed with security in mind:
   relies on: leave it unchosen. At `outlook_carry_out_far_reaching`'s prompt it lets every
   later plan that sets an inbox rule or a Focused Inbox setting, standing changes that act
   on new mail without asking, run with no prompt showing its "From now on" line, and every
-  later plan that invites people run with no prompt naming them. The server
+  later plan that invites people, changes or cancels a meeting, or answers invitations run
+  with no prompt saying who or how many are emailed. The server
   can't take the option away.
   - To take it back, remove the `mcp__outlook__outlook_carry_out`,
     `mcp__outlook__outlook_carry_out_far_reaching` or `mcp__outlook__outlook_send` rule
