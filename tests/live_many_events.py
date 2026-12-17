@@ -136,8 +136,13 @@ async def carried(
             live.observe(f"try {attempt + 1}: refused ({refused.code})")
             await asyncio.sleep(5)
             continue
-        ended = [item["status"] for item in result["items"]]
-        assert ended == ["done"] * len(ended), ended
+        # Why, for one that isn't done: its code and the start of its message.
+        why = [
+            (number, item["status"], item.get("code"), str(item.get("message"))[:200])
+            for number, item in enumerate(result["items"], 1)
+            if item["status"] != "done"
+        ]
+        assert not why, f"{len(why)} of {len(result['items'])} not done: {why}"
         return env, result
     pytest.fail("the plan was refused every time")
 
