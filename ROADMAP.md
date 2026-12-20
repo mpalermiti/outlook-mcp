@@ -59,7 +59,7 @@ or propose a time), `outlook_answer_invites` (one answer to up to 20 invitations
 each through `outlook_carry_out_far_reaching` when it emails someone. Still open:
 - a rule that marks read or deletes comes back `blocked`, until a live check with the mailbox's read-receipt setting;
 - why two of ten answers in one series were refused in one of three live runs (2026-12-16). They were reported as `failed`, and the live test now says why;
-- whether a told "tentative" reaches the organizer for a day Outlook had already turned tentative (TBD);
+- whether a told "tentative" reaches the organizer for a day Outlook had already turned tentative (not measured);
 - the approval prompt measured with the longest meeting summaries.
 
 Design: `docs/design/intent-contracts.md` (§5.2, §9.3, decisions D5 and D8), and
