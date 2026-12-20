@@ -20,7 +20,7 @@ These are intent tools, still an opt-in preview. Without the `intents` group, th
 
 **Known limits**
 - Accepting one day of a series nobody has answered, or marking it tentative, makes Outlook mark the rest of the series tentative. The summary of any plan that does this says so before you approve: "Outlook marks the rest of the series tentative", or "may mark" when the series couldn't be read. Measured on a personal account on 2026-12-16, with answers that told no one. Declining one day changes no other.
-- When you answer "tentative" for a day Outlook had already turned tentative, does the organizer receive it? TBD: being measured.
+- Not measured: whether an organizer receives your answer when you tell them "tentative" for a day Outlook had already turned tentative. If it matters, check with them.
 - In one of three live runs that answered ten days of one series, two of the ten answers were refused. They were reported as `failed`. The cause is open; the next run, on the same code, answered all ten. Check each item's result, and plan a failed one again.
 - Say "I can't make trivia, let Jordan know" about a weekly meeting, and the assistant may draft a reply without asking whether you mean one week or all of them. In the eval it did so every time. Nothing is sent until you approve the draft; to be sure, say which date.
 - `outlook_schedule` refuses to invite someone you have never written to if their address is longer than about 40 characters (about 35 for a second such person). Invite them in Outlook instead.
