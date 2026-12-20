@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.mpalermiti/outlook-mcp",
   "title": "Outlook MCP",
-  "description": "Let your AI assistant work in personal Outlook.com/Hotmail/Live, within limits you set (94 tools).",
+  "description": "Let your AI assistant work in personal Outlook.com/Hotmail/Live, within limits you set (96 tools).",
   "version": "1.37.1",
   "websiteUrl": "https://github.com/mpalermiti/outlook-mcp",
   "repository": {

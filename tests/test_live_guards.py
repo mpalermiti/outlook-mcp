@@ -10,6 +10,7 @@ is the one the live tiers build (``GraphClient``), with only its last transport 
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from types import SimpleNamespace
@@ -1456,8 +1457,8 @@ def _pairs_event(*people, **change) -> dict:
     return {**mine, **_organizer(PAIR), "attendees": _who(*people), **change}
 
 
-def _asked(marker=_MARKER, allow_send=True) -> SimpleNamespace:
-    return SimpleNamespace(marker=marker, allow_send=allow_send)
+def _asked(marker=_MARKER, allow_send=True, hour=20, daily=1) -> SimpleNamespace:
+    return SimpleNamespace(marker=marker, allow_send=allow_send, hour=hour, daily=daily)
 
 
 def test_the_pairs_messages_are_counted_marked_or_not():
@@ -1478,6 +1479,28 @@ def test_the_pair_invites_the_main_account_alone():
     (body,) = graph.bodies
     assert body["subject"] == _MARKER
     assert [a["emailAddress"]["address"] for a in body["attendees"]] == [MAIN]
+
+
+def test_the_pair_invites_at_the_hour_asked():
+    """A window of the calendar can then hold one invitation and not another (7b-2 step 4)."""
+    graph = _PairCalendar()
+    live_mailbox.cmd_invite(_pair_box(graph), _asked(hour=18))
+    (body,) = graph.bodies
+    assert body["start"]["dateTime"][11:] == "18:00:00"
+    assert body["end"]["dateTime"][11:] == "18:30:00"
+    assert "recurrence" not in body
+
+
+def test_the_pair_invites_to_a_daily_series_with_one_invitation():
+    """Ten meetings to answer for one send, and one cancellation takes them all back."""
+    graph = _PairCalendar()
+    live_mailbox.cmd_invite(_pair_box(graph), _asked(daily=10))
+    (body,) = graph.bodies
+    assert [a["emailAddress"]["address"] for a in body["attendees"]] == [MAIN]
+    assert body["recurrence"]["pattern"] == {"type": "daily", "interval": 1}
+    ends = body["recurrence"]["range"]
+    assert (ends["type"], ends["numberOfOccurrences"]) == ("numbered", 10)
+    assert ends["startDate"] == body["start"]["dateTime"][:10]
 
 
 @pytest.mark.parametrize(
@@ -1522,6 +1545,49 @@ def test_the_pair_cancels_nothing_else(events):
     with pytest.raises(live_mailbox.Refused):
         live_mailbox.cmd_cancel_invite(_pair_box(graph), _asked())
     assert graph.posted == []
+
+
+# On 2026-12-17 Graph refused the pair's invitation with a 403 and the log held only the
+# status. Whether Microsoft blocked its sending is in the body.
+
+_SUSPENDED = {
+    "error": {
+        "code": "ErrorAccountSuspend",
+        "message": f"Account suspended.\nFollow the instructions in {PAIR}'s Inbox.",
+    }
+}
+
+
+def _helper(monkeypatch, capsys, response) -> str:
+    """The last line of stderr when Graph answers the pair's invitation with ``response``."""
+
+    def graph(request):
+        return httpx.Response(200, json={"value": []}) if request.method == "GET" else response
+
+    box = _pair_box(graph)
+    monkeypatch.setattr(live_mailbox, "Mailbox", lambda role: box)
+    asked = ["--as", "pair", "invite", "--marker", _MARKER, "--allow-send"]
+    assert live_mailbox.main(asked) == 1
+    said = capsys.readouterr()
+    assert said.out == ""
+    return said.err.strip().splitlines()[-1]
+
+
+def test_a_refused_call_says_why_and_names_no_one(monkeypatch, capsys):
+    last = _helper(monkeypatch, capsys, httpx.Response(403, json=_SUSPENDED))
+    assert last.startswith("Graph answered 403, ErrorAccountSuspend: Account suspended. Follow")
+    assert "@" not in last
+
+
+@pytest.mark.parametrize("body", [b"", b"<html>", b"[]", b'{"error": "no"}'])
+def test_a_refused_call_with_no_reason_says_so(monkeypatch, capsys, body):
+    last = _helper(monkeypatch, capsys, httpx.Response(403, content=body))
+    assert last == "Graph answered 403, no reason given"
+
+
+def test_the_helpers_own_source_is_not_read_as_a_lock():
+    """pytest prints ``run`` when it raises, and the evals repo's guard reads the log."""
+    assert live_mailbox.LOCKED not in inspect.getsource(live_mailbox.run)
 
 
 # ── A `$batch` the guard cannot read (review of 5cb439b, r7, S1, N1, N4) ──

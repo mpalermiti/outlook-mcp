@@ -1604,13 +1604,14 @@ async def test_reading_a_missing_rule_by_its_id_is_what_undo_avoids(box, plan_st
 
 
 def test_planning_counts_the_rules_listing_once():
-    """§1.8: 40, 2 per reversal read by its id, and the listing's 10 pages when a rule is
-    read; the ceiling, 250, is 100 changes and the rule's listing."""
+    """§1.8: 40, 2 per reversal read by its id, 3 for an event, and the listing's 10 pages
+    when a rule is read; the ceiling, 250, is 100 changes and the rule's listing."""
     moves = [{"kind": "message"}] * 3
     rule = {"kind": "rule"}
     assert undo._planning_limit(moves) == 46
     assert undo._planning_limit([*moves, rule]) == 46 + inbox_rules.RULE_PAGES
     assert undo._planning_limit([{"kind": "message"}] * 100) == 240
+    assert undo._planning_limit([{"kind": "event"}] * 20) == 100
     assert undo._planning_limit([{"kind": "message"}] * 100 + [rule]) == 250
     assert budget.CEILINGS[undo.TOOL] == 40 + 2 * undo.UNDO_MAX + inbox_rules.RULE_PAGES
     assert plans.UNDO_RULE_LISTING_READS == inbox_rules.RULE_PAGES

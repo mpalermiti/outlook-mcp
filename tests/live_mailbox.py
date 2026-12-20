@@ -43,9 +43,11 @@ import argparse
 import functools
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+import traceback
 import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -74,6 +76,12 @@ class MailboxError(RuntimeError):
     pass
 
 
+# What Graph says when it has locked an account. The evals repo's guard stops every runner
+# on these words, wherever they appear, so they stay out of `run`: pytest prints its source
+# when it raises, and on 2026-12-17 that alone was read as Microsoft's answer.
+LOCKED = "service abuse mode"
+
+
 def run(role: str, *args: str, timeout: float = 420) -> dict:
     """Run the helper as ``role`` ("main" or "pair") and return its JSON answer."""
     from tests.live_guard import settings_from
@@ -97,9 +105,9 @@ def run(role: str, *args: str, timeout: float = 420) -> dict:
         # The unencrypted-cache notice is expected in the container; leave it out.
         lines = [x for x in (proc.stderr or "").strip().splitlines() if "unencrypted" not in x]
         tail = "\n".join(lines[-6:])
-        if "service abuse mode" in (proc.stderr or ""):
+        if LOCKED in (proc.stderr or ""):
             tail = (
-                "Microsoft reports the account is in service abuse mode: locked until its "
+                f"Microsoft reports the account is in {LOCKED}: locked until its "
                 "owner signs in on the web and verifies it. " + tail
             )
         raise MailboxError(f"live_mailbox --as {role} {args[0]} failed ({proc.returncode}): {tail}")
@@ -867,15 +875,25 @@ def cmd_accept(box: Mailbox, args) -> dict:
 
 def cmd_invite(box: Mailbox, args) -> dict:
     """Invite the other test account, and no one else, to one marked half-hour meeting
-    three weeks out, so a test can answer it (7b-2 step 3b)."""
+    three weeks out, at ``--hour`` UTC, so a test can answer it (7b-2 step 3b). With
+    ``--daily N``, to a series of N days from then on: one invitation all the same."""
     marker = _require_marker(args.marker)
     if not args.allow_send:
         raise Refused("invite sends an invitation; pass --allow-send once the test counted it")
     if box.events(marker):
         raise Refused("an event with that marker is on the calendar already")
     day = datetime.now(timezone.utc) + timedelta(days=21)
-    start = day.replace(hour=20, minute=0, second=0, microsecond=0)
+    start = day.replace(hour=args.hour, minute=0, second=0, microsecond=0)
     times = [t.strftime("%Y-%m-%dT%H:%M:%S") for t in (start, start + timedelta(minutes=30))]
+    series = {
+        "pattern": {"type": "daily", "interval": 1},
+        "range": {
+            "type": "numbered",
+            "startDate": times[0][:10],
+            "numberOfOccurrences": args.daily,
+            "recurrenceTimeZone": "UTC",
+        },
+    }
     box.http.post(
         "/me/events",
         json={
@@ -885,6 +903,7 @@ def cmd_invite(box: Mailbox, args) -> dict:
             "attendees": [{"emailAddress": {"address": box.other}, "type": "required"}],
             "allowNewTimeProposals": True,
             "responseRequested": True,
+            **({"recurrence": series} if args.daily > 1 else {}),
         },
     ).raise_for_status()
     return {"invited": True}
@@ -1232,6 +1251,21 @@ COMMANDS = {
 }
 
 
+def why_refused(response) -> str:
+    """Graph's own code and message for a refused call, on one line, with no address in it.
+
+    ``raise_for_status`` gives only the status. A 403 can be a missing permission or an
+    account whose sending Microsoft has blocked, and only the body says which.
+    """
+    try:
+        error = response.json()["error"]
+        said = f"{error.get('code')}: {error.get('message')}"
+    except (ValueError, KeyError, TypeError, AttributeError):
+        said = "no reason given"
+    said = re.sub(r"[^\s@<>'\"]+@[^\s@<>'\"]+", "<address>", " ".join(said.split()))
+    return f"Graph answered {response.status_code}, {said[:400]}"
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["check-leftovers"]:
@@ -1245,11 +1279,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min", type=int, default=1)
     parser.add_argument("--wait", type=float, default=0)
     parser.add_argument("--comment", default="")
+    parser.add_argument("--hour", type=int, choices=range(24), default=20, help="invite: UTC")
+    parser.add_argument(
+        "--daily", type=int, choices=range(1, 11), default=1, help="invite: how many days running"
+    )
     parser.add_argument("--allow-send", action="store_true")
     parser.add_argument("--max-writes", type=int, help="clean: the most writes this run makes")
     args = parser.parse_args(argv)
     args.folder = args.folder or ["inbox", "junkemail"]
-    print(json.dumps(COMMANDS[args.command](Mailbox(args.role), args)))
+    import httpx
+
+    try:
+        answer = COMMANDS[args.command](Mailbox(args.role), args)
+    except httpx.HTTPStatusError as refused:
+        traceback.print_exc()
+        # Last, so that the few lines `run` passes on hold it.
+        print(why_refused(refused.response), file=sys.stderr)
+        return 1
+    print(json.dumps(answer))
     return 0
 
 

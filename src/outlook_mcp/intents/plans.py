@@ -73,11 +73,11 @@ ROUTE_OF_TOOL = {tool: route for route, tool in ACT_TOOLS.items()}
 # checked three times, each failing closed: when planning (`blocked_for`), by
 # `store.issue`, and by both act tools before any request (`plan_not_built`).
 # 7b step 2 added tidy and undo on the far-reaching route, step 3 schedule and
-# change_meeting (on both); answer_invites and clear_time follow in step 4.
-BUILT: dict[str, frozenset[str]] = {
-    MAILBOX: frozenset({"tidy", "schedule", "undo", "change_meeting"}),
-    FAR_REACHING: frozenset({"tidy", "schedule", "undo", "change_meeting"}),
-}
+# change_meeting (on both), and step 4 answer_invites and clear_time: every plan type.
+_BUILT_TYPES = frozenset(
+    {"tidy", "schedule", "undo", "change_meeting", "answer_invites", "clear_time"}
+)
+BUILT: dict[str, frozenset[str]] = {MAILBOX: _BUILT_TYPES, FAR_REACHING: _BUILT_TYPES}
 # A tidy rule's actions that stay unbuilt whatever `BUILT` says of tidy (§12.12): a
 # rule that marks new mail read, or deletes it unread, could answer read-receipt
 # requests on every message it touches, from then on. They wait for the live check
@@ -909,6 +909,19 @@ SCHEDULE_ACT_REQUESTS = 6
 CHANGE_MEETING_ACT_REQUESTS = 6
 
 
+# A plan over many events (§12.10, §12.11) reads each one, and the calendar view that lists
+# it, with the rest (each again alone when the batch doesn't confirm the id family: 4), and
+# both again just before its own write, then writes it: 7 an event. A series is looked for
+# by one of its occurrences, read each time too: 3 more. Measured for 20: 138, and 197 for
+# series. A view takes one more request for each 100 events past the first 100 within a day
+# of the event, which no ceiling here counts: a call that runs out reports what it did, and
+# the next one goes on (``act.OUT_OF_REQUESTS``).
+MANY_EVENTS = frozenset({"answer_invites", "clear_time"})
+MANY_EVENTS_EACH = 7
+MANY_EVENTS_SERIES = 3
+MOVE_VIEW_READS = 2  # a move reads the window it moves things to again
+
+
 # A tidy that keeps acting (§12.8): a rule's first page of the rules listing read before
 # any write (review of 9c575ca, B1), its 10 pages before the POST, the POST, and 10 more
 # to look for it when the POST's outcome is unknown (S2): 22. An override's 5 pages read
@@ -925,11 +938,16 @@ def act_ceiling(plan: Mapping[str, Any]) -> int:
     """Counted Graph requests a carry-out may make (§1.8): tidy 2 + messages + 2, plus
     the target folder's reads for a move, plus a rule's 11 or an override's 6 (§12.8);
     schedule and change_meeting 6; undo 4 per item + 4 (a read, a read again alone if its
-    batch reply doesn't confirm the id family, and a write; the one event a receipt names
-    is read as change_meeting reads it), and when mail moves, the well-known folders' ids
+    batch reply doesn't confirm the id family, and a write), and 1 more per event (its
+    calendar's view is read the same way: 5, measured 101 for 20; the 4 over cover a series'
+    occurrence and the calendar listing), and when mail moves, the well-known folders' ids
     and each folder mail goes back to with its parents (review of #299, R1), and when a
-    rule is deleted, the inbox rules listing (``UNDO_RULE_LISTING_READS``); the others 2
-    per item + 2."""
+    rule is deleted, the inbox rules listing (``UNDO_RULE_LISTING_READS``); a plan over
+    many events 7 per event + 4, 3 more per series, and a move's window again; the others 2
+    per item + 2.
+
+    A ceiling allows one page for each look at a calendar. On a fuller one a run can reach
+    it: what wasn't written is then ``out_of_requests`` (``act``), for the next call."""
     count = item_count(plan)
     if plan["type"] == "tidy":
         reads = TIDY_TARGET_READS if plan.get("action") in _TIDY_MOVES else 0
@@ -948,5 +966,10 @@ def act_ceiling(plan: Mapping[str, Any]) -> int:
         reads = WELL_KNOWN_READS + FOLDER_READS * len(folders) if moves else 0
         if any(item.get("op") == "delete_rule" for item in items):
             reads += UNDO_RULE_LISTING_READS
-        return 4 + 4 * count + reads
+        return 4 + 4 * count + sum(1 for item in items if item.get("kind") == "event") + reads
+    if plan["type"] in MANY_EVENTS:
+        kinds = [_mapping(_mapping(item).get("event")).get("type") for item in plan["items"]]
+        series = MANY_EVENTS_SERIES * kinds.count("seriesMaster")
+        moved = MOVE_VIEW_READS if plan.get("how") == "move" else 0
+        return 4 + MANY_EVENTS_EACH * count + series + moved
     return 2 + 2 * count

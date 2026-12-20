@@ -528,12 +528,13 @@ async def test_s1b_the_name_on_an_old_letter_does_count(fake):
 
 @pytest.mark.xfail(
     strict=True,
-    reason="P-SI1 release gate: an accept with no type annotation, no meetingMessageType and "
-    "a localized subject is still read as a letter; the probe must settle it before release",
+    reason="P-SI1: an accept with no type annotation, no meetingMessageType and a localized "
+    "subject would be read as a letter. Outlook.com types every one seen (live, 2026-12-15); "
+    "a decline's copy is still to be read",
 )
 async def test_p_si1_gate_a_localized_untyped_accept_does_not_make_a_stranger_known(fake):
-    """V9. Fails today on purpose; when P-SI1's fix lands this passes, and `strict`
-    makes the run fail until the marker comes off."""
+    """V9. Fails on purpose: the limit that is left. `strict` makes the run fail if it
+    ever passes, until the marker comes off."""
     accept = letter([("organizer@stranger.example", "Olga Stranger")], sent="2026-11-02T10:00:00Z")
     accept["subject"] = "Zugesagt: Kostenlose Beratung"
     resolution = await res(fake, Mailbox(sent=[accept]), "person", "Olga Stranger")

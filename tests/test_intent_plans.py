@@ -711,17 +711,32 @@ def test_act_ceilings():
     assert plans.TIDY_TARGET_READS == len(tidy.WELL_KNOWN_READ) + 1 + tidy.FOLDER_DEPTH_MAX
     tidy_read = make("tidy", ids=[f"AAMkM{n}" for n in range(100)], action="mark_read")
     assert plans.act_ceiling(tidy_read) == 104
-    assert plans.act_ceiling(make("clear_time", [clear_item(n=n) for n in range(20)])) == 42
     # 7a step 4: a schedule plan reads at most 3 and writes once; undo reads each item
     # (again alone if its batch reply doesn't confirm the id family), an event's calendar,
     # and writes it, plus the default calendar. When mail moves back (review of #299,
     # R1), the well-known folders' ids and each folder it goes back to, up to the top.
     assert plans.act_ceiling(make("schedule", [schedule_item()])) == 6
+    # 7b-2 step 4: many events at once are each read with the rest, and so is the calendar
+    # view that lists them, each alone when that isn't confirmed; both again before their
+    # own write, and written.
+    many = [invite_item(send_response=True, n=n) for n in range(20)]
+    assert plans.act_ceiling(make("answer_invites", many)) == 144
+    # A series is looked for by one of its occurrences, each time.
+    many[0]["event"]["type"] = "seriesMaster"
+    assert plans.act_ceiling(make("answer_invites", many)) == 147
+    cleared = [clear_item(n=n) for n in range(20)]
+    assert plans.act_ceiling(make("clear_time", cleared)) == 144
+    # A move reads the window it moves things to once more, two pages.
+    assert plans.act_ceiling({**make("clear_time", cleared), "how": "move"}) == 146
     assert plans.act_ceiling(make("undo", [reverse_op()] * 3)) == 16 + plans.TIDY_TARGET_READS
     two_folders = [reverse_op(), reverse_op(to_folder="AAMkReceipts")]
     assert plans.act_ceiling(make("undo", two_folders)) == 12 + 5 + 2 * 11
     no_moves = [reverse_op("restore_read_state")] * 3
     assert plans.act_ceiling(make("undo", no_moves)) == 16
+    # An event's calendar view is read as the event is.
+    own = {"is_organizer": True, "calendar_owner_is_user": True, "attendees": []}
+    moved_back = [reverse_op("patch_event", "event", live=own)] * 20
+    assert plans.act_ceiling(make("undo", moved_back)) == 104
     # A rule's delete finds the rule in the inbox rules listing, read once, at most 10
     # pages (live, 2026-12-13: a GET of a missing rule answers 500, never 404).
     rule = reverse_op("delete_rule", "rule", id="AQAAAJ5")
@@ -748,11 +763,11 @@ def test_a_type_not_built_for_its_route_needs_a_later_version(monkeypatch):
     # §12.8: `BUILT` names the types each route carries out in this version. A type it
     # doesn't name is for review only, and that reason comes first, whatever else is
     # withheld.
-    monkeypatch.setattr(plans, "BUILT", SHIPPED_BUILT)
-    assert SHIPPED_BUILT == {
-        "mailbox": frozenset({"tidy", "schedule", "undo", "change_meeting"}),
-        "far_reaching": frozenset({"tidy", "schedule", "undo", "change_meeting"}),
-    }
+    # Every type is built since 7b-2 step 4, so a version without clear_time stands in.
+    without = {route: types - {"clear_time"} for route, types in SHIPPED_BUILT.items()}
+    monkeypatch.setattr(plans, "BUILT", without)
+    every = frozenset(plans.PLAN_TYPES)
+    assert SHIPPED_BUILT == {"mailbox": every, "far_reaching": every}
     guest = ("s@example.com",)
     plan = make("clear_time", [clear_item(action="cancel", attendees=guest, notify=guest)])
     assert plans.is_built(plan) is False
