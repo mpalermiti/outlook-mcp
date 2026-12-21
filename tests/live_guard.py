@@ -695,7 +695,8 @@ class ReadOnly:
 
 
 class NeverSends:
-    """``live_write``: it may change the mailbox, but no request may send mail.
+    """``live_write``: it may change the mailbox, but no request may send mail, and none
+    may answer an invitation, even without telling its organizer.
 
     An event it did not create this run may be someone's meeting, where a change
     or delete would mail the attendees: before one goes, :func:`guarding` reads
@@ -725,6 +726,12 @@ class NeverSends:
             raise SendRefused(_UNREADABLE_BATCH)
         if batched_event_write(method, url, body):
             raise SendRefused(_BATCHED_EVENT_WRITE)
+        if method.upper() == "POST" and _is_an_answer(url):
+            # Untold too: the organizer isn't read here, so it can't be held to the pair.
+            raise SendRefused(
+                f"Refused before it left: {self.tier} may not answer an invitation, told or "
+                "not. That belongs in the live_send tier."
+            )
         sent = classify(method, url, body, existing)
         if sent:
             raise SendRefused(

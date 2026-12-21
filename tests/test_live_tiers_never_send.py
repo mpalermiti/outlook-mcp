@@ -27,7 +27,15 @@ import pytest
 
 _TESTS = Path(__file__).parent
 _NEVER_SEND = {"integration", "live", "live_write"}
-_SENDING_TOOLS = {"send_message", "send_draft", "send_with_attachments", "reply", "forward"}
+# `rsvp` emails the organizer unless told not to, and answering is the send tier's either way.
+_SENDING_TOOLS = {
+    "send_message",
+    "send_draft",
+    "send_with_attachments",
+    "reply",
+    "forward",
+    "rsvp",
+}
 _SENDING_ACTIONS = {"send", "send_mail", "reply", "reply_all", "forward"}
 # The intent tools' send (7b step 1; review of #311, S3): its module, under any name, and
 # the tool by name, as a client call or a `next` suggestion would spell it.
@@ -198,6 +206,7 @@ def test_the_check_sees_a_send():
     for source in (
         "from outlook_mcp.tools.mail_write import reply",
         "from outlook_mcp.tools.mail_drafts import send_draft",
+        "from outlook_mcp.tools.calendar_write import rsvp",
         "async def f(sdk):\n    await sdk.me.messages.by_message_id('x').send.post()",
         "async def f(sdk, b):\n    await sdk.me.send_mail.post(b)",
         "def f(c):\n    c.post('https://graph.microsoft.com/v1.0/me/sendMail', json={})",

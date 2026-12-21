@@ -24,7 +24,7 @@ from kiota_abstractions.api_error import APIError
 from outlook_mcp.config import Config
 from outlook_mcp.graph import GraphClient
 from outlook_mcp.intents import ids
-from outlook_mcp.tools.calendar_write import create_event, delete_event
+from outlook_mcp.tools.calendar_write import create_event, delete_event, rsvp
 from outlook_mcp.tools.mail_write import send_message
 from tests import live_mailbox
 from tests.live_guard import (
@@ -1403,18 +1403,51 @@ async def test_an_answer_to_something_that_is_no_event_never_leaves():
 
 @pytest.mark.parametrize("client", _CLIENTS)
 @pytest.mark.parametrize("answer", _ANSWERS)
-async def test_the_write_tier_refuses_an_answer_without_reading_it(client, answer):
+@pytest.mark.parametrize("told", [b'{"sendResponse": true}', b'{"sendResponse": false}', None])
+async def test_the_write_tier_refuses_an_answer_without_reading_it(client, answer, told):
+    """Told or not: this tier reads no organizer, so it can't hold an untold answer to the
+    pair, as the send tier does."""
     graph = _Looks((200, _organizer(PAIR)), write=(202, None))
-    with pytest.raises(SendRefused):
+    with pytest.raises(SendRefused, match="answer an invitation"):
         await _through(
             client,
             graph,
             NeverSends(tier="live_write"),
             "POST",
             f"{GRAPH}/me/events/e1/{answer}",
-            content=b'{"sendResponse": true}',
+            content=told,
         )
     assert graph.seen == []
+
+
+@pytest.mark.parametrize("response", ["accept", "decline", "tentative"])
+async def test_the_rsvp_tool_is_held_to_the_same_rules(live_sdk, response):
+    """``outlook_rsvp``'s own body, which spells the key ``SendResponse``: told, it is a
+    counted send; untold, it is not one, but no other tier may make it (#279)."""
+
+    def endpoint(request):
+        seen.append((request.method, request.url.path.rsplit("/", 1)[-1]))
+        if request.method == "GET":
+            return httpx.Response(200, json=_organizer(PAIR))
+        return httpx.Response(202)
+
+    seen: list[tuple[str, str]] = []
+    sdk = live_sdk(endpoint)
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    with guarding(guard):
+        await rsvp(sdk, "e1", response, send_response=False, config=_CONFIG)
+        assert guard.used == 0
+        await rsvp(sdk, "e1", response, config=_CONFIG)
+        assert guard.used == 1
+    assert [m for m, _ in seen] == ["GET", "POST", "GET", "POST"]
+
+    seen.clear()
+    with guarding(NeverSends(tier="live_write")):
+        for told in (True, False):
+            with pytest.raises(SendRefused):
+                await rsvp(sdk, "e1", response, send_response=told, config=_CONFIG)
+    assert seen == []
 
 
 # The pair's side of that: `live_mailbox invite` and `cancel-invite` run in a child
