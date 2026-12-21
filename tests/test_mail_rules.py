@@ -264,6 +264,7 @@ class TestCreateRule:
             copy_to_folder="deleteditems",
             mark_as_read=True,
             forward_to=["wire-forward-9f3@example.com"],
+            redirect_to=["wire-redirect-9f3@example.com"],
             assign_categories=["wire-category-9f3"],
             stop_processing_rules=True,
             sequence=42,
@@ -280,6 +281,8 @@ class TestCreateRule:
             "wire-body-9f3",
             "wire-sender-9f3",
             "wire-forward-9f3@example.com",
+            "wire-redirect-9f3@example.com",
+            '"redirectTo"',
             "wire-category-9f3",
             "hasAttachments",
             "markAsRead",
@@ -453,6 +456,44 @@ class TestForwardingRuleNeedsMailSend:
         )
 
         assert result["status"] == "created"
+
+    async def test_redirect_refused_without_mail_send(self):
+        client = MagicMock()
+        with pytest.raises(PermissionDeniedError):
+            await create_rule(
+                client,
+                "Redirect to outside",
+                config=_CFG_ALLOW_RULES,
+                from_addresses=["a@b.com"],
+                redirect_to=["elsewhere@example.com"],
+            )
+
+    async def test_redirect_allowed_when_mail_send_granted(self):
+        config = Config(client_id="test", allow_categories=["mail_rules", "mail_send"])
+        client = MagicMock()
+        collection = _wire_listing(_wire_rules(client), [1])
+        collection.post = AsyncMock(return_value=_make_rule(rule_id="new"))
+
+        result = await create_rule(
+            client,
+            "Redirect to self",
+            config=config,
+            from_addresses=["a@b.com"],
+            redirect_to=["elsewhere@example.com"],
+        )
+
+        assert result["status"] == "created"
+
+    async def test_redirect_invalid_email_refused(self):
+        client = MagicMock()
+        with pytest.raises(ValueError, match="Invalid email address"):
+            await create_rule(
+                client,
+                "Redirect invalid",
+                config=_CFG,
+                from_addresses=["a@b.com"],
+                redirect_to=["not-an-email"],
+            )
 
 
 class TestCreateRuleSurface:
