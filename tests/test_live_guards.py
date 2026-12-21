@@ -297,6 +297,58 @@ def test_the_budget_is_enforced():
     assert guard.used == 2 and guard.log == ["one", "two"]
 
 
+_DAY = {"id": "day2", "seriesMasterId": "series", "attendees": []}
+
+
+def test_a_day_of_the_runs_own_series_may_be_changed():
+    """Graph makes a series' days, so no reply to a create names them."""
+    guard = SendGuard(pair=PAIR, budget=2)
+    guard.created("series", ())
+    day = f"{GRAPH}/me/events/day2"
+    with pytest.raises(SendRefused, match="not one of them"):
+        guard.before("PATCH", day, {"subject": "x"})
+
+    assert guard.own_day(_DAY) == "day2"
+    guard.before("PATCH", day, {"subject": "x"})
+
+    assert guard.used == 0
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"seriesMasterId": "someone-elses"},
+        {"seriesMasterId": None},
+        {"attendees": [{"emailAddress": {"address": PAIR}}]},
+        {"attendees": None},
+        {"id": ""},
+    ],
+)
+def test_only_an_empty_day_of_a_series_the_run_created_is_its_own(wrong):
+    guard = SendGuard(pair=PAIR, budget=2)
+    guard.created("series", ())
+
+    with pytest.raises(SendRefused, match="a series this run created"):
+        guard.own_day({**_DAY, **wrong})
+
+    assert guard.known == {"series"}
+
+
+@pytest.mark.parametrize("method", ["DELETE", "PATCH"])
+def test_an_event_someone_was_invited_to_later_counts_when_it_changes(method):
+    """Created with nobody on it, then the pair is invited: its cancellation is mail too."""
+    guard = SendGuard(pair=PAIR, budget=3)
+    guard.created("series", ())
+    day = f"{GRAPH}/me/events/{guard.own_day(_DAY)}"
+    guard.reserve(2)
+    guard.before("PATCH", day, {"attendees": [{"emailAddress": {"address": PAIR}}]})
+    assert guard.used == 1
+
+    guard.before(method, day, {"subject": "x"} if method == "PATCH" else None)
+
+    assert guard.used == 2 and guard.reserved == 0
+
+
 def test_an_unreserved_send_is_refused():
     guard = SendGuard(pair=PAIR, budget=5)
     with pytest.raises(SendRefused, match="did not reserve"):

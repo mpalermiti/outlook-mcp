@@ -30,6 +30,8 @@ import pytest
 
 from outlook_mcp.errors import PermissionDeniedError
 from outlook_mcp.intents import ids
+from outlook_mcp.intents.budget import RequestBudget
+from outlook_mcp.intents.transport import IntentGraph
 from outlook_mcp.permissions import CATEGORY_CALENDAR_WRITE
 from outlook_mcp.tools.calendar_attachments import attach_to_event
 from outlook_mcp.tools.calendar_write import (
@@ -55,6 +57,23 @@ def client(request, monkeypatch):
     """Immutable ids, so what a test deletes can still be found and purged."""
     monkeypatch.setattr(ids, "IMMUTABLE_IDS", True)
     return request.getfixturevalue("send_graph_client")
+
+
+async def _days(client, series_id: str) -> list[dict]:
+    """The days of a series, oldest first, each naming the series it is of."""
+    window = {
+        "startDateTime": f"{live.typed(live.slot(0))}:00Z",
+        "endDateTime": f"{live.typed(live.slot(0, days=21 + DAYS))}:00Z",
+        "$select": "id,start,attendees,seriesMasterId",
+    }
+    async with IntentGraph(client.credential, RequestBudget(10)) as graph:
+        found = (await graph.get(f"/me/events/{series_id}/instances", window))["value"]
+        # Asked of Graph, not assumed: a day may name its series by the other kind of id
+        # than the create's reply did, and this read answers with the same kind.
+        for row in found:
+            series = await graph.get(f"/me/events/{row['seriesMasterId']}", {"$select": "id"})
+            row["seriesMasterId"] = series["id"]
+    return sorted(found, key=lambda row: row["start"]["dateTime"])
 
 
 @pytest.fixture
@@ -105,6 +124,10 @@ async def test_an_untold_rsvp_tells_no_one(client, calendar_only, sends, pair_ma
     finally:
         if invited:
             many.call_off(pair_mailbox, sends, account, title)
+            # Declined, the meeting is off the calendar, so no event shows when the
+            # cancellation is in: wait for the message, or it arrives after the purge.
+            told = ("--kind", "meetingCancelled", "--wait", live.DELIVERY_WAIT)
+            pair_mailbox.run("main", "find", "--marker", title, *live.RECEIVED, *told)
         pair_mailbox.run("main", "remove-events", "--marker", title, "--wait", "180")
         if event_id is not None:
             await live.purge_deleted(client, event_id)
@@ -144,7 +167,7 @@ async def test_a_guest_of_one_day_holds_back_the_series(
         )
         series_id = made["event_id"]
         series = sdk.me.events.by_event_id(series_id)
-        days = [row["id"] for row in await live.events_titled(client, title, live.slot(0), DAYS)]
+        days = [sends.own_day(row) for row in await _days(client, series_id)]
         assert len(days) == DAYS, f"{len(days)} of {DAYS} days are on the calendar"
 
         # ── One day edited, nobody on any: Graph says so, and the series can be changed ──
