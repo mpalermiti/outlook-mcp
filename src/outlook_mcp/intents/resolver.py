@@ -78,6 +78,7 @@ from outlook_mcp.intents.selection import (
     search_kql,
 )
 from outlook_mcp.intents.transport import IntentGraph, build_url, counted
+from outlook_mcp.meeting_mail import MEETING_SELECT, meeting_of_row
 from outlook_mcp.tools.mail_read import RECEIVED_FLOOR, SUMMARY_SELECT
 from outlook_mcp.tools.todo import fetch_all_task_lists
 from outlook_mcp.validation import (
@@ -131,8 +132,8 @@ HEADER_READS = 5
 # `internetMessageHeaders` too: live (P-F5), lists and `$search` return it, so the sender
 # check reads it off the row instead of reading each message again.
 MESSAGE_SELECT = (
-    SUMMARY_SELECT + ",toRecipients,ccRecipients,parentFolderId,isDraft,internetMessageHeaders"
-)
+    SUMMARY_SELECT + ",toRecipients,ccRecipients,parentFolderId,isDraft,internetMessageHeaders,"
+) + MEETING_SELECT
 # A `$search` hands back regular ids whatever the request asked for (live round 1); this
 # turns them into the immutable ids every other reply carries, one request per search.
 TRANSLATE_PATH = "/me/translateExchangeIds"
@@ -1577,6 +1578,7 @@ def _mail_candidate(
         "has_attachments": row.get("hasAttachments") is True,
         "is_read": row.get("isRead") is True,
         "flag": _flag(row),
+        "meeting": meeting_of_row(row),
         "first_seen": None,
         "signals": {"score": score, "name_match": None, "saved_contact": False},
         "why": reasons,

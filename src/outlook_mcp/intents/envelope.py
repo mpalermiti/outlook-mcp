@@ -379,6 +379,7 @@ _NULL_MEANS_NONE = frozenset(
     {
         "flag",
         "folder",
+        "meeting",
         "first_seen",
         "series_master_id",
         "attendee_count",

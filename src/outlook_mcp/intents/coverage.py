@@ -44,6 +44,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 
 from outlook_mcp.intents.envelope import LIST_MAX, cut
+from outlook_mcp.meeting_mail import INVITATION, SERIES
 
 COVERAGE_MAX = 600
 
@@ -361,8 +362,26 @@ def _compose(env: dict, facts: Facts) -> str:
     return cut(status(env, facts, level=2), COVERAGE_MAX)
 
 
+def _invitations(env: dict) -> str:
+    """How an invitation shown as mail is answered. The 7b-2 eval (S736): told "I can't
+    make trivia", agents wrote a reply to a weekly series' invitation and never asked
+    which nights. Said only where one is shown, so other answers cost nothing more."""
+    meetings = [
+        i.get("meeting") or {} for s in env["sections"] if s["status"] == "ok" for i in s["items"]
+    ]
+    invited = [m for m in meetings if m.get("what") == INVITATION]
+    if not invited:
+        return ""
+    line = "Answer an invitation on the calendar, not by email."
+    if any(m.get("of") == SERIES for m in invited):
+        line += " One here is to a whole series: ask whether they mean one day or all."
+    return line
+
+
 def _bodies(env: dict, loaded: Collection[str]) -> str:
-    """How to open full text, when a finished section shows mail and the tool loads."""
+    """What to do with the mail shown: how an invitation is answered, and how to open
+    full text, when a finished section shows mail and the tool loads."""
+    invited = _invitations(env)
     shows_mail = any(
         s["status"] == "ok"
         and any(
@@ -371,8 +390,9 @@ def _bodies(env: dict, loaded: Collection[str]) -> str:
         for s in env["sections"]
     )
     if READ_MESSAGES not in loaded or not shows_mail:
-        return ""
-    return f"Open a body ({READ_MESSAGES}) only where a preview can't answer."
+        return invited
+    body = f"Open a body ({READ_MESSAGES}) only where a preview can't answer."
+    return f"{invited} {body}" if invited else body
 
 
 def _day(moment: str | None) -> str:

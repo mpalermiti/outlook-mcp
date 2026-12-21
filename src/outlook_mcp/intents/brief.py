@@ -86,6 +86,7 @@ from outlook_mcp.intents.resolver import (
     resolve,
 )
 from outlook_mcp.intents.selection import MailSelection, kql_words, matches_locally, search_kql
+from outlook_mcp.meeting_mail import MEETING_SELECT
 from outlook_mcp.validation import resolve_window, sanitize_output
 
 TOOL = "outlook_brief"
@@ -123,7 +124,7 @@ SUBJECT_WORDS = 6  # M3
 MESSAGE_SELECT = (
     "id,conversationId,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,"
     "subject,bodyPreview,hasAttachments,isRead,flag,importance,parentFolderId,"
-    "inferenceClassification"
+    f"inferenceClassification,{MEETING_SELECT}"
 )
 LETTER_SELECT = MESSAGE_SELECT + ",bccRecipients"
 CONTACT_SELECT = (

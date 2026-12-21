@@ -28,6 +28,7 @@ import textwrap
 
 import pytest
 
+from outlook_mcp.meeting_mail import MEETING_SELECT
 from outlook_mcp.tools import calendar_read, contacts, mail_drafts, mail_read
 
 # (label, formatter function, the $select string that feeds it, where that
@@ -298,8 +299,14 @@ def test_the_sender_auth_select_covers_both_read_formatters(formatter):
     authentication: the default read would still look right.
     """
     selected = {field.strip() for field in mail_read._SENDER_AUTH_SELECT.split(",")}
+    # The cast's two fields are read as `meeting`: off the SDK's EventMessage, or by
+    # `meeting_of_row`, which `test_meeting_mail.py` holds to both.
+    cast = set(MEETING_SELECT.split(","))
+    assert cast <= selected
+    selected -= cast
     if formatter is mail_read._format_read_message_from_sdk:
         read = {_graph_name(attr) for attr in _fields_read_from(formatter)}
+        read -= {"odataType", "meetingMessageType", "type"}
     else:
         read = _keys_read_from(formatter)
 
