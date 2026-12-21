@@ -23,6 +23,8 @@ If you don't use `allow_categories`, or yours has `mail_send`, nothing is refuse
 - To let the agent make these calls, add `mail_send` to `allow_categories` in config.json and restart your MCP client. That also lets it send mail.
 - To keep it from emailing anyone, change nothing. It can still answer an invitation without telling the organizer, with `outlook_rsvp(send_response=False)`; a declined one leaves your calendar. The refusals say so. Events nobody else is on work as before.
 
+**Checked live** on 2026-12-21, between two personal accounts: accepting, declining and answering tentative with `send_response=False` told the organizer nothing, and a guest invited to one day of a series held back changing, ending, deleting and attaching a file to it. What deleting someone else's meeting sends hasn't been measured, which is why it is refused.
+
 ### Added
 - `outlook_create_rule` takes `redirect_to` (#291, #333, from @benjamin-di): matching mail goes on to those addresses with its original sender. Like `forward_to`, it needs `mail_send` under `allow_categories`. Not run against a live mailbox.
 - `outlook_rsvp` takes `send_response` (default `true`, as before). `false` records the answer without telling the organizer. It can't be combined with `message`, which only a response carries.
@@ -32,7 +34,6 @@ If you don't use `allow_categories`, or yours has `mail_send`, nothing is refuse
 
 **Known limits**
 - Still allowed with `calendar_write` alone, because Microsoft doesn't say whether Outlook emails anyone: changing only the `show_as` or `key` of an event with attendees, and removing a file from one.
-- These checks are tested offline. That an untold answer sends nothing was measured on 2026-12-15 with the intent tools' request, not with `outlook_rsvp`'s.
 
 ## [1.38.0] — 2026-12-21
 
