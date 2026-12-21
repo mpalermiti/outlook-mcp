@@ -554,6 +554,32 @@ async def test_an_evening_event_takes_the_end_of_the_working_day(box, plan_store
     assert new_times(env) == {"Dinner": "2026-12-08T00:00:00Z"}  # Monday 16:00 to 17:00
 
 
+def test_the_time_of_day_is_the_one_the_plan_shows():
+    """Working hours kept in Phoenix, an hour ahead of Los Angeles in winter and level with
+    it in summer: across the change in March, noon became 13:00 (review of #335)."""
+    hours = {**WORKING_HOURS, "timeZone": {"name": "US Mountain Standard Time"}}
+    tz, hour = ZoneInfo("America/Los_Angeles"), timedelta(hours=1)
+    lunch = datetime(2027, 3, 12, 12, tzinfo=tz)
+    phoenix = clear_time._hours_of(hours, "America/Los_Angeles")
+    week = (datetime(2027, 3, 15, tzinfo=tz), datetime(2027, 3, 20, tzinfo=tz))
+    slot = clear_time.nearest_slot(
+        (lunch, lunch + hour), clear_time._working_time(week, phoenix), [], tz
+    )
+    assert slot is not None and slot[0].astimezone(tz) == datetime(2027, 3, 15, 12, tzinfo=tz)
+
+
+def test_a_working_day_that_is_two_dates_here_is_judged_by_both():
+    """Working hours kept across the world can start one day here and end the next: an
+    event at 1 in the morning goes to 1 in the morning, on the second date."""
+    tz, hour = ZoneInfo("America/Los_Angeles"), timedelta(hours=1)
+
+    def at(day, hours, minute=0):
+        return datetime(2026, 12, day, hours, minute, tzinfo=tz)
+
+    slot = clear_time.nearest_slot((at(4, 1), at(4, 2)), [(at(7, 20), at(8, 4))], [], tz)
+    assert slot == (at(8, 1), at(8, 1) + hour)
+
+
 def test_the_time_of_day_is_the_clocks_across_a_time_change():
     """Friday 6 March to Monday 9 March 2026: noon is 20:00 UTC, then 19:00."""
     tz, hour = ZoneInfo("America/Los_Angeles"), timedelta(hours=1)

@@ -24,6 +24,7 @@ new time; more of those than fit refuse the plan.
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
@@ -240,22 +241,23 @@ def nearest_slot(
     was: Span, working: list[Span], taken: Iterable[Span], tz: ZoneInfo
 ) -> Span | None:
     """The free stretch as long as ``was``, inside one working day, that starts nearest
-    its own time of day in ``tz``; the earliest day when several are as near. So a lunch
-    stays a lunch: the first free hour of a day is often 8 in the morning."""
+    its own time of day in ``tz``, the zone the plan is told in; the earliest day when
+    several are as near. So a lunch stays a lunch: the first free hour of a day is often 8
+    in the morning. A working day kept in a far zone can touch two dates in ``tz``."""
     length, blocks = was[1] - was[0], list(taken)
     clock = was[0].astimezone(tz).time()
     best: tuple[timedelta, datetime] | None = None
     for day in working:
-        same = datetime.combine(day[0].astimezone(tz).date(), clock, tzinfo=tz)
-        same = same.astimezone(timezone.utc)
-        for start, end in _free(day, blocks):
+        dates = sorted({moment.astimezone(tz).date() for moment in day})
+        its_time = [datetime.combine(d, clock, tzinfo=tz).astimezone(timezone.utc) for d in dates]
+        for same, (start, end) in itertools.product(its_time, _free(day, blocks)):
             last = end - length
             if same < start:
                 at = _round_up(start)
             else:
                 at = same if same <= last else _round_down(last)
-            if start <= at <= last and (best is None or abs(at - same) < best[0]):
-                best = (abs(at - same), at)
+            if start <= at <= last:
+                best = min(best or (timedelta.max, at), (abs(at - same), at))
     return None if best is None else (best[1], best[1] + length)
 
 
@@ -730,7 +732,7 @@ async def plan_clear(
         if item is not None and len(items) == EVENTS_MAX:
             reason = "over_cap"
         elif item is not None and asked.how == "move":
-            slot = nearest_slot(span, working, busy, hours.tz)
+            slot = nearest_slot(span, working, busy, tz)
             if slot is None:
                 reason = "no_free_slot"
         if item is None or reason is not None:
