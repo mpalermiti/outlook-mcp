@@ -87,18 +87,28 @@ def mail_send_withheld(config: Config) -> bool:
     return bool(config.allow_categories) and CATEGORY_MAIL_SEND not in config.allow_categories
 
 
-def check_sends_mail(config: Config, tool_name: str, doing: str, *, emails: bool = True) -> None:
+def check_sends_mail(
+    config: Config,
+    tool_name: str,
+    doing: str,
+    *,
+    emails: bool | None = True,
+    instead: str | None = None,
+) -> None:
     """Enforce ``mail_send`` on a write that emails other people as a side effect.
 
-    A tool's own category covers what it is named for. A meeting invitation or
-    an RSVP comment is also an email — caller-written text, delivered by
-    Exchange to an address the call names — and that is the thing ``mail_send``
-    exists to gate. Called *after* the tool's own ``check_permission``, for the
-    part of the call that sends; ``doing`` names that part for the refusal.
+    A tool's own category covers what it is named for. An invitation, a changed
+    or cancelled meeting and an RSVP are also emails, sent by Exchange to other
+    people in the user's name, whether or not they carry text the agent wrote
+    (#279), and that is the thing ``mail_send`` exists to gate. Called *after*
+    the tool's own ``check_permission``, for the part of the call that sends;
+    ``doing`` names that part for the refusal, and ``instead`` is a sentence
+    naming the call that sends nothing, when there is one.
 
     ``emails=False`` is for a write that sends nothing but shows its content to
     someone else, such as one into a calendar or list another person owns: the
-    same gate, with a refusal that says the owner will see it.
+    same gate, with a refusal that says the owner will see it. ``emails=None``
+    is for a write that can't be told to send nothing.
 
     Raises:
         ReadOnlyError: if the server is in read-only mode.
@@ -108,5 +118,7 @@ def check_sends_mail(config: Config, tool_name: str, doing: str, *, emails: bool
     if config.read_only:
         raise ReadOnlyError(tool_name)
     if mail_send_withheld(config):
-        raise PermissionDeniedError(tool_name, CATEGORY_MAIL_SEND, doing=doing, emails=emails)
+        raise PermissionDeniedError(
+            tool_name, CATEGORY_MAIL_SEND, doing=doing, emails=emails, instead=instead
+        )
     return None
