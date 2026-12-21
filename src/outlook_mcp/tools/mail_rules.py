@@ -435,6 +435,7 @@ async def create_rule(
     mark_as_read: bool | None = None,
     delete: bool | None = None,
     forward_to: list[str] | None = None,
+    redirect_to: list[str] | None = None,
     assign_categories: list[str] | None = None,
     stop_processing_rules: bool | None = None,
     is_enabled: bool = True,
@@ -449,17 +450,19 @@ async def create_rule(
     the highest existing sequence.
 
     A rule is durable, not a one-off: it keeps running after this session ends
-    and applies to every message that arrives later. ``forward_to`` is also an
-    email to somebody else, so it additionally requires the ``mail_send``
-    category. Hard delete is deliberately not offered here — ``delete`` moves
-    matching mail to Deleted Items, which is recoverable.
+    and applies to every message that arrives later. ``forward_to`` and
+    ``redirect_to`` also email somebody else, so they additionally require the
+    ``mail_send`` category. Hard delete is deliberately not offered here —
+    ``delete`` moves matching mail to Deleted Items, which is recoverable.
     """
     check_permission(config, CATEGORY_MAIL_RULES, "outlook_create_rule")
-    if forward_to:
-        # A forwarding rule emails a third party long after this session ended,
-        # which is precisely what `mail_send` gates. Same ordering as the
-        # calendar tools: the tool's own category first, then the send gate.
-        check_sends_mail(config, "outlook_create_rule", "forward matching mail to another address")
+    if forward_to or redirect_to:
+        # A forwarding or redirecting rule emails a third party long after this
+        # session ended, which is precisely what `mail_send` gates. Same ordering
+        # as the calendar tools: the tool's own category first, then the send gate.
+        check_sends_mail(
+            config, "outlook_create_rule", "forward or redirect matching mail to another address"
+        )
     if not name or not name.strip():
         raise ToolInputError("Rule name is required.")
 
@@ -511,6 +514,9 @@ async def create_rule(
     if forward_to:
         actions.forward_to = _recipients([validate_email(a) for a in forward_to])
         has_action = True
+    if redirect_to:
+        actions.redirect_to = _recipients([validate_email(a) for a in redirect_to])
+        has_action = True
     if assign_categories:
         actions.assign_categories = assign_categories
         has_action = True
@@ -526,7 +532,7 @@ async def create_rule(
     if not has_action:
         raise ToolInputError(
             "At least one action is required: move_to_folder, copy_to_folder, "
-            "mark_as_read, delete, forward_to, assign_categories, or "
+            "mark_as_read, delete, forward_to, redirect_to, assign_categories, or "
             "stop_processing_rules."
         )
 
