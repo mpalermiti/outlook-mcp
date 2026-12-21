@@ -1635,7 +1635,7 @@ The refusal points to compose, never to a classic send, which has no summary che
 | The zone of that time | a send time is set | "Times in America/Los_Angeles" |
 | A sender other than the account | `from` names another address (an alias) | "From: alias@example.com" |
 | The subject | always | "Subject: «Re: Q3 budget»" |
-| Every recipient, by address | `to` always; `cc`, `bcc` when not empty | "To: sam@example.com, kim@example.org (first time)", continued "Also to: …"; "Cc: …"/"Also cc: …"; "Bcc: …"/"Also bcc: …" |
+| Every recipient, by address | `to` always; `cc`, `bcc` when not empty | "To: sam@example.com, kim@example.org (first time)", continued "Also to: …"; "Cc: …"/"Also cc: …"; "Bcc: …"/"Also bcc: …". One too long for a line with its opening and mark (1.38.1): "To (first time):", then "Address: …" |
 | Each lookalike, and what it looks like | a recipient marked "(lookalike)" | "Lookalike: sam.jonse@example.com", then "It looks like sam.jones@example.com, which you write to" |
 | Where replies go | `replyTo` is not empty | "Replies go to: …", continued "Also replies to: …" |
 | The files | always | "No files"; "File (120 KB): «invoice.pdf»"; "Files: 3 (1.2 MB); first «invoice.pdf»". Then "Also 2 inline images and 1 cloud link" when there are any, and "And «budget.xlsx»" when a line is left |

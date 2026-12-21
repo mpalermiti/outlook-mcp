@@ -32,6 +32,9 @@ If you don't use `allow_categories`, or yours has `mail_send`, nothing is refuse
 ### Changed
 - With `mail_send` withheld, `outlook_delete_event` reads the event before deleting it, and `outlook_update_event` before `remove_recurrence` or `attendees=[]`. Both, and `outlook_attach_to_event`, read a series nobody is on a second time, for guests on one of its days.
 
+### Fixed
+- `outlook_schedule`, `outlook_change_meeting` and `outlook_send` no longer refuse someone you haven't written to because their address is long (past about 40 characters). The approval shows it whole on a line of its own, up to 53 characters.
+
 **Known limits**
 - Still allowed with `calendar_write` alone, because Microsoft doesn't say whether Outlook emails anyone: changing only the `show_as` or `key` of an event with attendees, and removing a file from one.
 
