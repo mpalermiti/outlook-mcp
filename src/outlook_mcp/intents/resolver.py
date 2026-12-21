@@ -1555,7 +1555,8 @@ def _mail_candidate(
     score = label_score(words, row.get("subject")) + (10 if search else 0)
     score += 15 if shown["known"] else 0
     reasons = [why("search_match")] if search else []
-    if shown["known"] and not _from_owner(row, table):
+    owner = _from_owner(row, table)
+    if shown["known"] and not owner:
         reasons.append(why("sender_written_to"))
     to_me = _to_me(row, table)
     if to_me == "to":
@@ -1578,7 +1579,7 @@ def _mail_candidate(
         "has_attachments": row.get("hasAttachments") is True,
         "is_read": row.get("isRead") is True,
         "flag": _flag(row),
-        "meeting": meeting_of_row(row),
+        "meeting": meeting_of_row(row, yours=owner),
         "first_seen": None,
         "signals": {"score": score, "name_match": None, "saved_contact": False},
         "why": reasons,

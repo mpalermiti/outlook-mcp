@@ -628,7 +628,7 @@ def message_item(
         "has_attachments": row.get("hasAttachments") is True,
         "is_read": row.get("isRead") is True,
         "flag": _flag(row),
-        "meeting": meeting_of_row(row),
+        "meeting": meeting_of_row(row, yours=owner),
         "why": [],
         "warnings": warnings,
         "others_wrote": others_wrote(

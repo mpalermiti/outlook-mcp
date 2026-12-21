@@ -22,7 +22,8 @@ _WHAT = {
     "meetingRequest": INVITATION,
     "meetingCancelled": "cancellation",
     "meetingAccepted": "accepted",
-    "meetingTenativelyAccepted": "tentative",  # Graph's spelling
+    "meetingTenativelyAccepted": "tentative",  # Graph's spelling, live
+    "meetingTentativelyAccepted": "tentative",  # and on one page of its documentation
     "meetingDeclined": "declined",
 }
 _OF = {
@@ -48,6 +49,8 @@ def meeting_of(odata_type: Any, message_type: Any, event_type: Any) -> dict | No
     return {"what": what, "of": of} if of else {"what": what}
 
 
-def meeting_of_row(row: dict) -> dict | None:
-    """``meeting_of`` for a message as Graph's JSON gives it."""
-    return meeting_of(row.get("@odata.type"), row.get("meetingMessageType"), row.get("type"))
+def meeting_of_row(row: dict, *, yours: bool = False) -> dict | None:
+    """``meeting_of`` for a message as Graph's JSON gives it. ``yours``: the owner sent it,
+    so an invitation is theirs to change or cancel, not to answer."""
+    found = meeting_of(row.get("@odata.type"), row.get("meetingMessageType"), row.get("type"))
+    return {**found, "yours": True} if found and yours else found

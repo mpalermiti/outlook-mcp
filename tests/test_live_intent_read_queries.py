@@ -149,7 +149,8 @@ async def test_l2_l3_a_folder_in_the_window_newest_first(lookup, folder):
     assert all("inferenceClassification" in r for r in rows)
 
 
-async def test_p_d3a_f1_flagged_mail_newest_first(lookup):
+@pytest.mark.parametrize("select", [flags.F1_SELECT, flags.F1_SHOWN_SELECT], ids=["f1", "shown"])
+async def test_p_d3a_f1_flagged_mail_newest_first(lookup, select):
     """P-D3a: the flag filter behind the received-time floor, ordered newest first. A
     400 here means the fallback scan is what runs; the guard says so and skips."""
     try:
@@ -158,7 +159,7 @@ async def test_p_d3a_f1_flagged_mail_newest_first(lookup):
             {
                 "$filter": flags.F1_FILTER,
                 "$orderby": "receivedDateTime desc",
-                "$select": flags.F1_SELECT,
+                "$select": select,
                 "$top": flags.F1_TOP,
             },
         )

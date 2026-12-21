@@ -30,7 +30,7 @@ If you don't use `allow_categories`, or yours has `mail_send`, nothing is refuse
 - `outlook_rsvp` takes `send_response` (default `true`, as before). `false` records the answer without telling the organizer. It can't be combined with `message`, which only a response carries.
 
 ### Changed
-- Mail that is a meeting email says so. `outlook_find`, `outlook_brief`, `outlook_read_message` and `outlook_read_messages` add `meeting`: an invitation, an answer or a cancellation, and whether it is of one meeting, a series or one day of one. With an invitation, `outlook_find` also says to answer it on the calendar and, for a series, to ask whether you mean one day or all. No request is added.
+- Mail that is a meeting email says so. Messages from `outlook_find`, `outlook_brief`, `outlook_catch_up`, `outlook_read_message` and `outlook_read_messages` have `meeting`: an invitation, an answer or a cancellation, and whether it is of one meeting, a series or one day of one. When `outlook_find`, `outlook_brief` or `outlook_catch_up` shows an invitation someone sent you, it also says to answer it on the calendar and, for a series, to ask whether you mean one day or all. No request is added.
 - With `mail_send` withheld, `outlook_delete_event` reads the event before deleting it, and `outlook_update_event` before `remove_recurrence` or `attendees=[]`. Both, and `outlook_attach_to_event`, read a series nobody is on a second time, for guests on one of its days.
 
 **Known limits**
