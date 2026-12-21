@@ -11,8 +11,9 @@ has begun is left alone.
 **What ``how`` does.** ``decline`` and ``tentative`` answer the invitations, and leave the
 person's own events. ``cancel`` declines the invitations, cancels the person's meetings,
 which emails everyone on them, and deletes their events nobody else is on. ``move`` puts
-the person's own events in the earliest free slots of ``move_to``, inside their working
-hours, and leaves the invitations. A stranger's invitation is never answered (§2.5).
+the person's own events in free slots of ``move_to``, inside their working hours and each
+as near its own time of day as there is room, and leaves the invitations. A stranger's
+invitation is never answered (§2.5).
 ``tentative`` on one occurrence of a series nobody has answered turns the rest of it
 tentative too, outside the window, and the summary says so (``rest_of_series``).
 
@@ -215,22 +216,47 @@ def _working_time(span: Span, hours: Hours) -> list[Span]:
     return found
 
 
+def _round_down(moment: datetime) -> datetime:
+    return moment - (moment - datetime(2000, 1, 1, tzinfo=timezone.utc)) % SLOT_STEP
+
+
 def _round_up(moment: datetime) -> datetime:
-    over = (moment - datetime(2000, 1, 1, tzinfo=timezone.utc)) % SLOT_STEP
-    return moment if not over else moment + SLOT_STEP - over
+    down = _round_down(moment)
+    return moment if down == moment else down + SLOT_STEP
 
 
-def earliest_slot(length: timedelta, working: list[Span], taken: Iterable[Span]) -> Span | None:
-    """The first stretch of ``length`` wholly inside one working day, free of ``taken``."""
-    blocks = sorted(taken)
-    for opens, closes in working:
-        at = _round_up(opens)
-        for start, end in blocks:
-            if start < at + length and end > at:
-                at = _round_up(end)
-        if at + length <= closes:
-            return at, at + length
-    return None
+def _free(working: Span, taken: Iterable[Span]) -> list[Span]:
+    """What is left of one working day around ``taken``, in order."""
+    at, closes = working
+    found = []
+    for start, end in sorted(taken):
+        if start > at:
+            found.append((at, min(start, closes)))
+        at = max(at, end)
+    return [span for span in (*found, (at, closes)) if span[0] < span[1]]
+
+
+def nearest_slot(
+    was: Span, working: list[Span], taken: Iterable[Span], tz: ZoneInfo
+) -> Span | None:
+    """The free stretch as long as ``was``, inside one working day, that starts nearest
+    its own time of day in ``tz``; the earliest day when several are as near. So a lunch
+    stays a lunch: the first free hour of a day is often 8 in the morning."""
+    length, blocks = was[1] - was[0], list(taken)
+    clock = was[0].astimezone(tz).time()
+    best: tuple[timedelta, datetime] | None = None
+    for day in working:
+        same = datetime.combine(day[0].astimezone(tz).date(), clock, tzinfo=tz)
+        same = same.astimezone(timezone.utc)
+        for start, end in _free(day, blocks):
+            last = end - length
+            if same < start:
+                at = _round_up(start)
+            else:
+                at = same if same <= last else _round_down(last)
+            if start <= at <= last and (best is None or abs(at - same) < best[0]):
+                best = (abs(at - same), at)
+    return None if best is None else (best[1], best[1] + length)
 
 
 def _blocks(row: dict) -> bool:
@@ -704,7 +730,7 @@ async def plan_clear(
         if item is not None and len(items) == EVENTS_MAX:
             reason = "over_cap"
         elif item is not None and asked.how == "move":
-            slot = earliest_slot(span[1] - span[0], working, busy)
+            slot = nearest_slot(span, working, busy, hours.tz)
             if slot is None:
                 reason = "no_free_slot"
         if item is None or reason is not None:

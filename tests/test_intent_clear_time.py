@@ -18,7 +18,8 @@ really sends is for ``test_live_intent_many_events*.py``.
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -496,15 +497,16 @@ def new_times(env) -> dict[str, str]:
     return {row["others_wrote"]["subject"]: row["move_to"]["start"] for row in rows(env)}
 
 
-async def test_each_goes_to_the_earliest_free_slot_of_its_own_length(box, plan_store):
+async def test_each_goes_to_the_nearest_free_slot_of_its_own_length(box, plan_store):
     """Monday 09:00 to 10:00 is busy, 10:30 to 11:00 tentative: an hour fits from 11:00,
-    half an hour at 10:00, and each placed event blocks the next."""
+    half an hour at 10:00 or 12:00 and the earlier wins, and each placed event blocks the
+    next."""
     own(box, 1, 10, subject="Hour", minutes=60)
     own(box, 2, 11, subject="Half", minutes=30)
     own(box, 3, 12, subject="Another hour", minutes=60)
     box.event(8, start=monday(9), minutes=60)
     box.event(9, start=monday(10.5), minutes=30, show_as="tentative")
-    env = await plan(box, plan_store, "move")
+    env = await plan(box, plan_store, "move", move_to="2026-12-07")
     assert new_times(env) == {
         "Hour": "2026-12-07T19:00:00Z",  # 11:00 in Los Angeles
         "Half": "2026-12-07T18:00:00Z",  # 10:00
@@ -519,6 +521,50 @@ async def test_each_goes_to_the_earliest_free_slot_of_its_own_length(box, plan_s
     }
 
 
+async def test_a_moved_event_keeps_its_time_of_day(box, plan_store):
+    """The 7b-2 eval: a lunch moved to next week landed at 8 in the morning, the first
+    free hour of the first day. It stays at noon, to the minute it had."""
+    own(box, 1, 12, subject="Lunch")
+    own(box, 2, 14 + 5 / 60, subject="Call", minutes=25)
+    env = await plan(box, plan_store, "move")
+    assert new_times(env) == {
+        "Lunch": "2026-12-07T20:00:00Z",  # Monday 12:00 in Los Angeles
+        "Call": "2026-12-07T22:05:00Z",
+    }
+
+
+async def test_the_same_time_another_day_beats_another_time_that_day(box, plan_store):
+    own(box, 1, 12, subject="Lunch")
+    box.event(9, start=monday(12), minutes=60)
+    env = await plan(box, plan_store, "move")
+    assert new_times(env) == {"Lunch": "2026-12-08T20:00:00Z"}
+
+
+async def test_with_its_time_taken_it_goes_as_near_as_it_can(box, plan_store):
+    """Monday alone, 11:00 to 13:20 busy: 10:00 is two hours before noon, 13:20 closer."""
+    own(box, 1, 12, subject="Lunch")
+    box.event(9, start=monday(11), minutes=140)
+    env = await plan(box, plan_store, "move", move_to="2026-12-07")
+    assert new_times(env) == {"Lunch": "2026-12-07T21:20:00Z"}
+
+
+async def test_an_evening_event_takes_the_end_of_the_working_day(box, plan_store):
+    own(box, 1, 19, subject="Dinner")
+    env = await plan(box, plan_store, "move", window="2026-12-04")
+    assert new_times(env) == {"Dinner": "2026-12-08T00:00:00Z"}  # Monday 16:00 to 17:00
+
+
+def test_the_time_of_day_is_the_clocks_across_a_time_change():
+    """Friday 6 March to Monday 9 March 2026: noon is 20:00 UTC, then 19:00."""
+    tz, hour = ZoneInfo("America/Los_Angeles"), timedelta(hours=1)
+
+    def at(day, hours):
+        return datetime(2026, 3, day, hours, tzinfo=timezone.utc)
+
+    slot = clear_time.nearest_slot((at(6, 20), at(6, 21)), [(at(9, 16), at(10, 0))], [], tz)
+    assert slot == (at(9, 19), at(9, 19) + hour)
+
+
 @pytest.mark.parametrize("show_as", ["busy", "tentative", "oof", "workingElsewhere", "unknown"])
 async def test_what_takes_time_there_blocks_its_slot(box, plan_store, show_as):
     own(box, 1, 10, subject="Hour")
@@ -529,13 +575,13 @@ async def test_what_takes_time_there_blocks_its_slot(box, plan_store, show_as):
 
 async def test_what_takes_no_time_there_blocks_nothing(box, plan_store):
     own(box, 1, 10, subject="Hour")
-    box.event(7, start=monday(9), show_as="free")
-    box.event(8, start=monday(9), cancelled=True)
-    box.invitation(9, start=monday(9), response="declined")
+    box.event(7, start=monday(10), show_as="free")
+    box.event(8, start=monday(10), cancelled=True)
+    box.invitation(9, start=monday(10), response="declined")
     all_day = box.event(10, start=monday(0), minutes=DAY, show_as="workingElsewhere")
     all_day["isAllDay"] = True
     env = await plan(box, plan_store, "move")
-    assert new_times(env) == {"Hour": "2026-12-07T17:00:00Z"}
+    assert new_times(env) == {"Hour": "2026-12-07T18:00:00Z"}
 
 
 async def test_a_day_away_is_not_moved_into(box, plan_store):
@@ -545,7 +591,7 @@ async def test_a_day_away_is_not_moved_into(box, plan_store):
     away["start"] = {"dateTime": "2026-12-07T00:00:00.0000000", "timeZone": "UTC"}
     away["end"] = {"dateTime": "2026-12-08T00:00:00.0000000", "timeZone": "UTC"}
     env = await plan(box, plan_store, "move")
-    assert new_times(env) == {"Hour": "2026-12-08T17:00:00Z"}
+    assert new_times(env) == {"Hour": "2026-12-08T18:00:00Z"}
 
 
 async def test_a_day_that_doesn_t_say_how_it_shows_is_not_moved_into(box, plan_store):
@@ -556,7 +602,7 @@ async def test_a_day_that_doesn_t_say_how_it_shows_is_not_moved_into(box, plan_s
     day["start"] = {"dateTime": "2026-12-07T00:00:00.0000000", "timeZone": "UTC"}
     day["end"] = {"dateTime": "2026-12-08T00:00:00.0000000", "timeZone": "UTC"}
     env = await plan(box, plan_store, "move")
-    assert new_times(env) == {"Hour": "2026-12-08T17:00:00Z"}
+    assert new_times(env) == {"Hour": "2026-12-08T18:00:00Z"}
 
 
 async def test_no_free_slot_leaves_one_out_and_places_the_rest(box, plan_store):
@@ -574,7 +620,7 @@ async def test_no_free_slot_leaves_one_out_and_places_the_rest(box, plan_store):
 async def test_a_move_into_whole_days_keeps_to_working_hours(box, plan_store):
     """Saturday 00:00 to Monday 23:59 lands on Monday 09:00, never at midnight or on a
     day the person doesn't work; and no slot runs past the day's end."""
-    own(box, 1, 10, subject="Hour")
+    own(box, 1, 8, subject="Hour")
     own(box, 2, 11, subject="Long", minutes=8 * 60)
     env = await plan(box, plan_store, "move", move_to="2026-12-05/2026-12-08T23:59:00")
     assert new_times(env) == {
@@ -586,7 +632,8 @@ async def test_a_move_into_whole_days_keeps_to_working_hours(box, plan_store):
 
 
 async def test_the_mailbox_s_own_hours_days_and_zone_decide(box, plan_store):
-    """Sunday and Monday, 08:30 to 12:00 in New York, which is 05:30 here."""
+    """Sunday and Monday, 08:30 to 12:00 in New York. 10:00 here is 13:00 there, so the
+    nearest hour is the day's last."""
     box.working_hours = {
         "daysOfWeek": ["sunday", "monday"],
         "startTime": "08:30:00.0000000",
@@ -595,7 +642,7 @@ async def test_the_mailbox_s_own_hours_days_and_zone_decide(box, plan_store):
     }
     own(box, 1, 10, subject="Hour")
     env = await plan(box, plan_store, "move", move_to="2026-12-05/2026-12-12")
-    assert new_times(env) == {"Hour": "2026-12-06T13:30:00Z"}
+    assert new_times(env) == {"Hour": "2026-12-06T16:00:00Z"}
 
 
 BAD_HOURS = {
@@ -612,7 +659,7 @@ BAD_HOURS = {
 async def test_without_working_hours_it_is_weekdays_9_to_17(box, plan_store, hours):
     """And the summary says those hours, rather than calling them the person's."""
     box.working_hours = hours
-    own(box, 1, 10, subject="Hour")
+    own(box, 1, 8, subject="Hour")
     env = await plan(box, plan_store, "move", move_to="2026-12-05/2026-12-12")
     assert new_times(env) == {"Hour": "2026-12-07T17:00:00Z"}
     assert "Within 09:00 to 17:00 on weekdays" in says(env)
@@ -628,7 +675,7 @@ async def test_a_move_to_with_no_working_time_moves_nothing(box, plan_store):
 
 async def test_a_new_time_is_still_ahead_when_the_plan_is_approved(box, plan_store):
     """Moved to today at 09:00, with 15 minutes to approve it: no slot before 09:15."""
-    own(box, 1, 10, subject="Hour")
+    own(box, 1, 9, subject="Hour")
     env = await plan(box, plan_store, "move", move_to="today")
     assert new_times(env) == {"Hour": "2026-12-03T17:15:00Z"}
 
@@ -724,8 +771,8 @@ async def test_a_move_in_full(box, plan_store):
     assert says(env) == [
         "Can't be undone: move 1 meeting, emailing 2 people",
         "Move 1 event of your own",
-        "Move «Standup» to Mon 7 Dec 2026 09:00",
-        "Move «Dentist» to Mon 7 Dec 2026 10:00",
+        "Move «Standup» to Mon 7 Dec 2026 11:00",
+        "Move «Dentist» to Mon 7 Dec 2026 12:00",
         "Window: Fri 4 Dec 2026, 09:00 to 17:00 (America/Los_Angeles)",
         "Within your working hours; others' time not known",
         "Left out: 1 not yours",
@@ -772,7 +819,7 @@ async def test_own_events_take_no_line_a_meeting_needs(box, plan_store):
     env = await plan(box, plan_store, "move", window="2026-12-04T09:00:00/2026-12-04T17:00:00")
     lines = says(env)
     assert len(lines) == SAYS_MAX_LINES
-    assert lines[1] == "Move 1 event of your own, from Mon 7 Dec 2026 13:00"
+    assert lines[1] == "Move 1 event of your own, from Mon 7 Dec 2026 14:00"
     assert [line.split("»")[0] for line in lines[2:6]] == [
         f"Move «Meeting {n}" for n in range(1, 5)
     ]
@@ -1237,7 +1284,7 @@ async def test_a_slot_taken_since_leaves_that_one_where_it_is(box, plan_store):
     own(box, 1, 10, subject="First")
     meeting(box, 2, 11, subject="Second")
     env = await plan(box, plan_store, "move")
-    box.event(9, start=monday(9.5), minutes=15)
+    box.event(9, start=monday(10.5), minutes=15)
     before = dict(box.events[eid(1)]["start"])
     done = await carry(box, plan_store, env)
     assert statuses(done) == [("failed", "slot_taken"), ("done", None)]
@@ -1252,7 +1299,7 @@ async def test_a_slot_past_what_is_read_now_is_not_moved_into(box, plan_store):
     own(box, 1, 10, subject="First")
     own(box, 2, 11, minutes=450, subject="Long")
     env = await plan(box, plan_store, "move")
-    assert new_times(env) == {"First": "2026-12-07T17:00:00Z", "Long": "2026-12-08T17:00:00Z"}
+    assert new_times(env) == {"First": "2026-12-07T18:00:00Z", "Long": "2026-12-08T17:30:00Z"}
     for n in range(201):
         box.event(n + 100, start=monday(18) + n / 10, minutes=0.1)
     done = await carry(box, plan_store, env)
@@ -1266,7 +1313,7 @@ async def test_a_rerun_after_a_slot_was_taken_moves_nothing_twice(box, plan_stor
     own(box, 1, 10, subject="First")
     own(box, 2, 11, subject="Second")
     env = await plan(box, plan_store, "move")
-    block = box.event(9, start=monday(9.5), minutes=15)
+    block = box.event(9, start=monday(10.5), minutes=15)
     await carry(box, plan_store, env)
     del box.events[block["id"]]
     done = await carry(box, plan_store, env)
@@ -1516,7 +1563,7 @@ TAMPERED = {
             )
         ),
         "a time already past": lambda p: p.update(
-            made="2026-12-07T17:00:00Z", expires="2026-12-07T17:15:00Z"
+            made="2026-12-07T19:00:00Z", expires="2026-12-07T19:15:00Z"
         ),
         "two at one time": lambda p: p["items"][1].update(move_to=p["items"][0]["move_to"]),
         "outside move_to": lambda p: p.update(

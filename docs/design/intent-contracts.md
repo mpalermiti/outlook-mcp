@@ -919,8 +919,9 @@ As of 7b step 0, `plans.needs` reads `notify` for every item, an answer's and an
 window: {start: utc, end: utc}
 how: "decline" | "tentative" | "cancel" | "move"
 move_to?: {start: utc, end: utc}      how = "move" only: each meeting you organize goes to the
-                                      earliest free slot of the same length in this window,
-                                      on your own calendar ("others_unknown")
+                                      free slot of the same length in this window nearest
+                                      its own time of day, on your own calendar
+                                      ("others_unknown")
 items: list[{event: EventRef, role, action: "decline" | "tentative" | "cancel" | "delete" | "move",
              move_to?: {start: When, end: When}, notify: list[address],
              send_response: bool, availability?: "others_unknown"}][≤20]
@@ -3018,7 +3019,8 @@ Declining never cancels a meeting the user organizes: that is a heavier act, and
 
 `yours`, `not_yours` and `no_free_slot` join `shapes.SKIPPED_REASONS` in step 4. `all_day`, `stranger_invite` and `already_so` are there already: every warning code is a skip reason.
 
-**Moving** (§15.2 C8; revised after the review of #309, S4). Each event the user organizes goes to the earliest free slot of its own length in `move_to`, on the primary calendar, in start order, and **only within working hours** (**decided in step 0**):
+**Moving** (§15.2 C8; revised after the review of #309, S4). Each event the user organizes goes to a free slot of its own length in `move_to`, on the primary calendar, in start order, and **only within working hours** (**decided in step 0**):
+- **Which slot** (1.38.1; it was the earliest). The one whose start is nearest the event's own time of day, by the clock of the working hours' zone; the earliest day when several are as near. In the 7b-2 eval the earliest slot put a lunch at 8 in the morning. A start it had is kept to the minute; any other is on a multiple of five minutes.
 - **Working hours** are read once, `GET /me/mailboxSettings/workingHours` (the server asks for `MailboxSettings.Read` at sign-in). That gives their days, start and end, and their own time zone.
 - **If that read fails, or gives no days,** the default is Monday to Friday, 09:00 to 17:00, in the configured zone. `understood.working_hours` says which was used.
 - **A slot lies wholly inside one working day's hours.** So no meeting is moved to midnight, or to a day the person doesn't work, whatever `move_to` spans: an agent that turns "next week" into Monday 00:00 to Friday 23:59 still lands on working time. A `move_to` that holds no working time moves nothing (`no_free_slot`).
@@ -3080,7 +3082,7 @@ To carry out, 2 × events + 2, plus 2 for a move's view (§12.8; as built 7 × e
 **Tests** (`test_intent_clear_time.py`):
 - the `how` table, row by row;
 - every skip reason;
-- slot finding: earliest first, each placed event blocking the next, and `no_free_slot`;
+- slot finding: nearest the event's own time of day, the earliest day on a tie, each placed event blocking the next, and `no_free_slot`;
 - working hours: slots only inside them, never at 00:00 for a `move_to` spanning whole days; the default when the read fails; a `move_to` with no working time moves nothing;
 - a line per moved meeting with its new start; the user's own events sharing one line when room is short; a plan refused when its meeting lines don't fit;
 - the "Left out" fallback line;
@@ -3451,7 +3453,7 @@ About 47 sends in all (step 2's check rose from 4 to 10, with its positive contr
 | C5 | catch_up example `+24h` | A look-back is `24h`; a future-only window is refused | §3, §12.2 |
 | C6 | Plan tools "work under read-only" and "say so and stop" | `blocked`, not stored, with `says[0]` saying so | §5.8 |
 | C7 | "a single match you've written to" | Sent letters only: not meeting responses, not contacts, not your own addresses | §2.2 |
-| C8 | clear_time "move" | The earliest free slot in a target window, on your own calendar | §5.4 |
+| C8 | clear_time "move" | The free slot in a target window nearest the event's own time of day (1.38.1; it was the earliest), on your own calendar | §5.4 |
 | C9 | catch_up cursor with To Do | No To Do in the cursor | §7.1 |
 | C10 | Prompts name classic tools | A prompt is offered only when its tools are loaded | §10.10 |
 | C11 | One `carry_out` for every outward action | `send`; `carry_out` (one-time, own mailbox); `carry_out_far_reaching` (reaches people or keeps acting). Each takes a `summary`, and the carry-out tools take a `plan_id` | §5.2 |
