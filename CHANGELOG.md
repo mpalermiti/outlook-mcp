@@ -33,6 +33,9 @@ If you don't use `allow_categories`, or yours has `mail_send`, nothing is refuse
 - `outlook_clear_time(how="move")` keeps each event near its own time of day: it goes to the free slot closest to it, on the earliest day when several are as close. It used to take the first free working hour, so a lunch could land at 8 AM.
 - With `mail_send` withheld, `outlook_delete_event` reads the event before deleting it, and `outlook_update_event` before `remove_recurrence` or `attendees=[]`. Both, and `outlook_attach_to_event`, read a series nobody is on a second time, for guests on one of its days.
 
+### Fixed
+- `outlook_schedule`, `outlook_change_meeting` and `outlook_send` no longer refuse someone you haven't written to because their address is long (past about 40 characters). The approval shows it whole on a line of its own, up to 53 characters.
+
 **Known limits**
 - Still allowed with `calendar_write` alone, because Microsoft doesn't say whether Outlook emails anyone: changing only the `show_as` or `key` of an event with attendees, and removing a file from one.
 

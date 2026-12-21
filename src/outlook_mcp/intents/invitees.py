@@ -4,7 +4,8 @@
 
 - **Each new invitee is named in full** by address, with the mark ``outlook_send``
   gives it: "(first time)", or "(lookalike)" and its two lines (``draft_summary``). One
-  that doesn't fit a line refuses the plan (``Unshowable``): never "and N more".
+  too long for a line with its mark goes on the next ("Address: …"), and one that doesn't
+  fit that either refuses the plan (``Unshowable``): never "and N more".
 - **People already on an event are counted, never named**: they know the person. How
   many the person hasn't written to is ``new_to_you``.
 - **Up to five unknown addresses are searched for** in older sent mail (Q7), the new

@@ -1636,7 +1636,7 @@ The refusal points to compose, never to a classic send, which has no summary che
 | The zone of that time | a send time is set | "Times in America/Los_Angeles" |
 | A sender other than the account | `from` names another address (an alias) | "From: alias@example.com" |
 | The subject | always | "Subject: «Re: Q3 budget»" |
-| Every recipient, by address | `to` always; `cc`, `bcc` when not empty | "To: sam@example.com, kim@example.org (first time)", continued "Also to: …"; "Cc: …"/"Also cc: …"; "Bcc: …"/"Also bcc: …" |
+| Every recipient, by address | `to` always; `cc`, `bcc` when not empty | "To: sam@example.com, kim@example.org (first time)", continued "Also to: …"; "Cc: …"/"Also cc: …"; "Bcc: …"/"Also bcc: …". One too long for a line with its opening and mark (1.38.1): "To (first time):", then "Address: …" |
 | Each lookalike, and what it looks like | a recipient marked "(lookalike)" | "Lookalike: sam.jonse@example.com", then "It looks like sam.jones@example.com, which you write to" |
 | Where replies go | `replyTo` is not empty | "Replies go to: …", continued "Also replies to: …" |
 | The files | always | "No files"; "File (120 KB): «invoice.pdf»"; "Files: 3 (1.2 MB); first «invoice.pdf»". Then "Also 2 inline images and 1 cloud link" when there are any, and "And «budget.xlsx»" when a line is left |
@@ -3265,7 +3265,7 @@ To carry out, 2 × events + 2, plus 2 for a move's view (§12.8; as built 7 × e
 
   - An invitee known to the person shares a line with others; one marked "(first time)" takes most of a line to itself, and a lookalike takes two lines more. So the simplest invitation (effect, time) names six first-time people, and the longest create still names one once the place, the note and `show_as` are left out.
   - **A plan that needs a ninth line is refused when planning,** before anything is stored, and the refusal says what to do. A create (`INVITE_FEWER`): "Invite fewer people here, or add them in Outlook, or leave out the place, the note or show_as." An update that adds people (`CHANGE_THEN_INVITE`): "Make the change and add the people as two plans. If the people alone are too many, invite fewer at once, or add them in Outlook." An update that adds nobody but reaches someone (`CHANGE_LESS`): "Change fewer things at once: leave out the place, the note or show_as, or change the title and the time in two plans" (on someone else's calendar the title and the time alone can need nine). A plan that reaches no one keeps 7a's `TOO_LONG`.
-  - An address too wide for a line of its own is refused too (`CANT_NAME`), never cut: "Invite them in Outlook."
+  - An address too wide for a line with its opening and its mark goes on the next line (1.38.1): "Invites (first time):", then "Address: …", which holds 53 characters. The label keeps the rule that a line starts with a Latin letter. One wider still is refused (`CANT_NAME`), never cut: "Invite them in Outlook." `outlook_send` and `outlook_change_meeting` show theirs the same way (`draft_summary.packed`).
 - **Carry-out:**
   - A create with people is one POST with `attendees`, the marker and `transactionId`, through the counted `IntentGraph.write` (only a 429 is sent again), since it sends the invitations. A rerun looks for the marker first (P-MK1).
   - An update is one PATCH with `If-Match`, with the attendee list recomputed live ∪ added.
