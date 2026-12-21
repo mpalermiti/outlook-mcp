@@ -24,6 +24,7 @@ If you don't use `allow_categories`, or yours has `mail_send`, nothing is refuse
 - To keep it from emailing anyone, change nothing. It can still answer an invitation without telling the organizer, with `outlook_rsvp(send_response=False)`; a declined one leaves your calendar. The refusals say so. Events nobody else is on work as before.
 
 ### Added
+- `outlook_create_rule` takes `redirect_to` (#291, #333, from @benjamin-di): matching mail goes on to those addresses with its original sender. Like `forward_to`, it needs `mail_send` under `allow_categories`. Not run against a live mailbox.
 - `outlook_rsvp` takes `send_response` (default `true`, as before). `false` records the answer without telling the organizer. It can't be combined with `message`, which only a response carries.
 
 ### Changed
