@@ -1232,9 +1232,7 @@ async def outlook_update_event(
     is refused, since Graph would discard them; remove_recurrence=True is not.
     Omitting an argument leaves it unchanged, so False and [] are instructions, not
     absences.
-    `show_as` is Outlook's "Show as" — same values as outlook_create_event — and patches
-    on its own; unlike is_all_day it needs nothing resent alongside it.
-    `key` patches on its own too.
+    `show_as` (values as in outlook_create_event) and `key` each patch on their own.
     `is_online=True` adds an online meeting, as on create (check `is_online` in the result);
     False is refused, because Graph keeps an online meeting once it exists.
     """
@@ -1266,7 +1264,7 @@ async def outlook_delete_event(
     ctx: Context,
     event_id: str,
 ) -> dict:
-    """Delete a calendar event by ID (cancels and notifies attendees if you're the organizer)."""
+    """Delete a calendar event by ID. If you organize it, attendees are emailed a cancellation."""
     client = _get_graph_client(ctx)
     config = _get_config(ctx)
     return await calendar_write.delete_event(client.sdk_client, event_id, config=config)
@@ -1279,14 +1277,18 @@ async def outlook_rsvp(
     event_id: str,
     response: str,
     message: str | None = None,
+    send_response: bool = True,
 ) -> dict:
-    """RSVP to a calendar meeting invite. `response` is "accept", "decline", or "tentative".
+    """RSVP to a meeting invite (for a regular email, use outlook_reply).
 
-    Use this for meeting invites; use outlook_reply to reply to a regular email message.
+    `response` is "accept", "decline", or "tentative". The organizer is emailed it, with
+    `message` if given; send_response=False records it without telling them.
     """
     client = _get_graph_client(ctx)
     config = _get_config(ctx)
-    return await calendar_write.rsvp(client.sdk_client, event_id, response, message, config=config)
+    return await calendar_write.rsvp(
+        client.sdk_client, event_id, response, message, send_response, config=config
+    )
 
 
 @mcp.tool()

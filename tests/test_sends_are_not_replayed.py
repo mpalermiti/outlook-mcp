@@ -150,6 +150,8 @@ NOT_EXERCISED: dict[str, str] = {
     # construction — a repeated PATCH writes the same rule, a repeated DELETE
     # finds nothing — so a replay costs nothing worth a case here. Create is not:
     # it lives in SENDS, because a re-sent POST is a second rule.
+    # Deleting a meeting cancels it: one cancellation, since only the first DELETE finds it.
+    "outlook_delete_event": "a retried DELETE finds the event already gone",
     "outlook_update_rule": "a retried PATCH replaces the same rule with the same actions",
     "outlook_delete_rule": "a retried DELETE finds the rule already gone",
     # The intent act tool sends through the counted raw path (`IntentGraph.write`, which

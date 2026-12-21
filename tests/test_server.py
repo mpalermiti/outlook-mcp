@@ -883,6 +883,35 @@ class TestCalendarWriteArgumentOrder:
         assert event.is_online_meeting is True
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("told", [None, True, False])
+    async def test_rsvp_arguments_land_in_the_right_slots(self, told):
+        """`send_response` left out tells the organizer, as before it existed."""
+        from unittest.mock import AsyncMock
+
+        from outlook_mcp import server as server_mod
+        from outlook_mcp.config import Config
+
+        builder = MagicMock()
+        builder.decline.post = AsyncMock()
+        sdk = MagicMock()
+        sdk.me.events.by_event_id = MagicMock(return_value=builder)
+        client = MagicMock()
+        client.sdk_client = sdk
+        given = {} if told is None else {"send_response": told}
+        if told is not False:
+            given["message"] = "Away that week"
+
+        with (
+            patch.object(server_mod, "_get_graph_client", return_value=client),
+            patch.object(server_mod, "_get_config", return_value=Config(client_id="test")),
+        ):
+            await server_mod.outlook_rsvp(self._ctx(), "AAMkAG123=", "decline", **given)
+
+        body = builder.decline.post.call_args[0][0]
+        assert body.send_response is (told is not False)
+        assert body.comment == given.get("message")
+
+    @pytest.mark.asyncio
     async def test_update_event_arguments_land_in_the_right_slots(self):
         from unittest.mock import AsyncMock
 
