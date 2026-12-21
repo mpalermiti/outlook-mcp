@@ -434,6 +434,7 @@ LOOKALIKE = " (lookalike)"
 # §2.5's warnings that make an address a lookalike here, highest first. A display name
 # is never shown, so the name warnings don't apply (§9.3).
 LOOKALIKE_CODES = ("lookalike_address", "lookalike_domain", "idn_domain")
+ADDRESS = "Address: "  # a long one, on the line under its opening and mark
 NO_TEXT = "(no text)"
 NO_NAME = "(no name)"
 NOBODY = "no one"
@@ -539,7 +540,8 @@ def marks(addresses: Iterable[str], table: SentTable, letters: set[str]) -> dict
 
 def packed(first: str, more: str, entries: list[str]) -> list[str]:
     """``entries`` after ``first``, then on ``more`` lines, each line within the width.
-    Every entry is named in full: one that can't fit a line alone refuses the draft."""
+    Every entry is named in full: an address too wide for a line with its opening and its
+    mark goes on the next, and one too wide for that refuses the draft."""
     lines: list[str] = []
     current, filled = first, False
     for entry in entries:
@@ -547,12 +549,29 @@ def packed(first: str, more: str, entries: list[str]) -> list[str]:
         if display_width(trial) <= WIDTH:
             current, filled = trial, True
             continue
-        if not filled or display_width(more + entry) > WIDTH:
-            raise Unshowable(ADDRESS_TOO_WIDE)
-        lines.append(current)
-        current, filled = more + entry, True
+        if filled:
+            lines.append(current)
+            current, filled = more, False
+        if display_width(current + entry) <= WIDTH:
+            current, filled = current + entry, True
+            continue
+        lines += _on_its_own_line(current, entry)
+        current = more
     if filled:
         lines.append(current)
+    return lines
+
+
+def _on_its_own_line(opening: str, entry: str) -> list[str]:
+    """ "Invites (first time):", then "Address: …". The opening and the mark come first, so
+    the address is read knowing both. The label is there because every line starts with a
+    Latin letter (P-UI1), and an address can start with a digit. An address holds no
+    space, so what follows the first one is its mark."""
+    address, _, mark = entry.partition(" ")
+    known = f" {mark}" in (FIRST_TIME, LOOKALIKE) or not mark
+    lines = [f"{opening.rstrip(': ')}{f' {mark}' if mark else ''}:", f"{ADDRESS}{address}"]
+    if not (known and is_valid_address(address)) or max(map(display_width, lines)) > WIDTH:
+        raise Unshowable(ADDRESS_TOO_WIDE)
     return lines
 
 
@@ -812,6 +831,26 @@ def summary_argument(summary: object) -> list[str]:
     return list(summary)
 
 
+# The opening of a long address (``_on_its_own_line``), with its mark.
+_OPENING = re.compile(
+    r"((?:Also )?(?:to|cc|bcc|replies to)|Replies go to)( \((?:first time|lookalike)\))?:",
+    re.IGNORECASE,
+)
+
+
+def _rejoined(lines: Iterable[str]) -> list[str]:
+    """``lines`` with each long address back on one line, as a short one is shown, so a
+    changed draft is told by its parts whichever way its addresses were written."""
+    found: list[str] = []
+    for line in lines:
+        opening = _OPENING.fullmatch(found[-1]) if found else None
+        if opening and line.startswith(ADDRESS):
+            found[-1] = f"{opening[1]}: {line.removeprefix(ADDRESS)}{opening[2] or ''}"
+        else:
+            found.append(line)
+    return found
+
+
 def _part_of(line: str) -> str:
     for prefix, part in _PREFIXES:
         if line.startswith(prefix):
@@ -819,13 +858,14 @@ def _part_of(line: str) -> str:
     return _OTHER
 
 
-def _people(lines: list[str]) -> list[str]:
-    """The addresses on recipient lines, without their marks."""
+def _people(lines: list[str]) -> list[tuple[str, str]]:
+    """The field and address of everyone on recipient lines, without their marks."""
     found = []
     for line in lines:
-        _, _, rest = line.partition(": ")
+        opening, _, rest = line.partition(": ")
+        field = opening.lower().removeprefix("also ")
         for entry in rest.split(", "):
-            found.append(entry.removesuffix(FIRST_TIME).removesuffix(LOOKALIKE))
+            found.append((field, entry.removesuffix(FIRST_TIME).removesuffix(LOOKALIKE)))
     return found
 
 
@@ -834,10 +874,11 @@ def differing_parts(given: list[str], expected: Summary) -> list[str]:
     parts only, never a line (review of #309, S10)."""
     mine: dict[str, list[str]] = {}
     theirs: dict[str, list[str]] = {}
-    for line in given:
+    for line in _rejoined(given):
         theirs.setdefault(_part_of(line), []).append(line)
     for part, line in zip(expected.parts, expected.lines, strict=True):
         mine.setdefault(part, []).append(line)
+    mine = {part: _rejoined(lines) for part, lines in mine.items()}
     found = [p for p in PARTS if theirs.get(p, []) != mine.get(p, [])]
     if "recipients" in found and _people(theirs.get("recipients", [])) == _people(
         mine.get("recipients", [])

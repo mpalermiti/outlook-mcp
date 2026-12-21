@@ -1247,6 +1247,54 @@ def test_recipients_continue_on_lines_of_their_own_never_and_n_more():
     assert named == list(bcc)
 
 
+def test_a_long_address_goes_on_the_line_under_its_mark():
+    """Shown whole and counted as a line: "(first time)" is never what makes it not fit."""
+    long = "2" + "b" * 38 + "@example.org"
+    lines = summary_of(_draft(to=("pat@example.org", long), cc=("kim@contoso.com",)))
+    at = lines.index("To: pat@example.org")
+    assert lines[at : at + 4] == [
+        "To: pat@example.org",
+        "Also to (first time):",
+        f"Address: {long}",
+        "Cc: kim@contoso.com",
+    ]
+    with pytest.raises(drafts.Unshowable, match="wider than a summary line"):
+        summary_of(_draft(to=("b" * 42 + "@example.org",)))
+
+
+LONG = "b" * 39 + "@example.org"
+LONG_TO = {"to": ("pat@example.org", LONG)}
+
+
+@pytest.mark.parametrize(
+    ("fields", "letters", "parts"),
+    [
+        ({**LONG_TO, "subject": "Another"}, set(), ["subject"]),
+        (LONG_TO, {LONG}, ["marks"]),
+        ({"to": ("pat@example.org", "c" + LONG[1:])}, set(), ["recipients"]),
+        ({"to": ("pat@example.org",), "cc": (LONG,)}, set(), ["recipients"]),
+        ({"to": ("pat@example.org",)}, set(), ["recipients"]),
+    ],
+    ids=["the subject", "its mark", "its address", "its field", "it is gone"],
+)
+def test_a_changed_draft_with_a_long_address_names_only_what_differs(fields, letters, parts):
+    """Review of #336: its two lines were read as files, and as no part of a summary."""
+
+    def summary(draft, known=frozenset()):
+        return drafts.send_summary(draft, TABLE, set(known), zone=ZONE, account=ME)
+
+    approved = summary(_draft(**LONG_TO)).lines
+    assert "Also to (first time):" in approved and f"Address: {LONG}" in approved
+    assert drafts.differing_parts(approved, summary(_draft(**fields), letters)) == parts
+
+
+def test_a_long_address_replies_go_to_is_told_as_replies():
+    approved = summary_of(_draft(reply_to=(LONG,)))
+    assert approved[approved.index("Replies go to:") + 1] == f"Address: {LONG}"
+    now = drafts.send_summary(_draft(), TABLE, set(), zone=ZONE, account=ME)
+    assert drafts.differing_parts(approved, now) == ["replies"]
+
+
 def test_only_cc_says_to_no_one():
     lines = summary_of(_draft(to=(), cc=("pat@example.org",)))
     assert "To: no one" in lines and "Cc: pat@example.org" in lines
