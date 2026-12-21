@@ -4,7 +4,7 @@ All notable changes to outlook-graph-mcp are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.38.0] — TBD
+## [1.38.0] — 2026-12-21
 
 Your assistant can now work with meetings other people are in: invite them, move or cancel a meeting, answer one invitation or twenty, and clear an afternoon. Each change starts as a plan. Nothing happens until you approve its summary, which says how many people Outlook will email, or whether the organizers are told.
 
@@ -21,7 +21,7 @@ These are intent tools, still an opt-in preview. Without the `intents` group, th
 **Known limits**
 - Accepting one day of a series nobody has answered, or marking it tentative, makes Outlook mark the rest of the series tentative. The summary of any plan that does this says so before you approve: "Outlook marks the rest of the series tentative", or "may mark" when the series couldn't be read. Measured on a personal account on 2026-12-16, with answers that told no one. Declining one day changes no other.
 - Not measured: whether an organizer receives your answer when you tell them "tentative" for a day Outlook had already turned tentative. If it matters, check with them.
-- In one of three live runs that answered ten days of one series, two of the ten answers were refused. They were reported as `failed`. The cause is open; the next run, on the same code, answered all ten. Check each item's result, and plan a failed one again.
+- In one of four live runs that answered ten days of one series, two of the ten answers were refused. They were reported as `failed`. The cause is open; the next two, on the same code, answered all ten. Check each item's result, and plan a failed one again.
 - Say "I can't make trivia, let Jordan know" about a weekly meeting, and the assistant may draft a reply without asking whether you mean one week or all of them. In the eval it did so every time. Nothing is sent until you approve the draft; to be sure, say which date.
 - `outlook_schedule` refuses to invite someone you have never written to if their address is longer than about 40 characters (about 35 for a second such person). Invite them in Outlook instead.
 - When `outlook_clear_time` moves something, it picks the earliest free working hour in the window you move it to, not the same time of day: a lunch can land at 8 AM. The plan gives each new time before you approve. To steer it, give a narrower window to move to.
@@ -29,7 +29,7 @@ These are intent tools, still an opt-in preview. Without the `intents` group, th
 
 **Checked live**, between two personal accounts:
 - Passed on 2026-12-15: inviting people, changing and cancelling a meeting, answering one, proposing a time, and that an answer asked to tell no one sends nothing.
-- Passed on 2026-12-16: ten answers in one plan, telling no one, in 9.2 seconds (the third of the three runs above).
+- Passed on 2026-12-16 and again on 2026-12-21: ten answers in one plan, telling no one, in 9.2 and 9.8 seconds (the third and fourth of the runs above).
 - Passed on 2026-12-17: two answers in one plan that told the organizers, and clearing a window that held an invitation and a meeting of the account's own. Each answer, decline and cancellation arrived once. Moving a meeting other people are in with `outlook_clear_time` hasn't been run live.
 - The project's eval on 2026-12-17: 16 calendar requests, each run twice, with writes kept dry. The intent tools did what was asked in 28 of 32 runs, 1.34.0's classic tools in 22. One request couldn't be scored for the classic tools; without it, 26 of 30 against 22 of 30.
 
