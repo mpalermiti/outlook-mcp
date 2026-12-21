@@ -4,6 +4,34 @@ All notable changes to outlook-graph-mcp are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+**If your `allow_categories` has `calendar_write` but not `mail_send`,** the standard calendar tools now refuse some calls they used to make: the ones that make Outlook email other people. Until now, only text the agent wrote was held back.
+
+If you don't use `allow_categories`, or yours has `mail_send`, nothing is refused and no request is added.
+
+**Now refused without `mail_send`** (#279)
+- `outlook_rsvp`, unless `send_response=False`. Outlook emails the organizer every other answer, message or not.
+- `outlook_delete_event` on a meeting you organize that has attendees. Outlook sends each of them a cancellation. For a series, someone invited to only one of its days counts too.
+- `outlook_delete_event` on a meeting someone else organizes. Microsoft doesn't say whether its organizer is told, so it is refused.
+- `outlook_update_event` on an event that has attendees, when it changes the time or the recurrence (`remove_recurrence` included), or removes everyone with `attendees=[]`. A new subject, body, location or online meeting was refused already.
+- Either tool, when Microsoft Graph's reply doesn't say who is on the event. If the event can't be read, that error is reported and nothing is changed.
+
+**What to do**
+- To let the agent make these calls, add `mail_send` to `allow_categories` in config.json and restart your MCP client. That also lets it send mail.
+- To keep it from emailing anyone, change nothing. It can still answer an invitation without telling the organizer, with `outlook_rsvp(send_response=False)`; a declined one leaves your calendar. The refusals say so. Events nobody else is on work as before.
+
+### Added
+- `outlook_rsvp` takes `send_response` (default `true`, as before). `false` records the answer without telling the organizer. It can't be combined with `message`, which only a response carries.
+
+### Changed
+- With `mail_send` withheld, `outlook_delete_event` reads the event before deleting it, and a series nobody is on a second time. `outlook_update_event` reads it before `remove_recurrence` or `attendees=[]`.
+
+**Known limits**
+- Still allowed with `calendar_write` alone, because Microsoft doesn't say whether Outlook emails anyone: changing only the `show_as` or `key` of an event with attendees, and removing a file from one.
+- `outlook_update_event` doesn't see a guest who was invited to only one day of a series that has no attendees itself.
+- These checks are tested offline. That an untold answer sends nothing was measured on 2026-12-15 with the intent tools' request, not with `outlook_rsvp`'s.
+
 ## [1.38.0] — 2026-12-21
 
 Your assistant can now work with meetings other people are in: invite them, move or cancel a meeting, answer one invitation or twenty, and clear an afternoon. Each change starts as a plan. Nothing happens until you approve its summary, which says how many people Outlook will email, or whether the organizers are told.

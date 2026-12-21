@@ -71,6 +71,14 @@ outlook-mcp is designed with security in mind:
   either twice, or cannot be parsed authenticates nothing. The verdict is Microsoft's stamp
   on mail it received, so a message placed in the mailbox without passing through Microsoft's
   filtering (imported, or uploaded by another client) carries no trustworthy verdict.
+- **Calendar changes that email people need `mail_send`.** Outlook emails the other people on a
+  meeting when it is changed or cancelled, and the organizer when an invitation is answered,
+  whether or not the agent wrote any of the text. With `allow_categories` set and `mail_send`
+  absent, the calendar tools read the event first and refuse the call if it could email someone,
+  or if that can't be told; `outlook_rsvp(send_response=False)` answers without telling the
+  organizer. Not covered, because Microsoft doesn't say whether Outlook sends anything: a change
+  to only an event's `show_as` or `key`, and removing a file from a meeting. Nor does
+  `outlook_update_event` see a guest invited to one day of a series that has none itself.
 - **Shared calendars and To Do lists need `mail_send`.** Writing into a calendar or list
   someone else owns (events and event files, tasks, checklist text, task attachments) is shown
   to its owner like an invitation, so it needs `mail_send` as well as the write category. An
