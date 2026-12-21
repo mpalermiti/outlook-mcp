@@ -37,7 +37,7 @@ from outlook_mcp.intents import (
 from outlook_mcp.intents import draft_summary as drafts
 from outlook_mcp.intents.ids import IdFamily
 from outlook_mcp.intents.people import build_sent_table
-from outlook_mcp.intents.says import PROMPT_WIDTH, SAYS_MAX_LINES, display_width
+from outlook_mcp.intents.says import PROMPT_WIDTH, SAYS_MAX_LINES, check_says, display_width
 from outlook_mcp.intents.undo import plan_undo
 from outlook_mcp.permissions import CATEGORY_CALENDAR_WRITE, CATEGORY_MAIL_SEND
 from tests.intent_fakes import error, letter, page
@@ -256,8 +256,47 @@ async def test_every_invitee_is_named_in_full_or_the_plan_is_refused(box, plan_s
     assert f"invite {n} {'person' if n == 1 else 'people'} to" in lines[0]
 
 
+def _invite_lines(env) -> list[str]:
+    lines = env["plan"]["says"]
+    return lines[next(i for i, line in enumerate(lines) if line.startswith("Invites")) :]
+
+
+@pytest.mark.parametrize("start", ["a", "4", "_"])
+async def test_a_long_address_goes_on_the_line_under_its_mark(box, plan_store, start):
+    """One marked "(first time)" was refused past about 40 characters. It is still shown
+    whole, up to 53, and every line still starts with a letter whatever the address does."""
+    long = start + "a" * 40 + "@example.net"
+    assert len(long) == 53
+    env = await plan(box, plan_store, people=[long])
+    assert _invite_lines(env) == ["Invites (first time):", f"Address: {long}"]
+    assert env["plan"]["items"][0]["notify"] == [long]
+    assert check_says(env["plan"]["says"]) == env["plan"]["says"]
+
+
+async def test_a_long_address_among_others_keeps_everyone_named(box, plan_store):
+    long = "b" * 38 + "@example.net"
+    env = await plan(box, plan_store, people=["ann@example.net", long, "cy@example.net"])
+    assert _invite_lines(env) == [
+        "Invites: ann@example.net (first time)",
+        "Also invites (first time):",
+        f"Address: {long}",
+        "Also invites: cy@example.net (first time)",
+    ]
+
+
+async def test_a_long_known_address_has_no_mark(box, plan_store):
+    long = "k" * 41 + "@example.net"
+    box.sent = [letter([long], sender=ACCOUNT)]
+    env = await plan(box, plan_store, people=["ann@example.net", long])
+    assert _invite_lines(env) == [
+        "Invites: ann@example.net (first time)",
+        "Also invites:",
+        f"Address: {long}",
+    ]
+
+
 async def test_an_address_wider_than_a_line_is_refused(box, plan_store):
-    long = "a" * 50 + "@example.net"
+    long = "a" * 42 + "@example.net"
     with pytest.raises(ValueError, match="Invite them in Outlook"):
         await plan(box, plan_store, people=[long])
     assert len(plan_store) == 0

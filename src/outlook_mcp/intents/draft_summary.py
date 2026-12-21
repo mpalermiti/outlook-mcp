@@ -539,7 +539,8 @@ def marks(addresses: Iterable[str], table: SentTable, letters: set[str]) -> dict
 
 def packed(first: str, more: str, entries: list[str]) -> list[str]:
     """``entries`` after ``first``, then on ``more`` lines, each line within the width.
-    Every entry is named in full: one that can't fit a line alone refuses the draft."""
+    Every entry is named in full: an address too wide for a line with its opening and its
+    mark goes on the next, and one too wide for that refuses the draft."""
     lines: list[str] = []
     current, filled = first, False
     for entry in entries:
@@ -547,12 +548,28 @@ def packed(first: str, more: str, entries: list[str]) -> list[str]:
         if display_width(trial) <= WIDTH:
             current, filled = trial, True
             continue
-        if not filled or display_width(more + entry) > WIDTH:
-            raise Unshowable(ADDRESS_TOO_WIDE)
-        lines.append(current)
-        current, filled = more + entry, True
+        if filled:
+            lines.append(current)
+            current, filled = more, False
+        if display_width(current + entry) <= WIDTH:
+            current, filled = current + entry, True
+            continue
+        lines += _on_its_own_line(current, entry)
+        current = more
     if filled:
         lines.append(current)
+    return lines
+
+
+def _on_its_own_line(opening: str, entry: str) -> list[str]:
+    """ "Invites (first time):", then "Address: …". The opening and the mark come first, so
+    the address is read knowing both. The label is there because every line starts with a
+    Latin letter (P-UI1), and an address can start with a digit. An address holds no
+    space, so what follows the first one is its mark."""
+    address, _, mark = entry.partition(" ")
+    lines = [f"{opening.rstrip(': ')}{f' {mark}' if mark else ''}:", f"Address: {address}"]
+    if not is_valid_address(address) or any(display_width(line) > WIDTH for line in lines):
+        raise Unshowable(ADDRESS_TOO_WIDE)
     return lines
 
 

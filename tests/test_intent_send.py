@@ -1247,6 +1247,21 @@ def test_recipients_continue_on_lines_of_their_own_never_and_n_more():
     assert named == list(bcc)
 
 
+def test_a_long_address_goes_on_the_line_under_its_mark():
+    """Shown whole and counted as a line: "(first time)" is never what makes it not fit."""
+    long = "2" + "b" * 38 + "@example.org"
+    lines = summary_of(_draft(to=("pat@example.org", long), cc=("kim@contoso.com",)))
+    at = lines.index("To: pat@example.org")
+    assert lines[at : at + 4] == [
+        "To: pat@example.org",
+        "Also to (first time):",
+        f"Address: {long}",
+        "Cc: kim@contoso.com",
+    ]
+    with pytest.raises(drafts.Unshowable, match="wider than a summary line"):
+        summary_of(_draft(to=("b" * 42 + "@example.org",)))
+
+
 def test_only_cc_says_to_no_one():
     lines = summary_of(_draft(to=(), cc=("pat@example.org",)))
     assert "To: no one" in lines and "Cc: pat@example.org" in lines
