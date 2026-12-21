@@ -30,6 +30,7 @@ If you don't use `allow_categories`, or yours has `mail_send`, nothing is refuse
 - `outlook_rsvp` takes `send_response` (default `true`, as before). `false` records the answer without telling the organizer. It can't be combined with `message`, which only a response carries.
 
 ### Changed
+- `outlook_clear_time(how="move")` keeps each event near its own time of day: it goes to the free slot closest to it, on the earliest day when several are as close. It used to take the first free working hour, so a lunch could land at 8 AM.
 - With `mail_send` withheld, `outlook_delete_event` reads the event before deleting it, and `outlook_update_event` before `remove_recurrence` or `attendees=[]`. Both, and `outlook_attach_to_event`, read a series nobody is on a second time, for guests on one of its days.
 
 **Known limits**
