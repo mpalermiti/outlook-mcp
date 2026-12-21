@@ -24,7 +24,7 @@ from kiota_abstractions.api_error import APIError
 from outlook_mcp.config import Config
 from outlook_mcp.graph import GraphClient
 from outlook_mcp.intents import ids
-from outlook_mcp.tools.calendar_write import create_event, delete_event
+from outlook_mcp.tools.calendar_write import create_event, delete_event, rsvp
 from outlook_mcp.tools.mail_write import send_message
 from tests import live_mailbox
 from tests.live_guard import (
@@ -295,6 +295,58 @@ def test_the_budget_is_enforced():
     guard.release()
     assert "0 of 2 left" in guard.reserve(1)
     assert guard.used == 2 and guard.log == ["one", "two"]
+
+
+_DAY = {"id": "day2", "seriesMasterId": "series", "attendees": []}
+
+
+def test_a_day_of_the_runs_own_series_may_be_changed():
+    """Graph makes a series' days, so no reply to a create names them."""
+    guard = SendGuard(pair=PAIR, budget=2)
+    guard.created("series", ())
+    day = f"{GRAPH}/me/events/day2"
+    with pytest.raises(SendRefused, match="not one of them"):
+        guard.before("PATCH", day, {"subject": "x"})
+
+    assert guard.own_day(_DAY) == "day2"
+    guard.before("PATCH", day, {"subject": "x"})
+
+    assert guard.used == 0
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"seriesMasterId": "someone-elses"},
+        {"seriesMasterId": None},
+        {"attendees": [{"emailAddress": {"address": PAIR}}]},
+        {"attendees": None},
+        {"id": ""},
+    ],
+)
+def test_only_an_empty_day_of_a_series_the_run_created_is_its_own(wrong):
+    guard = SendGuard(pair=PAIR, budget=2)
+    guard.created("series", ())
+
+    with pytest.raises(SendRefused, match="a series this run created"):
+        guard.own_day({**_DAY, **wrong})
+
+    assert guard.known == {"series"}
+
+
+@pytest.mark.parametrize("method", ["DELETE", "PATCH"])
+def test_an_event_someone_was_invited_to_later_counts_when_it_changes(method):
+    """Created with nobody on it, then the pair is invited: its cancellation is mail too."""
+    guard = SendGuard(pair=PAIR, budget=3)
+    guard.created("series", ())
+    day = f"{GRAPH}/me/events/{guard.own_day(_DAY)}"
+    guard.reserve(2)
+    guard.before("PATCH", day, {"attendees": [{"emailAddress": {"address": PAIR}}]})
+    assert guard.used == 1
+
+    guard.before(method, day, {"subject": "x"} if method == "PATCH" else None)
+
+    assert guard.used == 2 and guard.reserved == 0
 
 
 def test_an_unreserved_send_is_refused():
@@ -1403,18 +1455,51 @@ async def test_an_answer_to_something_that_is_no_event_never_leaves():
 
 @pytest.mark.parametrize("client", _CLIENTS)
 @pytest.mark.parametrize("answer", _ANSWERS)
-async def test_the_write_tier_refuses_an_answer_without_reading_it(client, answer):
+@pytest.mark.parametrize("told", [b'{"sendResponse": true}', b'{"sendResponse": false}', None])
+async def test_the_write_tier_refuses_an_answer_without_reading_it(client, answer, told):
+    """Told or not: this tier reads no organizer, so it can't hold an untold answer to the
+    pair, as the send tier does."""
     graph = _Looks((200, _organizer(PAIR)), write=(202, None))
-    with pytest.raises(SendRefused):
+    with pytest.raises(SendRefused, match="answer an invitation"):
         await _through(
             client,
             graph,
             NeverSends(tier="live_write"),
             "POST",
             f"{GRAPH}/me/events/e1/{answer}",
-            content=b'{"sendResponse": true}',
+            content=told,
         )
     assert graph.seen == []
+
+
+@pytest.mark.parametrize("response", ["accept", "decline", "tentative"])
+async def test_the_rsvp_tool_is_held_to_the_same_rules(live_sdk, response):
+    """``outlook_rsvp``'s own body, which spells the key ``SendResponse``: told, it is a
+    counted send; untold, it is not one, but no other tier may make it (#279)."""
+
+    def endpoint(request):
+        seen.append((request.method, request.url.path.rsplit("/", 1)[-1]))
+        if request.method == "GET":
+            return httpx.Response(200, json=_organizer(PAIR))
+        return httpx.Response(202)
+
+    seen: list[tuple[str, str]] = []
+    sdk = live_sdk(endpoint)
+    guard = SendGuard(pair=PAIR, budget=1)
+    guard.reserve(1)
+    with guarding(guard):
+        await rsvp(sdk, "e1", response, send_response=False, config=_CONFIG)
+        assert guard.used == 0
+        await rsvp(sdk, "e1", response, config=_CONFIG)
+        assert guard.used == 1
+    assert [m for m, _ in seen] == ["GET", "POST", "GET", "POST"]
+
+    seen.clear()
+    with guarding(NeverSends(tier="live_write")):
+        for told in (True, False):
+            with pytest.raises(SendRefused):
+                await rsvp(sdk, "e1", response, send_response=told, config=_CONFIG)
+    assert seen == []
 
 
 # The pair's side of that: `live_mailbox invite` and `cancel-invite` run in a child

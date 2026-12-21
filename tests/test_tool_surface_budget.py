@@ -229,6 +229,11 @@ CHARS_PER_TOKEN = 4
 # unread message's unread state, and only the tool's own description can tell the model.
 # Default/documents/rules/MIME: 11,205 / 11,350 / 12,026 / 11,285; every group 78 / 12,360.
 # No ceiling changes.
+# 11,206 with `outlook_rsvp`'s `send_response` (#279): the schema and what it does are +27
+# (145 in all), paid for in `outlook_update_event` (-29: `show_as` and `key` share a line).
+# `outlook_delete_event` says who is emailed in the length it had.
+# Default/documents/rules/MIME/intents: 11,206 / 11,350 / 12,027 / 11,285 / 14,378; every
+# group 96 / 15,533. No ceiling changes.
 TOOL_SURFACE_CEILING = 12_150
 DEFAULT_SURFACE_CEILING = 11_250
 

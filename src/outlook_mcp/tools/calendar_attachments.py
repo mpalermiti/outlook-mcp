@@ -24,7 +24,7 @@ from outlook_mcp.permissions import (
     mail_send_withheld,
 )
 from outlook_mcp.throttle import call_without_replay
-from outlook_mcp.tools.calendar_write import _has_attendees, refuse_someone_elses_calendar
+from outlook_mcp.tools.calendar_write import people_emailed, refuse_someone_elses_calendar
 from outlook_mcp.tools.mail_attachments import (
     _LARGE_FILE_THRESHOLD,
     _make_inline_attachment,
@@ -94,12 +94,15 @@ async def attach_to_event(
     await refuse_someone_elses_calendar(graph_client, event_id, config, "outlook_attach_to_event")
 
     builder = graph_client.me.events.by_event_id(event_id)
-    if mail_send_withheld(config) and _has_attendees(await builder.get()):
-        check_sends_mail(
-            config,
-            "outlook_attach_to_event",
-            "attach a file to an event that has attendees",
-        )
+    if mail_send_withheld(config):
+        people = await people_emailed(await builder.get(), builder)
+        if people != []:
+            check_sends_mail(
+                config,
+                "outlook_attach_to_event",
+                f"attach a file to an event that {'has' if people else 'may have'} attendees",
+                emails=True if people else None,
+            )
 
     attachment_ids: list[str] = []
     for path, size in files:

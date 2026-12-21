@@ -729,7 +729,8 @@ class MeetingBox(OutlookComBox):
             return error(400, "ErrorInvalidRequest", "You can't respond to your own meeting")
         if self._stale(seen, row):  # held on an answer too (P-B1 b, live 2026-12-15)
             return error(412, "ErrorIrresolvableConflict")
-        if seen.body.get("sendResponse", True):
+        # The SDK spells it `SendResponse`, the raw path `sendResponse`: Graph folds case.
+        if {k.lower(): v for k, v in seen.body.items()}.get("sendresponse", True):
             self._tell({row["organizer"]["emailAddress"]["address"]})
         if match.group(2) == "decline":  # it leaves the calendar (live, 2026-12-15)
             for other in [e for e in self.events.values() if e["seriesMasterId"] == row["id"]]:

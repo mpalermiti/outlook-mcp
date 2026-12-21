@@ -695,7 +695,8 @@ class ReadOnly:
 
 
 class NeverSends:
-    """``live_write``: it may change the mailbox, but no request may send mail.
+    """``live_write``: it may change the mailbox, but no request may send mail, and none
+    may answer an invitation, even without telling its organizer.
 
     An event it did not create this run may be someone's meeting, where a change
     or delete would mail the attendees: before one goes, :func:`guarding` reads
@@ -725,6 +726,12 @@ class NeverSends:
             raise SendRefused(_UNREADABLE_BATCH)
         if batched_event_write(method, url, body):
             raise SendRefused(_BATCHED_EVENT_WRITE)
+        if method.upper() == "POST" and _is_an_answer(url):
+            # Untold too: the organizer isn't read here, so it can't be held to the pair.
+            raise SendRefused(
+                f"Refused before it left: {self.tier} may not answer an invitation, told or "
+                "not. That belongs in the live_send tier."
+            )
         sent = classify(method, url, body, existing)
         if sent:
             raise SendRefused(
@@ -840,12 +847,30 @@ class SendGuard:
                 )
             return
         self.authorize(sent.what, sent.recipients)
+        invited = event_write_target(method, url) if method.upper() == "PATCH" else None
+        if invited is not None and sent.recipients:
+            # Someone is on it from now on, so removing it is a send too.
+            self.meetings[invited] = tuple(dict.fromkeys(sent.recipients))
 
     def created(self, event_id: str, attendees: tuple[str, ...]) -> None:
         if attendees:
             self.meetings[event_id] = attendees
         else:
             self.known.add(event_id)
+
+    def own_day(self, day: Mapping) -> str:
+        """Let the test change one day of a series it created, given the day as Graph
+        returned it: Graph makes the days, so no reply to a create names them. Only a day
+        nobody is on, of a series this run created. Returns its id."""
+        day_id, series = day.get("id"), day.get("seriesMasterId")
+        ours = isinstance(series, str) and (series in self.known or series in self.meetings)
+        if not (isinstance(day_id, str) and day_id and ours and day.get("attendees") == []):
+            raise SendRefused(
+                "Not a day this test may change: it must name a series this run created, "
+                "and list nobody."
+            )
+        self.known.add(day_id)
+        return day_id
 
 
 # ── Holding every request to the guard ────────────────────────────────────
