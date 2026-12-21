@@ -927,8 +927,8 @@ attachment reads — see the table above.)
 ```
 
 (It cannot invite anyone, move, reword or cancel a meeting other people are in, or tell an organizer your answer:
-Outlook emails people for each of these. Nor can it write into a calendar someone else owns. It can still answer an
-invitation with `send_response=False`. Add `mail_send` if the agent should do these things, not just block out your own
+Outlook emails people for each of these. Nor can it add or change an event in a calendar someone else owns, though it
+can delete one there that nobody is invited to. It can still answer an invitation with `send_response=False`. Add `mail_send` if the agent should do these things, not just block out your own
 time; that also lets it send mail.)
 
 **Full write access** (agent can do everything):

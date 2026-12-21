@@ -13,9 +13,10 @@ If you don't use `allow_categories`, or yours has `mail_send`, nothing is refuse
 **Now refused without `mail_send`** (#279)
 - `outlook_rsvp`, unless `send_response=False`. Outlook emails the organizer every other answer, message or not.
 - `outlook_delete_event` on a meeting you organize that has attendees. Outlook sends each of them a cancellation. For a series, someone invited to only one of its days counts too.
-- `outlook_delete_event` on a meeting someone else organizes. Microsoft doesn't say whether its organizer is told, so it is refused.
+- `outlook_delete_event` on a meeting someone else organizes. Microsoft doesn't say whether its organizer is told, so it is refused. That includes one the organizer has cancelled: remove it in Outlook.
 - `outlook_update_event` on an event that has attendees, when it changes the time or the recurrence (`remove_recurrence` included), or removes everyone with `attendees=[]`. A new subject, body, location or online meeting was refused already.
 - `outlook_update_event` and `outlook_attach_to_event` on a series nobody is on, when someone was invited to only one of its days.
+- `outlook_update_event` and `outlook_attach_to_event` on a meeting someone else organizes, also when it lists no attendees. What you write there can reach the organizer with your next answer.
 - Any of these three tools, when Microsoft Graph's reply doesn't say who is on the event. If the event can't be read, that error is reported and nothing is changed.
 
 **What to do**

@@ -584,6 +584,7 @@ _DECLINE_UNTOLD = (
     "To take the meeting off the calendar without telling the organizer, decline it with "
     "outlook_rsvp and send_response=False."
 )
+_REMOVE_BY_HAND = "Its organizer cancelled it: the user can remove it in Outlook."
 
 
 async def _guests_of_edited_occurrences(event_builder: Any) -> list | None:
@@ -612,15 +613,20 @@ async def _guests_of_edited_occurrences(event_builder: Any) -> list | None:
 async def people_emailed(event: Any, event_builder: Any) -> list | None:
     """Who Outlook could email about a change to this event: its attendees, or, on a
     series nobody is on, the guests of its edited days (a second read). ``None`` when
-    Graph's reply leaves out who that is, which a caller must refuse, never read as nobody.
+    that can't be told, which a caller must refuse, never read as nobody.
 
-    It doesn't matter who organizes it. The organizer's edit is mailed to the attendees
-    as an update. An attendee's edit stays in their own calendar, but the response Exchange
-    sends when they later accept or decline is built from that copy, so its text reaches
-    the organizer all the same.
+    The organizer's edit is mailed to the attendees as an update. An attendee's edit stays
+    in their own calendar, but the response Exchange sends when they later accept or decline
+    is built from that copy, so its text reaches the organizer all the same. So an event the
+    user isn't known to organize is never "nobody", even with an empty list; nor is one whose
+    type is missing, which could be a series.
     """
     people = getattr(event, "attendees", None)
-    if people == [] and _is_series_master(event):
+    if people != []:
+        return people
+    if not getattr(event, "is_organizer", None) or getattr(event, "type", None) is None:
+        return None
+    if _is_series_master(event):
         return await _guests_of_edited_occurrences(event_builder)
     return people
 
@@ -1891,12 +1897,14 @@ async def delete_event(
         organizes = getattr(event, "is_organizer", None)
         people = await people_emailed(event, event_builder) if organizes else None
         if organizes is False:
+            # A cancelled one has nothing left to answer, so it has no such way out.
+            cancelled = getattr(event, "is_cancelled", None) is True
             check_sends_mail(
                 config,
                 "outlook_delete_event",
                 "delete a meeting someone else organizes",
                 emails=None,
-                instead=_DECLINE_UNTOLD,
+                instead=_REMOVE_BY_HAND if cancelled else _DECLINE_UNTOLD,
             )
         elif organizes and people:
             check_sends_mail(
@@ -1935,6 +1943,9 @@ async def rsvp(
     response carries ``message``, so one that would not be sent is refused.
     """
     check_permission(config, CATEGORY_CALENDAR_WRITE, "outlook_rsvp")
+    # Only a real False keeps it from the organizer: anything else leaves Graph's default,
+    # which tells them.
+    send_response = send_response is not False
     if message and not send_response:
         raise ValueError(
             "Only a response carries a message, and send_response=False sends none. "

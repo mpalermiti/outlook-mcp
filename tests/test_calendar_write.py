@@ -3618,6 +3618,23 @@ class TestCalendarWritesThatSendEmail:
 
         builder.patch.assert_not_called()
 
+    @pytest.mark.parametrize("change", [*_MOVES, {"subject": "Renamed"}])
+    @pytest.mark.parametrize(
+        "untold", [{"is_organizer": False}, {"is_organizer": None}, {"type": None}]
+    )
+    async def test_an_empty_list_is_nobody_only_on_an_event_of_their_own(self, untold, change):
+        """Someone else's meeting can list no one, and its organizer still gets what is
+        written there with the user's next answer; one of no known type can be a series."""
+        event = _meeting(attendees=0)
+        for name, value in untold.items():
+            setattr(event, name, value)
+        builder, client = _client_with(event)
+
+        with pytest.raises(PermissionDeniedError, match="may have attendees"):
+            await update_event(client, event_id="AAMkAG123=", config=_CFG_CAL_ONLY, **change)
+
+        builder.patch.assert_not_called()
+
     async def test_a_series_nobody_is_on_can_still_be_changed(self):
         builder, client = _client_with(_meeting(attendees=0, event_type="seriesMaster"))
 
@@ -3720,6 +3737,19 @@ class TestRsvpThatTellsTheOrganizer:
         ((sent, body),) = _answered(builder).items()
         assert sent == action and body.send_response is False and body.comment is None
         builder.get.assert_not_called()
+
+    @pytest.mark.parametrize("value", [None, 0, ""])
+    async def test_only_a_real_false_keeps_it_from_the_organizer(self, value):
+        """Graph tells the organizer unless the body says false, so nothing else counts
+        as one: not let through unchecked, and not sent as if it were."""
+        builder, client = _client_with(_meeting(is_organizer=False))
+
+        with pytest.raises(PermissionDeniedError, match="mail_send"):
+            await rsvp(client, "AAMkAG123=", "accept", send_response=value, config=_CFG_CAL_ONLY)
+        assert _answered(builder) == {}
+
+        await rsvp(client, "AAMkAG123=", "accept", send_response=value, config=_CFG)
+        assert _answered(builder)["accept"].send_response is True
 
     @pytest.mark.parametrize("config", [_CFG_CAL_AND_SEND, _CFG], ids=["mail_send", "no-policy"])
     @pytest.mark.parametrize(("response", "action", "status"), _ANSWERS)
@@ -3832,6 +3862,19 @@ class TestDeletingAMeeting:
         with pytest.raises(PermissionDeniedError, match="may send email"):
             await delete_event(client, "AAMkAG123=", config=_CFG_CAL_ONLY)
 
+        builder.delete.assert_not_called()
+
+    async def test_a_cancelled_invitation_is_not_sent_to_an_answer(self):
+        """There is nothing left to answer, so the refusal names no call that would fail."""
+        event = _meeting(is_organizer=False)
+        event.is_cancelled = True
+        builder, client = _client_with(event)
+
+        with pytest.raises(PermissionDeniedError) as exc:
+            await delete_event(client, "AAMkAG123=", config=_CFG_CAL_ONLY)
+
+        assert "remove it in Outlook" in str(exc.value)
+        assert "send_response" not in str(exc.value)
         builder.delete.assert_not_called()
 
     @pytest.mark.parametrize("attendees", [0, 1])

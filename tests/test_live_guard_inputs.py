@@ -111,3 +111,5 @@ async def test_the_calendar_gate_sees_attendees_on_a_plain_get(real_graph_client
         # An empty list, never a missing one: the gate refuses an event whose
         # attendees Graph leaves out, so None here would refuse every write.
         assert solo.attendees == []
+        # The same for these two: whose event it is, and whether it is a series.
+        assert solo.is_organizer is not None and solo.type is not None
