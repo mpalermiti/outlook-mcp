@@ -3592,6 +3592,42 @@ class TestCalendarWritesThatSendEmail:
 
         assert result["status"] == "updated"
 
+    @pytest.mark.parametrize("change", [{"remove_recurrence": True}, {"subject": "Renamed"}])
+    async def test_a_series_is_refused_for_the_guests_of_one_day(self, change):
+        """Someone invited to one day of a series nobody else is on is emailed too."""
+        series = _meeting(attendees=0, event_type="seriesMaster")
+        series.exception_occurrences = [_meeting(event_type="exception")]
+        builder, client = _client_with(series)
+
+        with pytest.raises(PermissionDeniedError, match="has attendees"):
+            await update_event(client, event_id="AAMkAG123=", config=_CFG_CAL_ONLY, **change)
+
+        builder.patch.assert_not_called()
+
+    @pytest.mark.parametrize("change", [{"remove_recurrence": True}, {"subject": "Renamed"}])
+    @pytest.mark.parametrize("left_out", ["the days", "a day's attendees"])
+    async def test_a_series_whose_days_cannot_be_read_is_refused(self, left_out, change):
+        series = _meeting(attendees=0, event_type="seriesMaster")
+        day = _meeting(event_type="exception")
+        day.attendees = None
+        series.exception_occurrences = None if left_out == "the days" else [day]
+        builder, client = _client_with(series)
+
+        with pytest.raises(PermissionDeniedError, match="may have attendees"):
+            await update_event(client, event_id="AAMkAG123=", config=_CFG_CAL_ONLY, **change)
+
+        builder.patch.assert_not_called()
+
+    async def test_a_series_nobody_is_on_can_still_be_changed(self):
+        builder, client = _client_with(_meeting(attendees=0, event_type="seriesMaster"))
+
+        result = await update_event(
+            client, event_id="AAMkAG123=", subject="Renamed", config=_CFG_CAL_ONLY
+        )
+
+        assert result["status"] == "updated"
+        assert builder.get.await_count == 2
+
     @pytest.mark.parametrize("change", [*_MOVES, {"attendees": []}, {"subject": "Renamed"}])
     async def test_a_change_is_refused_when_the_attendees_cannot_be_told(self, change):
         """A reply without the list is not "nobody": refused, and the text doesn't claim

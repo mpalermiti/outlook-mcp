@@ -569,17 +569,6 @@ def _key_property(key: str) -> Any:
     return prop
 
 
-def _has_attendees(event: Any) -> bool:
-    """True when this event has other people on it, whoever organizes it.
-
-    The organizer's edit is mailed to the attendees as an update. An attendee's
-    edit stays in their own calendar — but the response Exchange sends when
-    they later accept or decline is built from that copy, so its text reaches
-    the organizer all the same. Neither side is exempt.
-    """
-    return bool(getattr(event, "attendees", None))
-
-
 # What a refusal says when the calendar is not the user's own. Content written
 # to a calendar someone shared is shown to them, as an invitation would be, so
 # it needs `mail_send` under a policy that withholds it.
@@ -595,6 +584,45 @@ _DECLINE_UNTOLD = (
     "To take the meeting off the calendar without telling the organizer, decline it with "
     "outlook_rsvp and send_response=False."
 )
+
+
+async def _guests_of_edited_occurrences(event_builder: Any) -> list | None:
+    """Everyone on a series' edited occurrences, who need not be on the series itself, or
+    ``None`` when Graph's reply leaves out the occurrences or who is on one."""
+    from kiota_abstractions.base_request_configuration import RequestConfiguration
+    from msgraph.generated.users.item.events.item.event_item_request_builder import (
+        EventItemRequestBuilder,
+    )
+
+    # Asked for by name, and the nested occurrences take the same projection: see
+    # `_OCCURRENCE_SELECT`.
+    query = EventItemRequestBuilder.EventItemRequestBuilderGetQueryParameters(
+        select=["attendees", "exceptionOccurrences"]
+    )
+    series = await event_builder.get(
+        request_configuration=RequestConfiguration(query_parameters=query)
+    )
+    edited = getattr(series, "exception_occurrences", None)
+    lists = None if edited is None else [getattr(e, "attendees", None) for e in edited]
+    if lists is None or None in lists:
+        return None
+    return [person for people in lists for person in people]
+
+
+async def people_emailed(event: Any, event_builder: Any) -> list | None:
+    """Who Outlook could email about a change to this event: its attendees, or, on a
+    series nobody is on, the guests of its edited days (a second read). ``None`` when
+    Graph's reply leaves out who that is, which a caller must refuse, never read as nobody.
+
+    It doesn't matter who organizes it. The organizer's edit is mailed to the attendees
+    as an update. An attendee's edit stays in their own calendar, but the response Exchange
+    sends when they later accept or decline is built from that copy, so its text reaches
+    the organizer all the same.
+    """
+    people = getattr(event, "attendees", None)
+    if people == [] and _is_series_master(event):
+        return await _guests_of_edited_occurrences(event_builder)
+    return people
 
 
 async def refuse_someone_elses_calendar(
@@ -1550,7 +1578,9 @@ async def update_event(
         for given in (subject, body, location, is_online, start, end, recurrence, attendees)
     )
     if mail_send_withheld(config) and reaches_attendees:
-        people = getattr(await current_event(), "attendees", None)
+        people = await people_emailed(
+            await current_event(), graph_client.me.events.by_event_id(event_id)
+        )
         if people != []:
             check_sends_mail(
                 config,
@@ -1835,29 +1865,6 @@ async def update_event(
     }
 
 
-async def _guests_of_edited_occurrences(event_builder: Any) -> list | None:
-    """Everyone on a series' edited occurrences, who need not be on the series itself, or
-    ``None`` when Graph's reply leaves out the occurrences or who is on one."""
-    from kiota_abstractions.base_request_configuration import RequestConfiguration
-    from msgraph.generated.users.item.events.item.event_item_request_builder import (
-        EventItemRequestBuilder,
-    )
-
-    # Asked for by name, and the nested occurrences take the same projection: see
-    # `_OCCURRENCE_SELECT`.
-    query = EventItemRequestBuilder.EventItemRequestBuilderGetQueryParameters(
-        select=["attendees", "exceptionOccurrences"]
-    )
-    series = await event_builder.get(
-        request_configuration=RequestConfiguration(query_parameters=query)
-    )
-    edited = getattr(series, "exception_occurrences", None)
-    lists = None if edited is None else [getattr(e, "attendees", None) for e in edited]
-    if lists is None or None in lists:
-        return None
-    return [person for people in lists for person in people]
-
-
 async def delete_event(
     graph_client: Any,
     event_id: str,
@@ -1869,8 +1876,8 @@ async def delete_event(
     Deleting a meeting the user organizes sends every attendee a cancellation
     (https://learn.microsoft.com/en-us/graph/api/event-delete), so under a policy
     that withholds ``mail_send`` the event is read first, and only one the user
-    organizes with nobody else on it is deleted (#279); a series is also read for
-    guests on one of its days (``_guests_of_edited_occurrences``). What deleting someone
+    organizes with nobody else on it is deleted (#279), nobody on one day of a
+    series included (``people_emailed``). What deleting someone
     else's meeting tells its organizer isn't documented and hasn't been
     measured, so that is refused too, naming ``_DECLINE_UNTOLD``. So is an event
     whose attendees or organizer Graph's reply leaves out.
@@ -1882,9 +1889,7 @@ async def delete_event(
     if mail_send_withheld(config):
         event = await event_builder.get()
         organizes = getattr(event, "is_organizer", None)
-        people = getattr(event, "attendees", None)
-        if organizes and people == [] and _is_series_master(event):
-            people = await _guests_of_edited_occurrences(event_builder)
+        people = await people_emailed(event, event_builder) if organizes else None
         if organizes is False:
             check_sends_mail(
                 config,

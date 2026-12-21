@@ -14,7 +14,7 @@ when the mailbox has nothing to check it against.
 import pytest
 from kiota_abstractions.base_request_configuration import RequestConfiguration
 
-from outlook_mcp.tools.calendar_write import _has_attendees
+from outlook_mcp.tools.calendar_write import people_emailed
 from outlook_mcp.tools.mail_drafts import require_draft
 
 pytestmark = [pytest.mark.live, pytest.mark.asyncio]
@@ -103,9 +103,11 @@ async def test_the_calendar_gate_sees_attendees_on_a_plain_get(real_graph_client
             "'meeting with guests' reading is unverified by this run"
         )
 
-    event = await sdk.me.events.by_event_id(with_guests).get()
-    assert _has_attendees(event)
+    builder = sdk.me.events.by_event_id(with_guests)
+    assert await people_emailed(await builder.get(), builder)
 
     if without_guests is not None:
         solo = await sdk.me.events.by_event_id(without_guests).get()
-        assert not _has_attendees(solo)
+        # An empty list, never a missing one: the gate refuses an event whose
+        # attendees Graph leaves out, so None here would refuse every write.
+        assert solo.attendees == []

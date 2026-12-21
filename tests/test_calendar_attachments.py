@@ -230,6 +230,39 @@ class TestAttachingToAMeetingNeedsMailSend:
         assert "attendees" in str(exc.value)
         builder.attachments.post.assert_not_called()
 
+    @pytest.mark.parametrize("days", ["a guest", "left out"])
+    async def test_a_series_is_refused_for_the_guests_of_one_day(self, tmp_path, days):
+        """Nobody on the series, but someone, or no telling who, on one of its days."""
+        (tmp_path / "x.txt").write_bytes(b"x")
+        series = MagicMock(attendees=[], type="seriesMaster")
+        series.exception_occurrences = [_meeting()] if days == "a guest" else None
+        client, builder = _client(series)
+
+        with pytest.raises(PermissionDeniedError, match="mail_send"):
+            await attach_to_event(
+                client,
+                "AAMkEVT=",
+                ["x.txt"],
+                config=_cfg(tmp_path, allow_categories=["calendar_write"]),
+            )
+
+        builder.attachments.post.assert_not_called()
+
+    async def test_an_event_whose_attendees_are_left_out_is_refused(self, tmp_path):
+        """A reply without the list is not "nobody", and the refusal doesn't claim it is."""
+        (tmp_path / "x.txt").write_bytes(b"x")
+        client, builder = _client(MagicMock(attendees=None))
+
+        with pytest.raises(PermissionDeniedError, match="may have attendees"):
+            await attach_to_event(
+                client,
+                "AAMkEVT=",
+                ["x.txt"],
+                config=_cfg(tmp_path, allow_categories=["calendar_write"]),
+            )
+
+        builder.attachments.post.assert_not_called()
+
     async def test_an_event_without_attendees_stays_calendar_only(self, tmp_path):
         (tmp_path / "x.txt").write_bytes(b"x")
         client, builder = _client(MagicMock(attendees=[]))

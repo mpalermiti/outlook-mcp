@@ -77,8 +77,7 @@ outlook-mcp is designed with security in mind:
   absent, the calendar tools read the event first and refuse the call if it could email someone,
   or if that can't be told; `outlook_rsvp(send_response=False)` answers without telling the
   organizer. Not covered, because Microsoft doesn't say whether Outlook sends anything: a change
-  to only an event's `show_as` or `key`, and removing a file from a meeting. Nor does
-  `outlook_update_event` see a guest invited to one day of a series that has none itself.
+  to only an event's `show_as` or `key`, and removing a file from a meeting.
 - **Shared calendars and To Do lists need `mail_send`.** Writing into a calendar or list
   someone else owns (events and event files, tasks, checklist text, task attachments) is shown
   to its owner like an invitation, so it needs `mail_send` as well as the write category. An

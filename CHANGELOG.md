@@ -15,7 +15,8 @@ If you don't use `allow_categories`, or yours has `mail_send`, nothing is refuse
 - `outlook_delete_event` on a meeting you organize that has attendees. Outlook sends each of them a cancellation. For a series, someone invited to only one of its days counts too.
 - `outlook_delete_event` on a meeting someone else organizes. Microsoft doesn't say whether its organizer is told, so it is refused.
 - `outlook_update_event` on an event that has attendees, when it changes the time or the recurrence (`remove_recurrence` included), or removes everyone with `attendees=[]`. A new subject, body, location or online meeting was refused already.
-- Either tool, when Microsoft Graph's reply doesn't say who is on the event. If the event can't be read, that error is reported and nothing is changed.
+- `outlook_update_event` and `outlook_attach_to_event` on a series nobody is on, when someone was invited to only one of its days.
+- Any of these three tools, when Microsoft Graph's reply doesn't say who is on the event. If the event can't be read, that error is reported and nothing is changed.
 
 **What to do**
 - To let the agent make these calls, add `mail_send` to `allow_categories` in config.json and restart your MCP client. That also lets it send mail.
@@ -25,11 +26,10 @@ If you don't use `allow_categories`, or yours has `mail_send`, nothing is refuse
 - `outlook_rsvp` takes `send_response` (default `true`, as before). `false` records the answer without telling the organizer. It can't be combined with `message`, which only a response carries.
 
 ### Changed
-- With `mail_send` withheld, `outlook_delete_event` reads the event before deleting it, and a series nobody is on a second time. `outlook_update_event` reads it before `remove_recurrence` or `attendees=[]`.
+- With `mail_send` withheld, `outlook_delete_event` reads the event before deleting it, and `outlook_update_event` before `remove_recurrence` or `attendees=[]`. Both, and `outlook_attach_to_event`, read a series nobody is on a second time, for guests on one of its days.
 
 **Known limits**
 - Still allowed with `calendar_write` alone, because Microsoft doesn't say whether Outlook emails anyone: changing only the `show_as` or `key` of an event with attendees, and removing a file from one.
-- `outlook_update_event` doesn't see a guest who was invited to only one day of a series that has no attendees itself.
 - These checks are tested offline. That an untold answer sends nothing was measured on 2026-12-15 with the intent tools' request, not with `outlook_rsvp`'s.
 
 ## [1.38.0] — 2026-12-21
