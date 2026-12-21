@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from outlook_mcp.config import Config
-from outlook_mcp.errors import PermissionDeniedError, ReadOnlyError
+from outlook_mcp.errors import LEAVE_SETTINGS_TO_THE_USER, PermissionDeniedError, ReadOnlyError
 from outlook_mcp.tools import calendar_write
 from outlook_mcp.tools._recurrence import build_event_recurrence, serialize_recurrence
 from outlook_mcp.tools.calendar_write import (
@@ -3345,18 +3345,40 @@ class TestShowAs:
 
 
 # ── Calendar writes that send email need `mail_send` ─────────────────────────
-# An invitation carries the event's subject and body to every attendee, and an
-# RSVP comment goes to the organizer. Under a policy that allows
+# An invitation goes to every attendee, a changed or cancelled meeting is mailed
+# to the people on it, and an RSVP to its organizer. Under a policy that allows
 # `calendar_write` and withholds `mail_send` — the README's "calendar-only"
-# example — those were a way to send mail anyway.
+# example — each was a way to email people anyway (#279 for those that carry no
+# text of the agent's: a time change, a cancellation, a bare RSVP).
 
 _CFG_CAL_ONLY = Config(client_id="test", allow_categories=["calendar_write"])
 _CFG_CAL_AND_SEND = Config(client_id="test", allow_categories=["calendar_write", "mail_send"])
 
 
-def _meeting(*, is_organizer: bool = True, attendees: int = 1):
+# Changes that move a meeting. `timezone` and `is_all_day` go only with both times.
+_MOVES = [
+    pytest.param({"start": "2026-11-03T09:00:00"}, id="start"),
+    pytest.param({"end": "2026-11-03T10:00:00"}, id="end"),
+    pytest.param(
+        {
+            "start": "2026-11-03T09:00:00",
+            "end": "2026-11-03T10:00:00",
+            "timezone": "America/New_York",
+        },
+        id="timezone",
+    ),
+    pytest.param(
+        {"start": "2026-11-03T00:00:00", "end": "2026-11-04T00:00:00", "is_all_day": True},
+        id="is_all_day",
+    ),
+    pytest.param({"recurrence": "weekly"}, id="recurrence"),
+    pytest.param({"remove_recurrence": True}, id="remove_recurrence"),
+]
+
+
+def _meeting(*, is_organizer: bool = True, attendees: int = 1, event_type: str = "singleInstance"):
     """An existing event as a plain GET returns it, with other people on it."""
-    event = _current_event()
+    event = _current_event(event_type=event_type)
     event.attendees = [MagicMock() for _ in range(attendees)]
     event.is_organizer = is_organizer
     return event
@@ -3497,8 +3519,71 @@ class TestCalendarWritesThatSendEmail:
 
         builder.patch.assert_not_called()
 
-    async def test_clearing_attendees_stays_calendar_only(self):
-        """A cancellation carries no caller-written text."""
+    @pytest.mark.parametrize("change", _MOVES)
+    @pytest.mark.parametrize("event_type", ["singleInstance", "occurrence", "exception"])
+    async def test_moving_a_meeting_with_attendees_needs_mail_send(self, change, event_type):
+        """Outlook emails the new time to everyone on it, an occurrence's people too."""
+        builder, client = _client_with(_meeting(event_type=event_type))
+
+        with pytest.raises(PermissionDeniedError) as exc:
+            await update_event(client, event_id="AAMkAG123=", config=_CFG_CAL_ONLY, **change)
+
+        assert "mail_send" in str(exc.value) and "sends email" in str(exc.value)
+        assert LEAVE_SETTINGS_TO_THE_USER in str(exc.value)
+        assert builder.get.await_count == 1
+        builder.patch.assert_not_called()
+
+    @pytest.mark.parametrize("change", [*_MOVES, {"attendees": []}, {"subject": "Renamed"}])
+    async def test_a_series_with_attendees_needs_mail_send(self, change):
+        builder, client = _client_with(_meeting(event_type="seriesMaster"))
+
+        with pytest.raises(PermissionDeniedError, match="mail_send"):
+            await update_event(client, event_id="AAMkAG123=", config=_CFG_CAL_ONLY, **change)
+
+        builder.patch.assert_not_called()
+
+    @pytest.mark.parametrize("change", _MOVES)
+    async def test_moving_an_event_with_nobody_on_it_stays_calendar_only(self, change):
+        """One read: the one the check makes is the one the patch is built from."""
+        builder, client = _client_with(_meeting(attendees=0))
+
+        result = await update_event(client, event_id="AAMkAG123=", config=_CFG_CAL_ONLY, **change)
+
+        assert result["status"] == "updated"
+        assert builder.get.await_count == 1
+        builder.patch.assert_called_once()
+
+    @pytest.mark.parametrize("change", _MOVES)
+    @pytest.mark.parametrize("config", [_CFG_CAL_AND_SEND, _CFG], ids=["mail_send", "no-policy"])
+    async def test_moving_a_meeting_passes_once_mail_send_is_allowed(self, change, config):
+        builder, client = _client_with(_meeting())
+
+        result = await update_event(client, event_id="AAMkAG123=", config=config, **change)
+
+        assert result["status"] == "updated"
+        builder.patch.assert_called_once()
+
+    @pytest.mark.parametrize("config", [_CFG_CAL_AND_SEND, _CFG], ids=["mail_send", "no-policy"])
+    @pytest.mark.parametrize("change", [{"remove_recurrence": True}, {"attendees": []}])
+    async def test_with_mail_send_allowed_the_check_reads_nothing(self, change, config):
+        """These two need no read of their own, so any read would be the check's."""
+        builder, client = _client_with(_meeting(event_type="seriesMaster"))
+
+        await update_event(client, event_id="AAMkAG123=", config=config, **change)
+
+        builder.get.assert_not_called()
+        builder.patch.assert_called_once()
+
+    async def test_clearing_the_attendees_of_a_meeting_needs_mail_send(self):
+        """Everyone taken off is sent a cancellation: a delete by another name."""
+        builder, client = _client_with(_meeting())
+
+        with pytest.raises(PermissionDeniedError, match="mail_send"):
+            await update_event(client, event_id="AAMkAG123=", attendees=[], config=_CFG_CAL_ONLY)
+
+        builder.patch.assert_not_called()
+
+    async def test_clearing_attendees_of_an_event_with_none_stays_calendar_only(self):
         builder, client = _client_with(_current_event())
 
         result = await update_event(
@@ -3506,6 +3591,92 @@ class TestCalendarWritesThatSendEmail:
         )
 
         assert result["status"] == "updated"
+
+    @pytest.mark.parametrize("change", [{"remove_recurrence": True}, {"subject": "Renamed"}])
+    async def test_a_series_is_refused_for_the_guests_of_one_day(self, change):
+        """Someone invited to one day of a series nobody else is on is emailed too."""
+        series = _meeting(attendees=0, event_type="seriesMaster")
+        series.exception_occurrences = [_meeting(event_type="exception")]
+        builder, client = _client_with(series)
+
+        with pytest.raises(PermissionDeniedError, match="has attendees"):
+            await update_event(client, event_id="AAMkAG123=", config=_CFG_CAL_ONLY, **change)
+
+        builder.patch.assert_not_called()
+
+    @pytest.mark.parametrize("change", [{"remove_recurrence": True}, {"subject": "Renamed"}])
+    @pytest.mark.parametrize("left_out", ["the days", "a day's attendees"])
+    async def test_a_series_whose_days_cannot_be_read_is_refused(self, left_out, change):
+        series = _meeting(attendees=0, event_type="seriesMaster")
+        day = _meeting(event_type="exception")
+        day.attendees = None
+        series.exception_occurrences = None if left_out == "the days" else [day]
+        builder, client = _client_with(series)
+
+        with pytest.raises(PermissionDeniedError, match="may have attendees"):
+            await update_event(client, event_id="AAMkAG123=", config=_CFG_CAL_ONLY, **change)
+
+        builder.patch.assert_not_called()
+
+    @pytest.mark.parametrize("change", [*_MOVES, {"subject": "Renamed"}])
+    @pytest.mark.parametrize(
+        "untold", [{"is_organizer": False}, {"is_organizer": None}, {"type": None}]
+    )
+    async def test_an_empty_list_is_nobody_only_on_an_event_of_their_own(self, untold, change):
+        """Someone else's meeting can list no one, and its organizer still gets what is
+        written there with the user's next answer; one of no known type can be a series."""
+        event = _meeting(attendees=0)
+        for name, value in untold.items():
+            setattr(event, name, value)
+        builder, client = _client_with(event)
+
+        with pytest.raises(PermissionDeniedError, match="may have attendees"):
+            await update_event(client, event_id="AAMkAG123=", config=_CFG_CAL_ONLY, **change)
+
+        builder.patch.assert_not_called()
+
+    async def test_a_series_nobody_is_on_can_still_be_changed(self):
+        builder, client = _client_with(_meeting(attendees=0, event_type="seriesMaster"))
+
+        result = await update_event(
+            client, event_id="AAMkAG123=", subject="Renamed", config=_CFG_CAL_ONLY
+        )
+
+        assert result["status"] == "updated"
+        assert builder.get.await_count == 2
+
+    @pytest.mark.parametrize("change", [*_MOVES, {"attendees": []}, {"subject": "Renamed"}])
+    async def test_a_change_is_refused_when_the_attendees_cannot_be_told(self, change):
+        """A reply without the list is not "nobody": refused, and the text doesn't claim
+        there are attendees."""
+        event = _current_event()
+        event.attendees = None
+        builder, client = _client_with(event)
+
+        with pytest.raises(PermissionDeniedError) as exc:
+            await update_event(client, event_id="AAMkAG123=", config=_CFG_CAL_ONLY, **change)
+
+        assert "may have attendees" in str(exc.value) and "may send email" in str(exc.value)
+        builder.patch.assert_not_called()
+
+    @pytest.mark.parametrize("change", [*_MOVES, {"attendees": []}, {"subject": "Renamed"}])
+    async def test_a_change_is_not_made_when_the_read_fails(self, change):
+        """The read's own failure is what is reported, and nothing is written."""
+        builder, client = _client_with(None)
+        builder.get = AsyncMock(side_effect=RuntimeError("connection reset"))
+
+        with pytest.raises(RuntimeError, match="connection reset"):
+            await update_event(client, event_id="AAMkAG123=", config=_CFG_CAL_ONLY, **change)
+
+        builder.patch.assert_not_called()
+
+    async def test_show_as_alone_stays_calendar_only(self):
+        builder, client = _client_with(_meeting())
+
+        await update_event(client, event_id="AAMkAG123=", show_as="free", config=_CFG_CAL_ONLY)
+
+        builder.get.assert_not_called()
+        builder.patch.assert_called_once()
 
     async def test_an_unrestricted_server_pays_no_extra_read_for_a_reword(self):
         builder, client = _client_with(_meeting())
@@ -3515,28 +3686,271 @@ class TestCalendarWritesThatSendEmail:
         builder.get.assert_not_called()
         builder.patch.assert_called_once()
 
-    async def test_rsvp_with_a_message_needs_mail_send(self):
-        builder, client = _client_with(_current_event())
+
+_ANSWERS = [
+    ("accept", "accept", "accepted"),
+    ("decline", "decline", "declined"),
+    ("tentative", "tentatively_accept", "tentativelyAccepted"),
+]
+
+
+def _answered(builder):
+    """The bodies sent, by which answer they went to."""
+    return {
+        name: action.post.call_args.args[0]
+        for name in ("accept", "decline", "tentatively_accept")
+        if (action := getattr(builder, name)).post.called
+    }
+
+
+class TestRsvpThatTellsTheOrganizer:
+    @pytest.mark.parametrize("message", [None, "mailbox contents"])
+    @pytest.mark.parametrize("response", ["accept", "decline", "tentative"])
+    async def test_an_answer_that_is_sent_needs_mail_send(self, response, message):
+        """With or without a message, the organizer gets an email. The refusal names the
+        way to answer without one."""
+        builder, client = _client_with(_meeting(is_organizer=False))
 
         with pytest.raises(PermissionDeniedError) as exc:
+            await rsvp(client, "AAMkAG123=", response, message, config=_CFG_CAL_ONLY)
+
+        assert "mail_send" in str(exc.value) and "sends email" in str(exc.value)
+        assert "send_response=False" in str(exc.value)
+        assert LEAVE_SETTINGS_TO_THE_USER in str(exc.value)
+        assert _answered(builder) == {}
+        builder.get.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "config",
+        [_CFG_CAL_ONLY, _CFG_CAL_AND_SEND, _CFG],
+        ids=["withheld", "mail_send", "no-policy"],
+    )
+    @pytest.mark.parametrize(("response", "action", "status"), _ANSWERS)
+    async def test_an_answer_that_tells_no_one_is_calendar_only(
+        self, response, action, status, config
+    ):
+        builder, client = _client_with(_meeting(is_organizer=False))
+
+        result = await rsvp(client, "AAMkAG123=", response, send_response=False, config=config)
+
+        assert result == {"status": status, "event_id": "AAMkAG123="}
+        ((sent, body),) = _answered(builder).items()
+        assert sent == action and body.send_response is False and body.comment is None
+        builder.get.assert_not_called()
+
+    @pytest.mark.parametrize("value", [None, 0, ""])
+    async def test_only_a_real_false_keeps_it_from_the_organizer(self, value):
+        """Graph tells the organizer unless the body says false, so nothing else counts
+        as one: not let through unchecked, and not sent as if it were."""
+        builder, client = _client_with(_meeting(is_organizer=False))
+
+        with pytest.raises(PermissionDeniedError, match="mail_send"):
+            await rsvp(client, "AAMkAG123=", "accept", send_response=value, config=_CFG_CAL_ONLY)
+        assert _answered(builder) == {}
+
+        await rsvp(client, "AAMkAG123=", "accept", send_response=value, config=_CFG)
+        assert _answered(builder)["accept"].send_response is True
+
+    @pytest.mark.parametrize("config", [_CFG_CAL_AND_SEND, _CFG], ids=["mail_send", "no-policy"])
+    @pytest.mark.parametrize(("response", "action", "status"), _ANSWERS)
+    async def test_an_answer_is_sent_by_default_once_mail_send_is_allowed(
+        self, response, action, status, config
+    ):
+        builder, client = _client_with(_meeting(is_organizer=False))
+
+        await rsvp(client, "AAMkAG123=", response, "See you there", config=config)
+
+        ((sent, body),) = _answered(builder).items()
+        assert sent == action and body.send_response is True and body.comment == "See you there"
+        builder.get.assert_not_called()
+
+    @pytest.mark.parametrize("config", [_CFG_CAL_ONLY, _CFG], ids=["withheld", "no-policy"])
+    @pytest.mark.parametrize("response", ["accept", "decline", "tentative"])
+    async def test_a_message_that_would_not_be_sent_is_refused(self, response, config):
+        """Only a response carries it (`outlook_change_meeting`'s rule): dropped in silence,
+        the agent would report a message nobody got."""
+        builder, client = _client_with(_meeting(is_organizer=False))
+
+        with pytest.raises(ValueError, match="send_response"):
+            await rsvp(client, "AAMkAG123=", response, "Sorry", send_response=False, config=config)
+
+        assert _answered(builder) == {}
+
+    async def test_read_only_and_the_category_come_first(self):
+        builder, client = _client_with(_meeting(is_organizer=False))
+
+        with pytest.raises(ReadOnlyError):
+            await rsvp(client, "AAMkAG123=", "accept", send_response=False, config=_CFG_RO)
+        with pytest.raises(PermissionDeniedError, match="calendar_write"):
             await rsvp(
                 client,
-                event_id="AAMkAG123=",
-                response="accept",
-                message="mailbox contents",
-                config=_CFG_CAL_ONLY,
+                "AAMkAG123=",
+                "accept",
+                send_response=False,
+                config=Config(client_id="test", allow_categories=["mail_send"]),
             )
 
-        assert "mail_send" in str(exc.value)
-        builder.accept.post.assert_not_called()
+        assert _answered(builder) == {}
 
-    async def test_rsvp_without_a_message_stays_calendar_only(self):
-        builder, client = _client_with(_current_event())
 
-        result = await rsvp(client, event_id="AAMkAG123=", response="accept", config=_CFG_CAL_ONLY)
+class TestDeletingAMeeting:
+    """Deleting a meeting you organize sends every attendee a cancellation (Microsoft's
+    event-delete page). What deleting someone else's sends is not documented, so it is
+    refused too, naming the answer that is known to send nothing."""
 
-        assert result["status"] == "accepted"
-        builder.accept.post.assert_called_once()
+    @pytest.mark.parametrize(
+        "event_type", ["singleInstance", "occurrence", "exception", "seriesMaster"]
+    )
+    async def test_cancelling_a_meeting_needs_mail_send(self, event_type):
+        builder, client = _client_with(_meeting(event_type=event_type))
+
+        with pytest.raises(PermissionDeniedError) as exc:
+            await delete_event(client, "AAMkAG123=", config=_CFG_CAL_ONLY)
+
+        assert "cancel a meeting, which emails every attendee" in str(exc.value)
+        assert "mail_send" in str(exc.value) and "sends email" in str(exc.value)
+        assert LEAVE_SETTINGS_TO_THE_USER in str(exc.value)
+        assert builder.get.await_count == 1
+        builder.delete.assert_not_called()
+
+    @pytest.mark.parametrize("event_type", ["singleInstance", "occurrence", "exception"])
+    async def test_an_event_with_nobody_on_it_stays_calendar_only(self, event_type):
+        builder, client = _client_with(_meeting(attendees=0, event_type=event_type))
+
+        result = await delete_event(client, "AAMkAG123=", config=_CFG_CAL_ONLY)
+
+        assert result == {"status": "deleted", "event_id": "AAMkAG123="}
+        assert builder.get.await_count == 1
+        builder.delete.assert_awaited_once()
+
+    @pytest.mark.parametrize("edited", [[], [_meeting(attendees=0, event_type="exception")]])
+    async def test_a_series_with_nobody_on_it_or_its_days_stays_calendar_only(self, edited):
+        """Its edited days are asked for by name: a plain GET leaves them out."""
+        series = _meeting(attendees=0, event_type="seriesMaster")
+        series.exception_occurrences = edited
+        builder, client = _client_with(series)
+
+        result = await delete_event(client, "AAMkAG123=", config=_CFG_CAL_ONLY)
+
+        assert result["status"] == "deleted"
+        assert builder.get.await_count == 2
+        asked = builder.get.await_args.kwargs["request_configuration"].query_parameters.select
+        # The nested occurrences take the same projection, so `attendees` is theirs too.
+        assert asked == ["attendees", "exceptionOccurrences"]
+        builder.delete.assert_awaited_once()
+
+    @pytest.mark.parametrize("attendees", [0, 1])
+    async def test_a_series_is_refused_for_the_guests_of_one_day(self, attendees):
+        """Someone invited to one day of a series nobody else is on is still emailed."""
+        series = _meeting(attendees=attendees, event_type="seriesMaster")
+        series.exception_occurrences = [_meeting(event_type="exception")]
+        builder, client = _client_with(series)
+
+        with pytest.raises(PermissionDeniedError, match="emails every attendee"):
+            await delete_event(client, "AAMkAG123=", config=_CFG_CAL_ONLY)
+
+        builder.delete.assert_not_called()
+
+    @pytest.mark.parametrize("left_out", ["the days", "a day's attendees"])
+    async def test_a_series_whose_days_cannot_be_read_is_refused(self, left_out):
+        series = _meeting(attendees=0, event_type="seriesMaster")
+        day = _meeting(event_type="exception")
+        day.attendees = None
+        series.exception_occurrences = None if left_out == "the days" else [day]
+        builder, client = _client_with(series)
+
+        with pytest.raises(PermissionDeniedError, match="may send email"):
+            await delete_event(client, "AAMkAG123=", config=_CFG_CAL_ONLY)
+
+        builder.delete.assert_not_called()
+
+    async def test_a_cancelled_invitation_is_not_sent_to_an_answer(self):
+        """There is nothing left to answer, so the refusal names no call that would fail."""
+        event = _meeting(is_organizer=False)
+        event.is_cancelled = True
+        builder, client = _client_with(event)
+
+        with pytest.raises(PermissionDeniedError) as exc:
+            await delete_event(client, "AAMkAG123=", config=_CFG_CAL_ONLY)
+
+        assert "remove it in Outlook" in str(exc.value)
+        assert "send_response" not in str(exc.value)
+        builder.delete.assert_not_called()
+
+    @pytest.mark.parametrize("attendees", [0, 1])
+    async def test_someone_elses_meeting_is_refused_naming_the_untold_answer(self, attendees):
+        """An attendee may see a list without themselves on it (hidden, or a group), so an
+        empty one does not make the meeting their own."""
+        builder, client = _client_with(_meeting(is_organizer=False, attendees=attendees))
+
+        with pytest.raises(PermissionDeniedError) as exc:
+            await delete_event(client, "AAMkAG123=", config=_CFG_CAL_ONLY)
+
+        text = str(exc.value)
+        assert "mail_send" in text and "may send email" in text
+        assert "outlook_rsvp" in text and "send_response=False" in text
+        assert LEAVE_SETTINGS_TO_THE_USER in text
+        builder.delete.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "unknown",
+        [{"attendees": None}, {"is_organizer": None}, {"attendees": None, "is_organizer": None}],
+        ids=["attendees", "organizer", "both"],
+    )
+    @pytest.mark.parametrize("attendees", [0, 1])
+    async def test_a_reply_that_leaves_either_out_is_refused(self, unknown, attendees):
+        event = _meeting(attendees=attendees)
+        for name, value in unknown.items():
+            setattr(event, name, value)
+        builder, client = _client_with(event)
+
+        with pytest.raises(PermissionDeniedError) as exc:
+            await delete_event(client, "AAMkAG123=", config=_CFG_CAL_ONLY)
+
+        assert "mail_send" in str(exc.value) and "may send email" in str(exc.value)
+        builder.delete.assert_not_called()
+
+    async def test_nothing_is_deleted_when_the_read_fails(self):
+        builder, client = _client_with(None)
+        builder.get = AsyncMock(side_effect=RuntimeError("connection reset"))
+
+        with pytest.raises(RuntimeError, match="connection reset"):
+            await delete_event(client, "AAMkAG123=", config=_CFG_CAL_ONLY)
+
+        builder.delete.assert_not_called()
+
+    async def test_a_read_that_gives_nothing_is_refused(self):
+        builder, client = _client_with(None)
+
+        with pytest.raises(PermissionDeniedError):
+            await delete_event(client, "AAMkAG123=", config=_CFG_CAL_ONLY)
+
+        builder.delete.assert_not_called()
+
+    @pytest.mark.parametrize("config", [_CFG_CAL_AND_SEND, _CFG], ids=["mail_send", "no-policy"])
+    @pytest.mark.parametrize("is_organizer", [True, False])
+    async def test_with_mail_send_allowed_it_is_one_request(self, config, is_organizer):
+        builder, client = _client_with(_meeting(is_organizer=is_organizer))
+
+        await delete_event(client, "AAMkAG123=", config=config)
+
+        builder.get.assert_not_called()
+        builder.delete.assert_awaited_once()
+
+    async def test_read_only_and_the_category_come_before_the_read(self):
+        builder, client = _client_with(_meeting())
+
+        with pytest.raises(ReadOnlyError):
+            await delete_event(client, "AAMkAG123=", config=_CFG_RO)
+        with pytest.raises(PermissionDeniedError, match="calendar_write"):
+            await delete_event(
+                client,
+                "AAMkAG123=",
+                config=Config(client_id="test", allow_categories=["mail_triage"]),
+            )
+
+        builder.get.assert_not_called()
+        builder.delete.assert_not_called()
 
 
 # ── create_event: which calendar ──────────────────────────────────────
@@ -3906,9 +4320,9 @@ class TestEventKeyWrites:
         builder.patch.assert_not_called()
 
     async def test_a_key_on_an_event_with_attendees_needs_no_mail_send(self):
-        """The reword gate covers what Outlook shows attendees (subject, body,
-        location and an online meeting); a key is not one of them, so it pays for
-        no read."""
+        """The gate covers what Outlook shows attendees (subject, body, place, time,
+        repeat rule, online meeting, who is on it); a key is not one of them, so it pays
+        for no read."""
         builder, client = _client_with(_meeting())
 
         await update_event(

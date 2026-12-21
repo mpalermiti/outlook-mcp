@@ -12,8 +12,9 @@ What cannot be shown to be the user's own counts as someone else's, including
 a lookup Graph answers with a 403. Any other failed lookup (a 404, a lapsed
 sign-in, the network) is reported as it is, and nothing is written.
 
-Deleting, completing, ticking a step and RSVPs add no content and are left
-alone.
+Deleting, completing, ticking a step and an RSVP that tells no one add no content
+and are left alone. (A cancellation and an RSVP the organizer is sent are email, and
+need `mail_send` on any calendar: ``test_calendar_write``.)
 """
 
 from __future__ import annotations
@@ -460,21 +461,48 @@ class TestWritesToAnEventOnSomeoneElsesCalendar:
         assert box.graph.seen == []
 
     async def test_writes_that_add_nothing_are_left_alone(self, box, tmp_path):
-        """Deleting an event, a bare RSVP and removing a file put no content in
-        front of the calendar's owner."""
+        """Deleting an event nobody is invited to, an RSVP that tells no one and
+        removing a file put no content in front of the calendar's owner."""
         box.invitation(1, cal=SHARED)
+        box.event(2, cal=SHARED)
         box.graph.on(r"/me/events/([^/]+)/attachments/ATT1=", lambda s, m: (204, None), "DELETE")
         config = _cfg(tmp_path, "calendar_write")
 
         await remove_event_attachment(box.client, EVENT, "ATT1=", config=config)
-        await rsvp(box.client, EVENT, "accept", config=config)
-        await delete_event(box.client, EVENT, config=config)
+        await rsvp(box.client, EVENT, "accept", send_response=False, config=config)
+        await delete_event(box.client, "AAMkEvent002", config=config)
 
         assert _reads(box) == [
             ("DELETE", f"/me/events/{EVENT}/attachments/ATT1="),
             ("POST", f"/me/events/{EVENT}/accept"),
-            ("DELETE", f"/me/events/{EVENT}"),
+            # Whether it emails anyone, not whose calendar it is on.
+            ("GET", "/me/events/AAMkEvent002"),
+            ("DELETE", "/me/events/AAMkEvent002"),
         ]
+        assert box.told == []
+
+    @pytest.mark.parametrize("cal", [PRIMARY, SHARED])
+    async def test_what_emails_someone_is_refused_whoever_owns_the_calendar(
+        self, box, tmp_path, cal
+    ):
+        """Over the real SDK, so ``isOrganizer`` and ``attendees`` are read as Graph spells
+        them, not as a mock does."""
+        box.event(1, cal=cal, attendees=(_JANE,))
+        box.invitation(2, cal=cal)
+        config = _cfg(tmp_path, "calendar_write")
+
+        for refused in (
+            delete_event(box.client, EVENT, config=config),
+            delete_event(box.client, "AAMkEvent002", config=config),
+            rsvp(box.client, "AAMkEvent002", "decline", config=config),
+            update_event(box.client, event_id=EVENT, start="2026-12-20T10:00:00", config=config),
+            update_event(box.client, event_id=EVENT, attendees=[], config=config),
+        ):
+            with pytest.raises(PermissionDeniedError, match="mail_send"):
+                await refused
+
+        assert {method for method, _ in _reads(box)} <= {"GET"}
+        assert box.told == []
 
 
 def _fail(box, path, status):

@@ -60,6 +60,7 @@ def test_the_scan_finds_every_tool_that_can_send():
         "outlook_send_with_attachments",
         "outlook_create_event",
         "outlook_update_event",
+        "outlook_delete_event",
         "outlook_rsvp",
         "outlook_attach_to_event",
         # The rule write tools gate on `mail_send` too: a forwarding rule emails a

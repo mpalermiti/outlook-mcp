@@ -13,6 +13,7 @@ from outlook_mcp.calendar_resolver import (
 )
 from outlook_mcp.config import Config
 from outlook_mcp.errors import (
+    ANSWER_MAY_HAVE_BEEN_RECORDED,
     EVENT_MAY_HAVE_BEEN_CREATED,
     INVITATIONS_MAY_HAVE_BEEN_SENT,
     RESPONSE_MAY_HAVE_BEEN_SENT,
@@ -568,21 +569,66 @@ def _key_property(key: str) -> Any:
     return prop
 
 
-def _has_attendees(event: Any) -> bool:
-    """True when this event has other people on it, whoever organizes it.
-
-    The organizer's edit is mailed to the attendees as an update. An attendee's
-    edit stays in their own calendar — but the response Exchange sends when
-    they later accept or decline is built from that copy, so its text reaches
-    the organizer all the same. Neither side is exempt.
-    """
-    return bool(getattr(event, "attendees", None))
-
-
 # What a refusal says when the calendar is not the user's own. Content written
 # to a calendar someone shared is shown to them, as an invitation would be, so
 # it needs `mail_send` under a policy that withholds it.
 SOMEONE_ELSES_CALENDAR = "write to a calendar not confirmed as the user's own"
+
+
+# The calls that send nothing, named by the refusal of the ones that do. An untold
+# decline takes the meeting off the calendar (live, 2026-12-15; intent contracts §12.9).
+_ANSWER_UNTOLD = (
+    "To record the answer without telling the organizer, pass send_response=False and no message."
+)
+_DECLINE_UNTOLD = (
+    "To take the meeting off the calendar without telling the organizer, decline it with "
+    "outlook_rsvp and send_response=False."
+)
+_REMOVE_BY_HAND = "Its organizer cancelled it: the user can remove it in Outlook."
+
+
+async def _guests_of_edited_occurrences(event_builder: Any) -> list | None:
+    """Everyone on a series' edited occurrences, who need not be on the series itself, or
+    ``None`` when Graph's reply leaves out the occurrences or who is on one."""
+    from kiota_abstractions.base_request_configuration import RequestConfiguration
+    from msgraph.generated.users.item.events.item.event_item_request_builder import (
+        EventItemRequestBuilder,
+    )
+
+    # Asked for by name, and the nested occurrences take the same projection: see
+    # `_OCCURRENCE_SELECT`.
+    query = EventItemRequestBuilder.EventItemRequestBuilderGetQueryParameters(
+        select=["attendees", "exceptionOccurrences"]
+    )
+    series = await event_builder.get(
+        request_configuration=RequestConfiguration(query_parameters=query)
+    )
+    edited = getattr(series, "exception_occurrences", None)
+    lists = None if edited is None else [getattr(e, "attendees", None) for e in edited]
+    if lists is None or None in lists:
+        return None
+    return [person for people in lists for person in people]
+
+
+async def people_emailed(event: Any, event_builder: Any) -> list | None:
+    """Who Outlook could email about a change to this event: its attendees, or, on a
+    series nobody is on, the guests of its edited days (a second read). ``None`` when
+    that can't be told, which a caller must refuse, never read as nobody.
+
+    The organizer's edit is mailed to the attendees as an update. An attendee's edit stays
+    in their own calendar, but the response Exchange sends when they later accept or decline
+    is built from that copy, so its text reaches the organizer all the same. So an event the
+    user isn't known to organize is never "nobody", even with an empty list; nor is one whose
+    type is missing, which could be a series.
+    """
+    people = getattr(event, "attendees", None)
+    if people != []:
+        return people
+    if not getattr(event, "is_organizer", None) or getattr(event, "type", None) is None:
+        return None
+    if _is_series_master(event):
+        return await _guests_of_edited_occurrences(event_builder)
+    return people
 
 
 async def refuse_someone_elses_calendar(
@@ -1304,8 +1350,9 @@ async def update_event(
     ``attendees`` **replaces the whole collection** — Graph has no add-one
     operation, so pass the full intended list, and expect Outlook to email
     invitations to everyone on it and cancellations to anyone dropped. ``[]``
-    removes them all. This is the one argument here with an outward-facing
-    side effect.
+    removes them all. On an event that has attendees, a new subject, body,
+    place, time, repeat rule or online meeting is emailed to them too, so under
+    a policy that withholds ``mail_send`` each of these is refused there (#279).
 
     ``is_all_day`` requires ``start`` and ``end`` in the *same* call — Graph
     returns ``ErrorInvalidRequest: Missing parameters: Event.Start`` for a
@@ -1522,20 +1569,32 @@ async def update_event(
     # Any change to an event on someone else's calendar is shown to its owner.
     await refuse_someone_elses_calendar(graph_client, event_id, config, "outlook_update_event")
 
-    # A reworded meeting reaches the other people on it — as the organizer's
-    # update, or in an attendee's next response — so rewording one needs
-    # `mail_send` as inviting them did. Only a restricted policy pays for the
-    # read that finds out. Adding an online meeting is counted with them: it
-    # writes the join details into the meeting, which presumably goes out the
-    # same way — inferred, not observed, since the live tier has no attendees.
-    rewords = not (subject is None and body is None and location is None and is_online is None)
-    if mail_send_withheld(config) and rewords:
-        if _has_attendees(await current_event()):
+    # A changed meeting reaches the other people on it — as the organizer's
+    # update, or in an attendee's next response — so changing one needs
+    # `mail_send` as inviting them did, whether or not the change carries the
+    # agent's text (#279). Taking everyone off (`attendees=[]`; a longer list was
+    # refused above) sends each a cancellation. `timezone` and `is_all_day` go
+    # only with `start` and `end`. Only a restricted policy pays for the read
+    # that finds out, and a time change needs that read anyway. Adding an online
+    # meeting is counted with them: it writes the join details into the meeting,
+    # which presumably goes out the same way — inferred, not observed. `show_as`
+    # and `key` are not counted: whether Outlook mails either isn't documented.
+    reaches_attendees = remove_recurrence or any(
+        given is not None
+        for given in (subject, body, location, is_online, start, end, recurrence, attendees)
+    )
+    if mail_send_withheld(config) and reaches_attendees:
+        people = await people_emailed(
+            await current_event(), graph_client.me.events.by_event_id(event_id)
+        )
+        if people != []:
             check_sends_mail(
                 config,
                 "outlook_update_event",
-                "change the subject, body, location or online meeting of an event "
-                "that has attendees",
+                "change the subject, body, location, time, recurrence, attendees or online "
+                f"meeting of an event that {'has' if people else 'may have'} attendees",
+                # No list in Graph's reply is not an empty one: refused as if someone is on it.
+                emails=True if people else None,
             )
 
     from msgraph.generated.models.attendee import Attendee
@@ -1818,11 +1877,48 @@ async def delete_event(
     *,
     config: Config,
 ) -> dict:
-    """Delete a calendar event."""
+    """Delete a calendar event.
+
+    Deleting a meeting the user organizes sends every attendee a cancellation
+    (https://learn.microsoft.com/en-us/graph/api/event-delete), so under a policy
+    that withholds ``mail_send`` the event is read first, and only one the user
+    organizes with nobody else on it is deleted (#279), nobody on one day of a
+    series included (``people_emailed``). What deleting someone
+    else's meeting tells its organizer isn't documented and hasn't been
+    measured, so that is refused too, naming ``_DECLINE_UNTOLD``. So is an event
+    whose attendees or organizer Graph's reply leaves out.
+    """
     check_permission(config, CATEGORY_CALENDAR_WRITE, "outlook_delete_event")
     event_id = validate_graph_id(event_id)
+    event_builder = graph_client.me.events.by_event_id(event_id)
 
-    await graph_client.me.events.by_event_id(event_id).delete()
+    if mail_send_withheld(config):
+        event = await event_builder.get()
+        organizes = getattr(event, "is_organizer", None)
+        people = await people_emailed(event, event_builder) if organizes else None
+        if organizes is False:
+            # A cancelled one has nothing left to answer, so it has no such way out.
+            cancelled = getattr(event, "is_cancelled", None) is True
+            check_sends_mail(
+                config,
+                "outlook_delete_event",
+                "delete a meeting someone else organizes",
+                emails=None,
+                instead=_REMOVE_BY_HAND if cancelled else _DECLINE_UNTOLD,
+            )
+        elif organizes and people:
+            check_sends_mail(
+                config, "outlook_delete_event", "cancel a meeting, which emails every attendee"
+            )
+        elif organizes is None or people is None:
+            check_sends_mail(
+                config,
+                "outlook_delete_event",
+                "delete an event when Graph doesn't say who is on it or who organizes it",
+                emails=None,
+            )
+
+    await event_builder.delete()
 
     return {"status": "deleted", "event_id": event_id}
 
@@ -1832,17 +1928,39 @@ async def rsvp(
     event_id: str,
     response: str,
     message: str | None = None,
+    send_response: bool = True,
     *,
     config: Config,
 ) -> dict:
     """RSVP to a calendar event.
 
     response must be one of: accept, decline, tentative.
+
+    ``send_response=False`` records the answer without telling the organizer:
+    nothing reached them for any of the three answers, live between two personal
+    accounts on 2026-12-15 (intent contracts §12.9). Otherwise Exchange emails
+    them, message or not, so the answer needs ``mail_send`` (#279). Only a
+    response carries ``message``, so one that would not be sent is refused.
     """
     check_permission(config, CATEGORY_CALENDAR_WRITE, "outlook_rsvp")
-    if message:
-        # The comment is mailed to the organizer; the bare response is not text.
-        check_sends_mail(config, "outlook_rsvp", "send a message with the response")
+    # Only a real False keeps it from the organizer: anything else leaves Graph's default,
+    # which tells them.
+    send_response = send_response is not False
+    if message and not send_response:
+        raise ValueError(
+            "Only a response carries a message, and send_response=False sends none. "
+            "Leave out message, or send_response."
+        )
+    if send_response:
+        check_sends_mail(
+            config,
+            "outlook_rsvp",
+            "send a message with the response" if message else "tell the organizer the answer",
+            instead=_ANSWER_UNTOLD,
+        )
+    outcome_unknown = (
+        RESPONSE_MAY_HAVE_BEEN_SENT if send_response else ANSWER_MAY_HAVE_BEEN_RECORDED
+    )
     event_id = validate_graph_id(event_id)
 
     event_builder = graph_client.me.events.by_event_id(event_id)
@@ -1855,10 +1973,10 @@ async def rsvp(
         request_body = AcceptPostRequestBody()
         if message:
             request_body.comment = message
-        request_body.send_response = True
+        request_body.send_response = send_response
         await call_without_replay(
             lambda once: event_builder.accept.post(request_body, request_configuration=once),
-            outcome_unknown=RESPONSE_MAY_HAVE_BEEN_SENT,
+            outcome_unknown=outcome_unknown,
         )
         return {"status": "accepted", "event_id": event_id}
 
@@ -1870,10 +1988,10 @@ async def rsvp(
         request_body = DeclinePostRequestBody()
         if message:
             request_body.comment = message
-        request_body.send_response = True
+        request_body.send_response = send_response
         await call_without_replay(
             lambda once: event_builder.decline.post(request_body, request_configuration=once),
-            outcome_unknown=RESPONSE_MAY_HAVE_BEEN_SENT,
+            outcome_unknown=outcome_unknown,
         )
         return {"status": "declined", "event_id": event_id}
 
@@ -1886,12 +2004,12 @@ async def rsvp(
         request_body = cls()
         if message:
             request_body.comment = message
-        request_body.send_response = True
+        request_body.send_response = send_response
         await call_without_replay(
             lambda once: event_builder.tentatively_accept.post(
                 request_body, request_configuration=once
             ),
-            outcome_unknown=RESPONSE_MAY_HAVE_BEEN_SENT,
+            outcome_unknown=outcome_unknown,
         )
         return {"status": "tentativelyAccepted", "event_id": event_id}
 

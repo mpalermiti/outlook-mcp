@@ -96,13 +96,26 @@ class PermissionDeniedError(OutlookMCPError):
     the tool was refused. ``emails=False`` is for a part of a call that emails
     no one but shows what it writes to someone else, such as a calendar or list
     they own: the refusal then says the owner will see it, not that it sends.
+    ``emails=None`` is for one that may email someone, when Outlook's behaviour
+    or who is on the event isn't known. ``instead`` is a sentence naming a call
+    that needs no ``category``, when there is one.
     """
 
     def __init__(
-        self, tool_name: str, category: str, doing: str | None = None, *, emails: bool = True
+        self,
+        tool_name: str,
+        category: str,
+        doing: str | None = None,
+        *,
+        emails: bool | None = True,
+        instead: str | None = None,
     ):
         if doing:
-            effect = "that sends email" if emails else "the owner will see what it writes"
+            effect = {
+                True: "that sends email",
+                False: "the owner will see what it writes",
+                None: "that may send email",
+            }[emails]
             message = (
                 f"Cannot use {tool_name} to {doing} — {effect}, and category "
                 f"'{category}' is not in allow_categories."
@@ -113,6 +126,7 @@ class PermissionDeniedError(OutlookMCPError):
             "permission_denied",
             message,
             (
+                f"{instead + ' ' if instead else ''}"
                 "The user limits this server's writes with allow_categories in its "
                 f"config.json. Tell them this needs '{category}'. {LEAVE_SETTINGS_TO_THE_USER}"
             ),
@@ -778,6 +792,11 @@ INVITATIONS_MAY_HAVE_BEEN_SENT = (
 RESPONSE_MAY_HAVE_BEEN_SENT = (
     "Graph failed without saying whether the response went out, so the organizer may "
     "already have it. Read the event before responding again."
+)
+# The same for an RSVP that asked for no response (``send_response=False``).
+ANSWER_MAY_HAVE_BEEN_RECORDED = (
+    "Graph failed without saying whether the answer was recorded, so it may already be on "
+    "the event. The organizer was not to be told. Read the event before answering again."
 )
 UPDATE_MAY_HAVE_BEEN_SENT = (
     "Graph failed without saying whether the change was saved, so it may already have "

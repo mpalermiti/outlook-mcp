@@ -406,6 +406,34 @@ class TestCalendarWrite:
         assert '"timeZone": "Pacific Standard Time"' in body
         assert "America/Los_Angeles" not in body
 
+    @pytest.mark.parametrize("told", [True, False])
+    @pytest.mark.parametrize(
+        ("response", "action"),
+        [
+            ("accept", "accept"),
+            ("decline", "decline"),
+            ("tentative", "tentatively_accept"),
+        ],
+    )
+    async def test_rsvp_says_on_the_wire_whether_the_organizer_is_told(
+        self, response, action, told
+    ):
+        """Left out, `sendResponse` is Graph's default, which is to tell them, so a false
+        that never reached the wire would send an answer reported as untold."""
+        client = AsyncMock()
+        builder = MagicMock()
+        post = getattr(builder, action).post = AsyncMock()
+        client.me.events.by_event_id = MagicMock(return_value=builder)
+        message = "SENTINEL-MESSAGE-5c1" if told else None
+
+        await calendar_write.rsvp(client, "E1", response, message, told, config=_CFG)
+
+        sent = json.loads(wire(post.call_args[0][0]))
+        assert {k.lower(): v for k, v in sent.items()} == {
+            "sendresponse": told,
+            **({"comment": message} if told else {}),
+        }
+
     async def test_update_event_every_argument_reaches_the_wire(self):
         builder = MagicMock()
         builder.patch = AsyncMock(return_value=MagicMock(id="E1"))
