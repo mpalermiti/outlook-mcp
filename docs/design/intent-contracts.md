@@ -1734,10 +1734,10 @@ The refusal points to compose, never to a classic send, which has no summary che
 ### 9.5 D5, and the classic tools
 
 - **Intent plans** need `mail_send` whenever Exchange will email anyone. When `mail_send` is withheld, they offer the `send_response: false` path (5.4).
-- **The classic tools are not changed here.** The misalignment is recorded as a follow-up issue for a later release. The draft text is in Appendix A.
-  - `delete_event` on a meeting you organize mails a cancellation with only `calendar_write`.
-  - `rsvp` always sends a response, and checks `mail_send` only when there's a message.
-  - A time-only `update_event` on a meeting mails every attendee.
+- **The classic tools were not changed with step 7b.** They were aligned afterwards, in 1.38.1 (#279, drafted in Appendix A). With `mail_send` withheld:
+  - `delete_event` reads the event and refuses a meeting you organize that has attendees, on the series or on one edited day. It also refuses one someone else organizes: Microsoft's docs don't say whether deleting that tells its organizer, and it hasn't been measured. The refusal names the untold decline (§12.9).
+  - `rsvp` takes `send_response`, and refuses unless it is false. A message with it false is invalid input, as a note is here.
+  - `update_event` refuses a change of time or recurrence, or removing everyone, on an event with attendees, as it already refused rewording one.
 
 ### 9.6 The strict setting
 
@@ -3469,7 +3469,7 @@ About 47 sends in all (step 2's check rose from 4 to 10, with its positive contr
 | Gate step 6 on four clients | Claude Code gates; Claude Desktop, Cursor and OpenClaw are spot-checks when available (Desktop gated too until 2026-11-26) | the design has to be safe whatever a client's approval card shows, so the summary rules (§9.2) are the safeguard; one client's prompt proves they work |
 | Detect a "new install" and write config.json at setup | Not taken | The README template defines a new install. Only the explicit `outlook-mcp toolsets` command writes config.json, and an existing install without config.json must not be switched |
 | config.json's `toolsets` overrides the environment | Not taken: the environment wins | a per-client environment selection is the narrower, more specific instruction |
-| Align the classic calendar tools' `mail_send` checks in the same release | Deferred to a follow-up issue (Appendix A) | it changes behaviour for existing operators, so it's announced a release ahead |
+| Align the classic calendar tools' `mail_send` checks in the same release | Deferred to a follow-up issue (Appendix A); done in 1.38.1 (#279) | it changes behaviour for existing operators |
 | Move mail with no pre-read | Not taken: one membership listing per plan | a blind move would undo mail the person refiled by hand (5.11) |
 | Chunk one approval over several runs | Not taken: plans are capped | one plan, one approval, one run (5.9) |
 | Hold the sent table in memory between calls | Open (D6) | decided by P-LAT1's timing |
@@ -3575,7 +3575,7 @@ This lands in the same commit as the first tool that uses the plan store. It rep
 
 ## Appendix A. Draft follow-up issue: classic calendar tools and `mail_send`
 
-Not part of step 7b: its plan leaves this alignment out (§12.13). It changes behaviour for existing operators, so it is a separate change, announced a release ahead.
+Filed as #279 and done in 1.38.1; §9.5 says what was built. The draft below is kept as written. It was not part of step 7b: its plan leaves this alignment out (§12.13).
 
 **Title:** `mail_send` doesn't gate everything Exchange emails from the classic calendar tools
 
