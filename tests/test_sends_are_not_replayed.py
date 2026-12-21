@@ -502,7 +502,9 @@ async def test_an_event_attachment_goes_up_once_and_only_after_the_ownership_loo
     graph = _Graph(
         {
             # The event has no attendees, so the policy lets the file through.
-            "/me/events/E1": [(200, {}, {"id": "E1", "start": {"dateTime": start}})],
+            "/me/events/E1": [
+                (200, {}, {"id": "E1", "attendees": [], "start": {"dateTime": start}})
+            ],
             # Not on the default calendar but on C2, whose owner is the default's: the
             # same address, so the calendar is the user's own.
             "/me/calendarView": [(200, {}, {"value": []})],
