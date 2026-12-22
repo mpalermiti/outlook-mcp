@@ -77,7 +77,13 @@ outlook-mcp is designed with security in mind:
   absent, the calendar tools read the event first and refuse the call if it could email someone,
   or if that can't be told; `outlook_rsvp(send_response=False)` answers without telling the
   organizer. Not covered, because Microsoft doesn't say whether Outlook sends anything: a change
-  to only an event's `show_as` or `key`, and removing a file from a meeting.
+  to only an event's `show_as` or `key`, and removing a file from a meeting. A change that is let
+  through is refused if the event changed after it was read; Outlook has no such check for a delete.
+- **Putting mail in Outbox needs `mail_send`.** A draft moved there may be sent, so with `mail_send`
+  absent the tools that move or copy mail, or make rules that do, refuse Outbox however it is named.
+- **Not covered: read receipts.** If a sender asks for one and the mailbox is set to always send
+  them, marking the message read, or deleting it unread, may send one. It carries nothing the agent
+  wrote. `outlook_tidy` and `outlook_undo` leave such mail alone; the standard tools don't check.
 - **Shared calendars and To Do lists need `mail_send`.** Writing into a calendar or list
   someone else owns (events and event files, tasks, checklist text, task attachments) is shown
   to its owner like an invitation, so it needs `mail_send` as well as the write category. An

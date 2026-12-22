@@ -14,7 +14,7 @@ from msgraph.generated.models.o_data_errors.o_data_error import ODataError
 
 from outlook_mcp.config import Config
 from outlook_mcp.errors import wrap_graph_error
-from outlook_mcp.folder_resolver import resolve_folder_id
+from outlook_mcp.folder_resolver import resolve_target_folder
 from outlook_mcp.intents import ids
 from outlook_mcp.permissions import CATEGORY_MAIL_TRIAGE, check_permission
 from outlook_mcp.throttle import retry_throttled_subrequests
@@ -146,7 +146,9 @@ async def batch_triage(
 
     resolved_value: Any = value
     if action == "move":
-        resolved_value = await resolve_folder_id(graph_client, value)
+        resolved_value = await resolve_target_folder(
+            graph_client, value, config, "outlook_batch_triage"
+        )
 
     subrequests = [
         _build_subrequest(i, mid, action, resolved_value) for i, mid in enumerate(message_ids)

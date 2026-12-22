@@ -80,6 +80,10 @@ _NOT_STOPPING = frozenset(
 )
 
 
+# Actions that send matching mail to someone else (`mail_rules._FORWARDING_ACTIONS`).
+_SENDS_OUT = frozenset({"forwardTo", "forwardAsAttachmentTo", "redirectTo"})
+
+
 def _empty(value: object) -> bool:
     """How Graph writes a field nobody set: null, false, an empty list, object or text."""
     return value is None or value is False or value == [] or value == {} or value == ""
@@ -87,6 +91,19 @@ def _empty(value: object) -> bool:
 
 def _unannotated(block: Mapping[str, Any]) -> dict:
     return {k: v for k, v in block.items() if not str(k).startswith("@odata.")}
+
+
+def sends_mail_out(rule: Mapping[str, Any]) -> bool:
+    """Whether a rule Graph listed may send mail to someone: it forwards or redirects, or
+    has an action this version can't name or read, which the classic gate counts as
+    sending too (``mail_rules._forwards_offsite``)."""
+    actions = rule.get("actions")
+    if actions is None:
+        return False
+    if not isinstance(actions, Mapping):
+        return True
+    does = {key for key, value in _unannotated(actions).items() if not _empty(value)}
+    return bool(does & _SENDS_OUT or does - _NOT_STOPPING - set(_STOPS))
 
 
 # ── The plan's rule as Graph takes it ─────────────────────────────────────

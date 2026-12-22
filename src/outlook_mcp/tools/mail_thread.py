@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from outlook_mcp.config import Config
-from outlook_mcp.folder_resolver import resolve_folder_id
+from outlook_mcp.folder_resolver import resolve_target_folder
 from outlook_mcp.pagination import build_request_config
 from outlook_mcp.permissions import CATEGORY_MAIL_TRIAGE, check_permission
 from outlook_mcp.tools.mail_read import (
@@ -115,10 +115,10 @@ async def copy_message(
     *,
     config: Config,
 ) -> dict:
-    """Copy a message to a folder."""
+    """Copy a message to a folder. Outbox needs ``mail_send`` (``resolve_target_folder``)."""
     check_permission(config, CATEGORY_MAIL_TRIAGE, "outlook_copy_message")
     message_id = validate_graph_id(message_id)
-    folder = await resolve_folder_id(graph_client, folder)
+    folder = await resolve_target_folder(graph_client, folder, config, "outlook_copy_message")
 
     from msgraph.generated.users.item.messages.item.copy.copy_post_request_body import (
         CopyPostRequestBody,

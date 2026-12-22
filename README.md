@@ -246,12 +246,12 @@ More in [Intent tools](#intent-tools-early-preview--opt-in).
 
 **1.39.0**
 
-**Check this first if your `allow_categories` has `calendar_write` but not `mail_send`:** the calendar tools now refuse the calls that make Outlook email other people, such as deleting a meeting you organize. To allow them, add `mail_send` to `allow_categories` and restart your MCP client; that also lets the assistant send mail. Nothing changes if you don't use `allow_categories`, or if yours has `mail_send`.
+**Check this first if your `allow_categories` has `calendar_write` but not `mail_send`:** the calendar tools now refuse the calls that make Outlook email other people, such as deleting a meeting you organize. To allow them, add `mail_send` to `allow_categories` and restart your MCP client; that also lets the assistant send mail. Without `mail_send`, mail can't be put in Outbox any more either, since that may send it. Nothing changes if you don't use `allow_categories`, or if yours has `mail_send`.
 
 With or without the intent tools:
 
 - **Answer without telling the organizer.** `outlook_rsvp` takes `send_response=False`.
-- **Rules can redirect mail.** `outlook_create_rule` takes `redirect_to`, and the original sender is kept (from [@benjamin-di](https://github.com/benjamin-di)).
+- **Rules can redirect mail.** `outlook_create_rule` takes `redirect_to`, and the original sender is kept (from [@benjamin-di](https://github.com/benjamin-di)). A rule that sends mail out now says so when your assistant looks for rules.
 - **Invitations say what they are.** Mail that is a meeting invitation, an answer or a cancellation is marked, with whether it is for one meeting or a whole series.
 
 In the intent tools (still an opt-in preview):
@@ -423,7 +423,7 @@ Server-side rules: they run whether or not any Outlook client is open. A rule is
 | Tool | Description |
 |------|-------------|
 | `outlook_list_rules` | List inbox rules in execution order, with conditions, exceptions and actions, and whether Exchange reports an error applying the rule. |
-| `outlook_create_rule` | Create a rule from sender/subject/body/attachment conditions and move, copy, mark-read, delete, forward, redirect, categorize or stop-processing actions. |
+| `outlook_create_rule` | Create a rule from sender/subject/body/attachment conditions and move, copy, mark-read, delete, forward, redirect, categorize or stop-processing actions. Returns who it forwards or redirects to. |
 | `outlook_update_rule` | Change a rule's name, enabled state, sequence, target folder or mark-read action. Other actions are preserved; re-enabling a rule that forwards or redirects needs `mail_send`. |
 | `outlook_delete_rule` | Delete a rule by ID. Irreversible. |
 
@@ -911,9 +911,9 @@ By default, `read_only: false` allows **all** write tools. For finer control, se
 | Category | Tools | Risk |
 |---|---|---|
 | `mail_drafts` | create/update/delete draft, attach to/remove from a draft; `outlook_compose` | Low — stages mail that you send yourself, so check the recipients before sending; draft results list every recipient (to, cc, bcc, reply-to) |
-| `mail_triage` | move, delete (soft), flag (and `outlook_follow_up`), categorize, mark read, copy, batch, reclassify and set/delete Focused Inbox overrides | Moderate — reversible except hard delete |
+| `mail_triage` | move, delete (soft), flag (and `outlook_follow_up`), categorize, mark read, copy, batch, reclassify and set/delete Focused Inbox overrides | Moderate — reversible except hard delete. Putting mail in Outbox needs `mail_send` as well, since that may send it. Marking unread mail read, or deleting it, may send a read receipt if the sender asked for one and Outlook is set to always send them; these tools don't check |
 | `mail_folders` | create/rename/delete folder | Moderate |
-| `mail_rules` | create/update/delete inbox rule; a rule `outlook_tidy` plans (carried out by `outlook_carry_out_far_reaching`) and undoing one | **Dangerous** — rules run server-side, so one keeps moving, forwarding or deleting mail with every client closed |
+| `mail_rules` | create/update/delete inbox rule; a rule `outlook_tidy` plans (carried out by `outlook_carry_out_far_reaching`) and undoing one | **Dangerous** — rules run server-side, so one keeps moving, forwarding or deleting mail with every client closed. A rule that forwards or redirects mail, or puts it in Outbox, needs `mail_send` as well |
 | `mail_send` | send, reply, forward, send_draft, send_with_attachments; `outlook_send`; an `outlook_schedule` plan that invites people, changes a meeting or writes to someone else's calendar; an `outlook_change_meeting`, `outlook_answer_invites` or `outlook_clear_time` plan that emails someone; the parts of the calendar tools that email someone (next row) | **Dangerous** — sends email on your behalf |
 | `calendar_write` | create/update/delete event, RSVP, attach/remove event files | Moderate — your own calendar, but `outlook_attach_to_event` reads local files from `attachments_dir` and pushes their bytes to Graph. What Outlook emails to other people needs `mail_send` as well, whether or not the agent wrote it: inviting attendees; changing the subject, body, location, time, recurrence, attendees or online meeting of an event that already has them; attaching a file to such an event (they get it with its next update); deleting a meeting you organize, which cancels it; and an RSVP, unless `send_response=False` keeps it from the organizer. So does deleting a meeting someone else organizes, because Microsoft doesn't say whether that tells them, and writing into a calendar someone else owns (events there are shown to its owner) |
 | `contacts_write` | create/update/delete contact, set contact photo; `outlook_save_contact` | Moderate — your own contacts, but with the opt-in `contact_photos` group loaded, `outlook_set_contact_photo` reads a local image from `attachments_dir` and pushes its bytes to Graph |

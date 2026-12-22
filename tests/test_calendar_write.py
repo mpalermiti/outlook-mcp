@@ -3645,6 +3645,57 @@ class TestCalendarWritesThatSendEmail:
         assert result["status"] == "updated"
         assert builder.get.await_count == 2
 
+    @pytest.mark.parametrize(
+        ("event_type", "change"),
+        [
+            # A series' new time is pinned whatever the policy, and tested with that.
+            ("singleInstance", {"start": "2026-10-01T09:00:00", "end": "2026-10-01T10:00:00"}),
+            ("occurrence", {"start": "2026-10-01T09:00:00", "end": "2026-10-01T10:00:00"}),
+            ("singleInstance", {"attendees": []}),
+            ("singleInstance", {"subject": "Renamed"}),
+            ("occurrence", {"subject": "Renamed"}),
+            ("seriesMaster", {"subject": "Renamed"}),
+            ("seriesMaster", {"remove_recurrence": True}),
+        ],
+    )
+    async def test_a_change_let_through_is_held_to_the_event_that_was_read(
+        self, event_type, change
+    ):
+        """Someone could be added from another device between the read that found nobody and
+        the patch, and would be emailed: Graph refuses the patch if the event has changed.
+        For a series it is the first read's version, so the second read is covered too."""
+        first = _meeting(attendees=0, event_type=event_type)
+        later = _meeting(attendees=0, event_type=event_type)
+        later.additional_data = {"@odata.etag": 'W/"later"'}
+        builder, client = _client_with(first)
+        reads = [first]
+        builder.get = AsyncMock(side_effect=lambda **_: reads.pop() if reads else later)
+
+        await update_event(client, event_id="AAMkAG123=", config=_CFG_CAL_ONLY, **change)
+
+        sent = builder.patch.call_args.kwargs["request_configuration"]
+        assert sent.headers.get("If-Match") == {CURRENT_ETAG}
+
+    async def test_an_event_read_without_a_version_is_still_changed(self):
+        event = _meeting(attendees=0)
+        event.additional_data = {}
+        builder, client = _client_with(event)
+
+        await update_event(client, event_id="AAMkAG123=", subject="Renamed", config=_CFG_CAL_ONLY)
+
+        sent = builder.patch.call_args.kwargs["request_configuration"]
+        assert not sent.headers.get("If-Match")
+
+    @pytest.mark.parametrize("config", [_CFG_CAL_AND_SEND, _CFG], ids=["mail_send", "no-policy"])
+    async def test_nothing_is_pinned_where_nobody_had_to_be_ruled_out(self, config):
+        builder, client = _client_with(_meeting(attendees=0))
+
+        times = {"start": "2026-10-01T09:00:00", "end": "2026-10-01T10:00:00"}
+        await update_event(client, event_id="AAMkAG123=", config=config, **times)
+
+        sent = builder.patch.call_args.kwargs["request_configuration"]
+        assert not sent.headers.get("If-Match")
+
     @pytest.mark.parametrize("change", [*_MOVES, {"attendees": []}, {"subject": "Renamed"}])
     async def test_a_change_is_refused_when_the_attendees_cannot_be_told(self, change):
         """A reply without the list is not "nobody": refused, and the text doesn't claim

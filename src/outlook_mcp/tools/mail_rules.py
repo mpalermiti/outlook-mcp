@@ -19,7 +19,7 @@ from kiota_abstractions.api_error import APIError
 
 from outlook_mcp.config import Config
 from outlook_mcp.errors import RULE_MAY_HAVE_BEEN_CREATED, ToolInputError
-from outlook_mcp.folder_resolver import resolve_folder_id
+from outlook_mcp.folder_resolver import resolve_target_folder
 from outlook_mcp.permissions import CATEGORY_MAIL_RULES, check_permission, check_sends_mail
 from outlook_mcp.throttle import call_without_replay
 from outlook_mcp.validation import sanitize_output, validate_email, validate_graph_id
@@ -500,10 +500,14 @@ async def create_rule(
     actions = MessageRuleActions()
     has_action = False
     if move_to_folder:
-        actions.move_to_folder = await resolve_folder_id(graph_client, move_to_folder)
+        actions.move_to_folder = await resolve_target_folder(
+            graph_client, move_to_folder, config, "outlook_create_rule"
+        )
         has_action = True
     if copy_to_folder:
-        actions.copy_to_folder = await resolve_folder_id(graph_client, copy_to_folder)
+        actions.copy_to_folder = await resolve_target_folder(
+            graph_client, copy_to_folder, config, "outlook_create_rule"
+        )
         has_action = True
     if mark_as_read is not None:
         actions.mark_as_read = mark_as_read
@@ -573,6 +577,13 @@ async def create_rule(
         "display_name": sanitize_output((created.display_name if created else None) or name),
         "sequence": created.sequence if created else rule.sequence,
     }
+    # Who the rule sends mail to from now on, as Graph stored it, so a result that says
+    # "created" also says that. As asked when the reply leaves the actions out.
+    stored = getattr(created, "actions", None)
+    for field, asked in (("forward_to", actions.forward_to), ("redirect_to", actions.redirect_to)):
+        if asked:
+            kept = getattr(stored, field) if isinstance(stored, MessageRuleActions) else asked
+            response[field] = _plain(kept or [])
     # Graph assigns rule order and was observed ignoring a requested `sequence`
     # on a personal mailbox (POST and PATCH both stored the service's own value).
     # Returning what was asked for next to what landed means an ignored request
@@ -733,7 +744,9 @@ async def update_rule(
         if move_to_folder is not None or mark_as_read is not None:
             actions = _copy_actions(current.actions if current else None)
             if move_to_folder is not None:
-                actions.move_to_folder = await resolve_folder_id(graph_client, move_to_folder)
+                actions.move_to_folder = await resolve_target_folder(
+                    graph_client, move_to_folder, config, "outlook_update_rule"
+                )
             if mark_as_read is not None:
                 actions.mark_as_read = mark_as_read
             patch.actions = actions

@@ -2568,3 +2568,49 @@ class TestRelativeTimesKeepTheEventsZone:
             assert after["original_start_time_zone"] == zone
         finally:
             await delete_event(sdk, event_id, config=live_write_config)
+
+
+class TestAPolicyWithoutMailSend:
+    """The checks a policy without ``mail_send`` adds, on events nobody else is on (#279).
+
+    An update is sent with the version just read (``If-Match``). Graph must take it for a
+    single event, a series and one day of it, or the policy would refuse the user's own
+    events. What it refuses is in ``tests/test_live_calendar_mail_gate.py``.
+    """
+
+    async def test_the_users_own_events_can_be_changed_and_deleted(
+        self, real_graph_client, live_write_config
+    ):
+        client = real_graph_client.sdk_client
+        limited = live_write_config.model_copy(update={"allow_categories": ["calendar_write"]})
+        monday = _anchor_monday()
+        async with _temporary_event(
+            real_graph_client,
+            live_write_config,
+            start=f"{monday.isoformat()}T17:00:00Z",
+            end=f"{monday.isoformat()}T17:30:00Z",
+            recurrence={
+                "pattern": {"type": "daily", "interval": 1},
+                "range": {"type": "numbered", "numberOfOccurrences": 3},
+            },
+        ) as series_id:
+            renamed = LIVE_WRITE_SUBJECT + " renamed"
+            await update_event(client, series_id, subject=renamed, config=limited)
+            assert (await get_event(client, series_id))["subject"] == renamed
+
+            days = [d.id for d in await _instances(client, series_id, monday, "UTC")]
+            await update_event(client, days[0], location="Room 1", config=limited)
+            assert (await get_event(client, days[0]))["location"] == "Room 1"
+            await delete_event(client, days[1], config=limited)
+            assert len(await _instances(client, series_id, monday, "UTC")) == 2
+
+            await update_event(client, series_id, remove_recurrence=True, config=limited)
+            assert (await get_event(client, series_id))["type"] == "singleInstance"
+            await update_event(
+                client,
+                series_id,
+                start=f"{monday.isoformat()}T18:00:00Z",
+                end=f"{monday.isoformat()}T18:30:00Z",
+                config=limited,
+            )
+            assert "18:00" in (await get_event(client, series_id))["start"]
