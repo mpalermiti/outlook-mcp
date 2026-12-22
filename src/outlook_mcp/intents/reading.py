@@ -46,6 +46,7 @@ from outlook_mcp.intents.resolver import (
     _verdict_warnings,
     header_read,
 )
+from outlook_mcp.meeting_mail import meeting_of_row
 from outlook_mcp.tools.todo import fetch_all_task_lists
 from outlook_mcp.validation import CONFIG_REMEDY_TEXT, _first_instant_of_local_day, resolve_timezone
 
@@ -627,6 +628,7 @@ def message_item(
         "has_attachments": row.get("hasAttachments") is True,
         "is_read": row.get("isRead") is True,
         "flag": _flag(row),
+        "meeting": meeting_of_row(row, yours=owner),
         "why": [],
         "warnings": warnings,
         "others_wrote": others_wrote(

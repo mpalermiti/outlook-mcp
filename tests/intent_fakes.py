@@ -353,6 +353,10 @@ def _select(row: dict, seen: Seen, headers_on_lists: bool = True) -> dict:
     selected = (seen.params.get("$select") or "").split(",")
     if "internetMessageHeaders" not in selected or not headers_on_lists:
         out.pop("internetMessageHeaders", None)
+    # Graph gives these two only to a `$select` that casts to eventMessage.
+    for name in ("meetingMessageType", "type"):
+        if selected != [""] and f"microsoft.graph.eventMessage/{name}" not in selected:
+            out.pop(name, None)
     return out
 
 

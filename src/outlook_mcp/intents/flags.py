@@ -38,6 +38,7 @@ from outlook_mcp.intents.people import (
 from outlook_mcp.intents.reading import header_reads
 from outlook_mcp.intents.resolver import Lookup, _graph_time, _literal
 from outlook_mcp.intents.transport import build_url
+from outlook_mcp.meeting_mail import MEETING_SELECT
 from outlook_mcp.tools.mail_read import RECEIVED_FLOOR
 
 F1_FILTER = f"receivedDateTime ge {RECEIVED_FLOOR} and flag/flagStatus eq 'flagged'"
@@ -47,6 +48,8 @@ F1_SELECT = (
     "id,conversationId,receivedDateTime,sentDateTime,parentFolderId,from,flag,"
     "toRecipients,ccRecipients,subject"
 )
+# catch_up shows a flagged message with its `meeting`, so its F1 asks for that too.
+F1_SHOWN_SELECT = f"{F1_SELECT},{MEETING_SELECT}"
 F1_TOP = 100
 # `subject` beyond §8.2's list: the meeting-message check reads it (P-SI1).
 F2_SELECT = "id,from,receivedDateTime,parentFolderId,subject"
@@ -83,15 +86,18 @@ class Flags:
     scan_capped: bool = False
 
 
-async def flagged_mail(lookup: Lookup, *, fallback_folders: tuple[str, ...]) -> Flags:
-    """F1: the newest flagged messages (§8.2), or the P-D3a fallback scan."""
+async def flagged_mail(
+    lookup: Lookup, *, fallback_folders: tuple[str, ...], select: str = F1_SELECT
+) -> Flags:
+    """F1: the newest flagged messages (§8.2), or the P-D3a fallback scan, which asks for
+    ``F1_SELECT`` only: a refusal may be about the rest of ``select``."""
     try:
         body = await lookup.graph.get(
             "/me/messages",
             {
                 "$filter": F1_FILTER,
                 "$orderby": "receivedDateTime desc",
-                "$select": F1_SELECT,
+                "$select": select,
                 "$top": F1_TOP,
             },
         )

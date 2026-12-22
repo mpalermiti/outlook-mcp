@@ -16,6 +16,7 @@ from outlook_mcp.folder_resolver import (
     walk_folder_tree,
 )
 from outlook_mcp.intents import ids
+from outlook_mcp.meeting_mail import MEETING_SELECT, meeting_of, meeting_of_row
 from outlook_mcp.pagination import (
     apply_pagination,
     build_request_config,
@@ -80,7 +81,7 @@ SUMMARY_SELECT = (
 _SENDER_AUTH_SELECT = (
     "id,subject,from,toRecipients,ccRecipients,receivedDateTime,body,isRead,"
     "importance,hasAttachments,categories,flag,conversationId,internetMessageId,"
-    "internetMessageHeaders"
+    f"internetMessageHeaders,{MEETING_SELECT}"
 )
 
 
@@ -331,6 +332,14 @@ def _format_read_message_from_sdk(
         # The sender writes this header, so it is cleaned as the subject is.
         "internet_message_id": sanitize_output(msg.internet_message_id or ""),
     }
+    # Only the SDK's EventMessage has these two; on any other message there is no field.
+    meeting = meeting_of(
+        getattr(msg, "odata_type", None),
+        getattr(getattr(msg, "meeting_message_type", None), "value", None),
+        getattr(getattr(msg, "type", None), "value", None),
+    )
+    if meeting:
+        result["meeting"] = meeting
 
     if concise:
         # Surface a compact preview drawn from whichever body content we have.
@@ -434,6 +443,9 @@ def _format_read_message_from_raw(
         "conversation_id": raw.get("conversationId") or "",
         "internet_message_id": sanitize_output(raw.get("internetMessageId") or ""),
     }
+    meeting = meeting_of_row(raw)
+    if meeting:
+        result["meeting"] = meeting
 
     if concise:
         result.pop("body", None)

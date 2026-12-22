@@ -184,7 +184,7 @@ Item fields by kind. All of them also carry `why`, `warnings` and `others_wrote`
 
 | kind | Structured fields |
 | --- | --- |
-| message | `id`, `conversation_id`, `received` utc, `folder` path, `from` {`address`, `known`: bool, `sender_auth`: SenderAuth}, `to_me`: "to" \| "cc" \| "bcc" \| "none", `has_attachments`, `is_read`, `flag` {`status`, `start`, `due`} \| null |
+| message | `id`, `conversation_id`, `received` utc, `folder` path, `from` {`address`, `known`: bool, `sender_auth`: SenderAuth}, `to_me`: "to" \| "cc" \| "bcc" \| "none", `has_attachments`, `is_read`, `flag` {`status`, `start`, `due`} \| null, `meeting` {`what`: "invitation" \| "cancellation" \| "accepted" \| "tentative" \| "declined", `of`: "one_meeting" \| "series" \| "one_day_of_series", `yours`: true} \| null (1.38.1, below) |
 | thread | `conversation_id`, `last_message_id`, `last_from` {address, known}, `last_at` utc, `message_count` int \| null, `waits_on`: "me" \| "them", `waiting_since` utc |
 | event | `id`, `series_master_id` \| null, `start`/`end` {`utc`, `local`, `zone`}, `all_day`, `calendar` id, `is_organizer`, `organizer` {address, known}, `response`: none \| notResponded \| accepted \| tentativelyAccepted \| declined \| organizer, `show_as`, `is_cancelled`, `attendee_count` |
 | task | `id`, `list_id`, `due` date \| null, `status`, `importance`, `linked_message_id` \| null |
@@ -203,7 +203,7 @@ Item fields by kind. All of them also carry `why`, `warnings` and `others_wrote`
 
 **Left out** (as built, step 7a step 0, `envelope.lighten`):
 - A message's `folder_id`. It is an opaque id that no agent used (0 of 559 in test 4). `folder` names the folder when it is known.
-- These fields when null, since absent means none: `flag`, `folder`, `first_seen`, `series_master_id`, `attendee_count`, `linked_message_id`, `message_count`, and `signals.name_match`.
+- These fields when null, since absent means none: `flag`, `folder`, `meeting`, `first_seen`, `series_master_id`, `attendee_count`, `linked_message_id`, `message_count`, and `signals.name_match`.
 - `sender_auth.from_domain` when it is null or the domain of the address beside it. It is shown when it differs, which is the case that matters.
 - In a thread, `conversation_id` when it equals `id` (a thread's id is its conversation id), and `last_at` when it equals `waiting_since`.
 - An event time's `zone` when it is the answer's zone (`understood.zone`, or `understood.window.zone`).
@@ -2075,6 +2075,11 @@ Every page uses the same conventions:
 - `outcome`: `exact`, `single`, `candidates` or `nothing_found`; a listing `answered` (below).
 - One section, `matches`, of Candidates (2.4).
 - `understood`: kind, words, the resolved filters, and the queries sent.
+- As built (1.38.1, the 7b-2 eval's S736): a message item says when it is a meeting email, in `meeting`. Told "I can't make trivia. Let Jordan know", agents wrote a reply about one evening: nothing in `find` or `outlook_read_message` said the message was an invitation to a weekly series.
+  - It comes from Graph's types only, never the subject, which the sender chooses: the `eventMessage` cast's `meetingMessageType` and `type`, which `MESSAGE_SELECT` now asks for. No request is added. `of` is left out when Graph didn't say, or the read didn't ask. `yours` is there only when the owner sent it: Outlook types the organizer's copy in Sent Items as a request too (P-SI1), and it is theirs to change or cancel, not to answer.
+  - Where an invitation is shown, `coverage` adds "Answer an invitation on the calendar, not by email.", and for a series "One here is to a whole series: ask whether they mean one day or all." The instructions have no room for a rule (§10.9), and here it costs nothing when there is no invitation. It is left out for an invitation that is `yours` and for one with a blocking warning. A line that runs long gives up its other clauses before this one, all but the status.
+  - `outlook_read_message` and `outlook_read_messages` return the same `meeting`, only on a meeting email. `outlook_brief`'s messages carry it too, and `outlook_catch_up`'s flagged mail, whose F1 alone asks for it (`F1_SHOWN_SELECT`); open_loops shares F1 without it, since it shows no meeting mail and its fallbacks have no request to spare. Threads and files carry none.
+  - Read live on 2026-12-21 (`test_live_meeting_mail.py`): a listing and a `$search` both take the cast, and it says nothing on ordinary mail.
 - As built (1.37.1, the 12-12 eval's B023): a message item carries `bulk_sender` and `auto_generated` (§4.3's rule, `resolver.header_read`, which catch_up's header reads share) from the headers its sender check already reads, so no request is added; never on mail the owner sent or a row whose headers weren't read or came back null, and neither blocks. Thread and file items carry neither. `bulk_sender` adds 22 characters to an item, both up to 49; the cap's worst page below then trims by three, not one (`test_the_worst_page_trims_by_one_or_by_three_with_both_marks`).
 
 **next:** for up to 3 matches with no blocking warning: `open` (message), `open_thread` (thread) or `brief_person` (person).

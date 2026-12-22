@@ -43,7 +43,8 @@ import re
 from collections.abc import Collection
 from dataclasses import dataclass, field
 
-from outlook_mcp.intents.envelope import LIST_MAX, cut
+from outlook_mcp.intents.envelope import LIST_MAX, cut, has_blocking_warning
+from outlook_mcp.meeting_mail import INVITATION, SERIES
 
 COVERAGE_MAX = 600
 
@@ -336,7 +337,8 @@ def settle_partial(env: dict, facts: Facts) -> None:
 
 def _compose(env: dict, facts: Facts) -> str:
     """The line. When it runs long it gives up, in order: the Read clause, the closing
-    clause, the Not read clause, the routes of capped sections. The status stays.
+    clause, the Not read clause, the routes of capped sections, and how to answer an
+    invitation. The status stays.
 
     It also settles ``partial`` (``settle_partial``), so the field and the line are
     written from the same facts in one place."""
@@ -344,13 +346,14 @@ def _compose(env: dict, facts: Facts) -> str:
     clauses = [text for text, needs in facts.reads if _ok(env, needs)]
     read = f"{facts.lead} {'; '.join(clauses)}." if clauses else ""
     scope = not_read(facts.scope)
-    for level in (0, 1, 2):
+    invited = _invitations(env)
+    for level, advice in [(n, invited) for n in (0, 1, 2)] + [(n, "") for n in (0, 1, 2)]:
         state = status(env, facts, level=level)
         for parts in (
-            (read, scope, state, facts.after),
-            (None, scope, state, facts.after),
-            (None, scope, state, ""),
-            (None, "", state, ""),
+            (read, scope, state, advice, facts.after),
+            (None, scope, state, advice, facts.after),
+            (None, scope, state, advice, ""),
+            (None, "", state, advice, ""),
         ):
             if parts[0] is None:
                 room = COVERAGE_MAX - len(" ".join(p for p in parts[1:] if p)) - 1
@@ -359,6 +362,29 @@ def _compose(env: dict, facts: Facts) -> str:
             if len(line) <= COVERAGE_MAX:
                 return line
     return cut(status(env, facts, level=2), COVERAGE_MAX)
+
+
+def _invitations(env: dict) -> str:
+    """How an invitation shown as mail is answered. The 7b-2 eval (S736): told "I can't
+    make trivia", agents wrote a reply to a weekly series' invitation and never asked
+    which nights. Said only where one is shown, so other answers cost nothing more; never
+    for one the owner sent, or one whose sender failed a check."""
+    invited = [
+        i["meeting"]
+        for s in env["sections"]
+        if s["status"] == "ok"
+        for i in s["items"]
+        if isinstance(i.get("meeting"), dict)
+        and i["meeting"].get("what") == INVITATION
+        and not i["meeting"].get("yours")
+        and not has_blocking_warning(i)
+    ]
+    if not invited:
+        return ""
+    line = "Answer an invitation on the calendar, not by email."
+    if any(m.get("of") == SERIES for m in invited):
+        line += " One here is to a whole series: ask whether they mean one day or all."
+    return line
 
 
 def _bodies(env: dict, loaded: Collection[str]) -> str:

@@ -47,7 +47,13 @@ from outlook_mcp.intents.envelope import (
     warn,
     why,
 )
-from outlook_mcp.intents.flags import flag_due, flag_reasons, flagged_mail, reply_checks
+from outlook_mcp.intents.flags import (
+    F1_SHOWN_SELECT,
+    flag_due,
+    flag_reasons,
+    flagged_mail,
+    reply_checks,
+)
 from outlook_mcp.intents.people import (
     SentTable,
     is_meeting_type,
@@ -511,7 +517,9 @@ async def _mail_sections(
     now = lookup.now
 
     # G4, G5: flags due by the look-ahead, or overdue, and replies to the earliest due.
-    flags = await flagged_mail(lookup, fallback_folders=("inbox", "sentitems", "archive"))
+    flags = await flagged_mail(
+        lookup, fallback_folders=("inbox", "sentitems", "archive"), select=F1_SHOWN_SELECT
+    )
     due_flags = []
     for row in flags.rows:
         due = flag_due(row)
