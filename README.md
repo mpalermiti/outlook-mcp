@@ -244,6 +244,22 @@ More in [Intent tools](#intent-tools-early-preview--opt-in).
 
 ## What's new
 
+**1.39.0**
+
+**Check this first if your `allow_categories` has `calendar_write` but not `mail_send`:** the calendar tools now refuse the calls that make Outlook email other people, such as deleting a meeting you organize. To allow them, add `mail_send` to `allow_categories` and restart your MCP client; that also lets the assistant send mail. Nothing changes if you don't use `allow_categories`, or if yours has `mail_send`.
+
+With or without the intent tools:
+
+- **Answer without telling the organizer.** `outlook_rsvp` takes `send_response=False`.
+- **Rules can redirect mail.** `outlook_create_rule` takes `redirect_to`, and the original sender is kept (from [@benjamin-di](https://github.com/benjamin-di)).
+- **Invitations say what they are.** Mail that is a meeting invitation, an answer or a cancellation is marked, with whether it is for one meeting or a whole series.
+
+In the intent tools (still an opt-in preview):
+
+- `outlook_clear_time` moves an event to the free slot nearest its own time of day, so a lunch stays near noon.
+- When mail it shows is an invitation to a series, your assistant is told to ask whether you mean one day or all.
+- Long email addresses no longer stop an invitation or a send.
+
 **1.38.0** (intent tools, still an opt-in preview): your assistant can work with meetings other people are in. Ask, for example:
 
 - "Invite Sam and Dana to lunch on Thursday at noon."
@@ -270,8 +286,6 @@ Also new, with or without the intent tools: `outlook_read_message` returns a mes
 - **Rules that keep working, once you approve.** A tidy plan can now add an inbox rule or a Focused Inbox setting that keeps acting on new mail. Its summary starts "From now on, without asking: …", and `outlook_carry_out_far_reaching` carries it out.
 - **Undo takes the rule away.** `outlook_undo` deletes a rule a tidy made, if it's still as tidy made it, and still puts the messages back when you've already deleted the rule yourself.
 - In Claude Code, answer these approvals with "Yes", not "Yes, and don't ask again" ([why](https://github.com/mpalermiti/outlook-mcp/blob/main/SECURITY.md#security-design)).
-
-**1.36.2:** every plan's summary is at most 8 lines, so it fits Claude Code 2.1.346's approval prompt on an 80×24 terminal; a plan that can't fit is refused, never cut.
 
 Every earlier change is in the [CHANGELOG](https://github.com/mpalermiti/outlook-mcp/blob/main/CHANGELOG.md).
 
