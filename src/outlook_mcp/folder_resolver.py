@@ -16,7 +16,11 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Any
 
+from kiota_abstractions.api_error import APIError
+
+from outlook_mcp.config import Config
 from outlook_mcp.pagination import build_request_config
+from outlook_mcp.permissions import check_sends_mail, mail_send_withheld
 from outlook_mcp.validation import WELL_KNOWN_FOLDERS, sanitize_output, validate_graph_id
 
 # How many candidate paths an ambiguity error lists before it just counts.
@@ -169,6 +173,57 @@ async def resolve_folder_id(graph_client: Any, folder_ref: str) -> str:
         return validate_graph_id(trimmed)
 
     return await _lookup_display_name(graph_client, trimmed)
+
+
+async def _folder_id(graph_client: Any, folder: str) -> str | None:
+    """The id Graph itself gives a folder: one folder can be named by more than one."""
+    from msgraph.generated.users.item.mail_folders.item.mail_folder_item_request_builder import (
+        MailFolderItemRequestBuilder,
+    )
+
+    found = await graph_client.me.mail_folders.by_mail_folder_id(folder).get(
+        request_configuration=build_request_config(
+            MailFolderItemRequestBuilder.MailFolderItemRequestBuilderGetQueryParameters,
+            {"$select": ["id"]},
+        )
+    )
+    return getattr(found, "id", None)
+
+
+async def _may_be_outbox(graph_client: Any, folder: str) -> bool:
+    """Whether a resolved folder is Outbox, or can't be told from it."""
+    if folder in WELL_KNOWN_FOLDERS:
+        return folder == "outbox"
+    try:
+        outbox = await _folder_id(graph_client, "outbox")
+    except APIError as error:
+        if error.response_status_code == 404:
+            return False  # this mailbox has none
+        raise
+    target = await _folder_id(graph_client, folder)
+    return not outbox or not target or target == outbox
+
+
+async def resolve_target_folder(
+    graph_client: Any, folder_ref: str, config: Config, tool_name: str
+) -> str:
+    """``resolve_folder_id`` for a folder mail is put into: Outbox needs ``mail_send``.
+
+    A draft put in Outbox may be sent (whether Outlook.com does hasn't been measured), so
+    without this check ``mail_drafts`` and ``mail_triage`` could add up to a send. Tidy and
+    undo never put mail there. Only a policy that withholds ``mail_send`` pays for the two
+    reads that tell a folder's id from Outbox's, and only for a folder that isn't a
+    well-known one; if either read fails, that error is raised and nothing is moved.
+    """
+    folder = await resolve_folder_id(graph_client, folder_ref)
+    if mail_send_withheld(config) and await _may_be_outbox(graph_client, folder):
+        check_sends_mail(
+            config,
+            tool_name,
+            "put mail in Outbox, or in a folder that can't be told from it",
+            emails=None,
+        )
+    return folder
 
 
 def _looks_like_graph_id(value: str) -> bool:

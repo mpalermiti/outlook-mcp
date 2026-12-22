@@ -273,6 +273,80 @@ async def test_a_crowded_line_gives_up_other_words_before_the_advice(fake):
     assert len(env["coverage"]) <= COVERAGE_MAX
 
 
+def _capped(sections: int, invitation: dict | None, monkeypatch) -> tuple[dict, coverage.Facts]:
+    """An answer whose every section is capped, with a route to the rest of each."""
+    monkeypatch.setattr(
+        coverage, "not_read", lambda scope: "Not read: mail older than a year." if scope else ""
+    )
+    letter_item = {"kind": "message", "warnings": []}
+    env = {
+        "outcome": "answered",
+        "understood": {},
+        "partial": False,
+        "sections": [
+            {
+                "name": f"section_{n}",
+                "status": "ok",
+                "count": 12,
+                "items": [letter_item] * 4 + ([invitation] if invitation and n == 0 else []),
+                "capped": True,
+            }
+            for n in range(sections)
+        ],
+    }
+    facts = coverage.Facts(proven=True)
+    facts.lead, facts.after = "Read", "Open a body only where a preview can't answer."
+    facts.reads = [("your Inbox, Sent Items and flagged mail", ())]
+    facts.scope = ["older"]
+    return env, facts
+
+
+FROM_A_STRANGER = {
+    "kind": "message",
+    "meeting": {"what": "invitation", "of": "series"},
+    "warnings": [{"code": "first_time"}, {"code": "sender_unverified"}],
+}
+
+
+def _statuses(route_length: int):
+    """A status whose routes are given up level by level, as ``coverage.status`` does."""
+    routes = ["r" * route_length + ".", "h" * (route_length // 2) + ".", "Shown in part."]
+    return lambda env, facts, level=0: routes[level]
+
+
+@pytest.mark.parametrize("scope", [[], ["older"]], ids=["read-all", "not-all-read"])
+def test_an_invitation_never_costs_the_line_what_says_what_is_missing(monkeypatch, scope):
+    """The 1.39.0 security review: anyone can send an invitation, and near the cap the
+    advice about it pushed out where the rest of a cut list is. Whatever the length, the
+    line keeps the status and the Not read clause it has with no invitation shown."""
+    kept = advised = 0
+    for length in range(300, 640):
+        monkeypatch.setattr(coverage, "status", _statuses(length))
+        env, facts = _capped(3, None, monkeypatch)
+        facts.scope = scope
+        without = coverage._compose(env, facts)
+        env, facts = _capped(3, FROM_A_STRANGER, monkeypatch)
+        facts.scope = scope
+        shown = coverage._compose(env, facts)
+
+        assert len(shown) <= COVERAGE_MAX
+        for level in range(3):
+            said = _statuses(length)(None, None, level)
+            assert (said in shown) == (said in without), length
+        assert ("Not read:" in shown) == ("Not read:" in without), length
+        kept += 1
+        advised += ASK_WHICH in shown
+    assert 0 < advised < kept  # it is given where there is room, and gives way where not
+
+
+def test_the_advice_outlives_what_was_read_and_how_to_open_a_body(monkeypatch):
+    env, facts = _capped(3, FROM_A_STRANGER, monkeypatch)
+    monkeypatch.setattr(coverage, "status", lambda env, facts, level: "S" * 420)
+    line = coverage._compose(env, facts)
+    assert ASK_WHICH in line and "Not read:" in line and "S" * 420 in line
+    assert "Open a body" not in line
+
+
 def test_the_status_stays_when_even_the_advice_has_no_room(monkeypatch):
     invited = {"meeting": {"what": "invitation", "of": "series"}, "warnings": []}
     env = {"sections": [{"name": "messages", "status": "ok", "items": [invited]}]}

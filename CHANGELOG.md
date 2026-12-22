@@ -8,6 +8,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 **If your `allow_categories` has `calendar_write` but not `mail_send`,** the standard calendar tools now refuse some calls they used to make: the ones that make Outlook email other people. Until now, only text the agent wrote was held back.
 
+**If it has `mail_triage` or `mail_rules` but not `mail_send`,** mail can no longer be put in Outbox (**Security**, below).
+
 If you don't use `allow_categories`, or yours has `mail_send`, nothing is refused and no request is added.
 
 **Now refused without `mail_send`** (#279)
@@ -25,12 +27,18 @@ If you don't use `allow_categories`, or yours has `mail_send`, nothing is refuse
 
 **Checked live** on 2026-12-21, between two personal accounts: accepting, declining and answering tentative with `send_response=False` told the organizer nothing, and a guest invited to one day of a series held back changing, ending, deleting and attaching a file to it. What deleting someone else's meeting sends hasn't been measured, which is why it is refused.
 
+### Security
+From a security review of this release:
+- **Putting mail in Outbox needs `mail_send`.** `outlook_move_message`, `outlook_copy_message`, `outlook_batch_triage`, `outlook_create_rule` and `outlook_update_rule` refuse it without, however the folder is named. Moving a draft there may send it, so a policy meant for drafts only could have let one out. Whether Outlook.com does send it hasn't been measured. Every earlier version allowed the move. With `mail_send` withheld, a move, a copy or a rule into any folder but the standard ones now makes two more reads, to tell it from Outbox.
+- **Rules that send mail out say so.** `outlook_find(kind="rule")` marks a rule that forwards or redirects mail, or does something this version can't name, with `sends_mail_out`. It used to give only the name. `outlook_create_rule` returns the `forward_to` and `redirect_to` addresses Outlook stored.
+- **A change let through is held to the event that was checked.** With `mail_send` withheld, `outlook_update_event` is refused if the event changed after it was read, so someone added in between isn't emailed. Outlook doesn't offer this for a delete.
+
 ### Added
 - `outlook_create_rule` takes `redirect_to` (#291, #333, from @benjamin-di): matching mail goes on to those addresses with its original sender. Like `forward_to`, it needs `mail_send` under `allow_categories`. Not run against a live mailbox.
 - `outlook_rsvp` takes `send_response` (default `true`, as before). `false` records the answer without telling the organizer. It can't be combined with `message`, which only a response carries.
 
 ### Changed
-- Mail that is a meeting email says so. Messages from `outlook_find`, `outlook_brief`, `outlook_catch_up`, `outlook_read_message` and `outlook_read_messages` have `meeting`: an invitation, an answer or a cancellation, and whether it is of one meeting, a series or one day of one. When `outlook_find`, `outlook_brief` or `outlook_catch_up` shows an invitation someone sent you, it also says to answer it on the calendar and, for a series, to ask whether you mean one day or all. No request is added. Read live from a listing, a search and an opened message; the request that prompted it hasn't been rerun with an agent.
+- Mail that is a meeting email says so. Messages from `outlook_find`, `outlook_brief`, `outlook_catch_up`, `outlook_read_message` and `outlook_read_messages` have `meeting`: an invitation, an answer or a cancellation, and whether it is of one meeting, a series or one day of one. When `outlook_find`, `outlook_brief` or `outlook_catch_up` shows an invitation someone sent you, it also says to answer it on the calendar and, for a series, to ask whether you mean one day or all. That advice is left out when the line has no room for it, and for an invitation whose sender is known to have failed a check. No request is added. Read live from a listing, a search and an opened message; the request that prompted it hasn't been rerun with an agent.
 - `outlook_clear_time(how="move")` keeps each event near its own time of day: it goes to the free slot closest to it, on the earliest day when several are as close. It used to take the first free working hour, so a lunch could land at 8 AM. Not run against a live mailbox.
 - With `mail_send` withheld, `outlook_delete_event` reads the event before deleting it, and `outlook_update_event` before `remove_recurrence` or `attendees=[]`. Both, and `outlook_attach_to_event`, read a series nobody is on a second time, for guests on one of its days.
 
@@ -39,6 +47,7 @@ If you don't use `allow_categories`, or yours has `mail_send`, nothing is refuse
 
 **Known limits**
 - Still allowed with `calendar_write` alone, because Microsoft doesn't say whether Outlook emails anyone: changing only the `show_as` or `key` of an event with attendees, and removing a file from one.
+- Marking unread mail read, or deleting it, may send a read receipt if the sender asked for one and Outlook is set to always send them. The standard mail tools don't check for this, with or without `mail_send`. `outlook_tidy` and `outlook_undo` leave such mail alone.
 - Still not measured: whether the organizer hears a "tentative" you give for a day that Outlook had already turned tentative. See 1.38.0.
 
 ## [1.38.0] — 2026-12-21

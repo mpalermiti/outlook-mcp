@@ -646,6 +646,11 @@ async def refuse_someone_elses_calendar(
         check_sends_mail(config, tool_name, SOMEONE_ELSES_CALENDAR, emails=False)
 
 
+def _etag(event: Any) -> str | None:
+    """The version Graph gave with an event, which ``If-Match`` holds a patch to."""
+    return (getattr(event, "additional_data", None) or {}).get("@odata.etag")
+
+
 def _is_series_master(event: Any) -> bool:
     """Whether Graph considers this event the master of a recurring series.
 
@@ -1583,10 +1588,17 @@ async def update_event(
         given is not None
         for given in (subject, body, location, is_online, start, end, recurrence, attendees)
     )
+    # Set when the patch rests on what a read said: nobody is on the event (here), or a
+    # series master's shape (the occurrence check below).
+    if_match: str | None = None
     if mail_send_withheld(config) and reaches_attendees:
         people = await people_emailed(
             await current_event(), graph_client.me.events.by_event_id(event_id)
         )
+        # Someone added from another device between that read and the patch would be
+        # emailed, so Graph is asked to refuse the patch if the event has changed (412).
+        # A delete can't be held to it: Graph ignores a stale one there (P-B6).
+        if_match = _etag(await current_event())
         if people != []:
             check_sends_mail(
                 config,
@@ -1612,9 +1624,6 @@ async def update_event(
 
     start_zone: str | None = None
     end_zone: str | None = None
-    # Set only when the patch reshapes a series master; see the occurrence check
-    # below for why that patch gets pinned.
-    if_match: str | None = None
     all_day = False
     if start is not None or end is not None:
         existing_event = await current_event()
@@ -1692,9 +1701,7 @@ async def update_event(
         # `412 ErrorIrresolvableConflict`, which `_HINT_TABLE` answers. On the
         # SDK's own request builder, so this owes no raw-HTTP path. A missing key
         # degrades to the last-writer-wins every other write has (#87).
-        if_match = (getattr(await current_event(), "additional_data", None) or {}).get(
-            "@odata.etag"
-        )
+        if_match = _etag(await current_event())
 
     def _anchored(zone: str | None, which: str) -> str:
         if zone is None:
@@ -1886,7 +1893,9 @@ async def delete_event(
     series included (``people_emailed``). What deleting someone
     else's meeting tells its organizer isn't documented and hasn't been
     measured, so that is refused too, naming ``_DECLINE_UNTOLD``. So is an event
-    whose attendees or organizer Graph's reply leaves out.
+    whose attendees or organizer Graph's reply leaves out. The delete rests on that read
+    alone: Graph ignores a stale ``If-Match`` on an event's DELETE (P-B6, live), so a
+    guest added from another device in the moment between is sent a cancellation.
     """
     check_permission(config, CATEGORY_CALENDAR_WRITE, "outlook_delete_event")
     event_id = validate_graph_id(event_id)

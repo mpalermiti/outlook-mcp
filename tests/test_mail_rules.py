@@ -67,9 +67,18 @@ def _wire_rules(mock_client):
     """Return the ``message_rules`` collection builder for a mock client.
 
     ``post`` is wired here because ``create_rule`` sends through
-    ``throttle.call_without_replay``, which always awaits the call.
+    ``throttle.call_without_replay``, which always awaits the call. Each folder answers a
+    read with an id of its own, which is how a rule's target is told from Outbox.
     """
-    collection = mock_client.me.mail_folders.by_mail_folder_id.return_value.message_rules
+    by_id = mock_client.me.mail_folders.by_mail_folder_id
+    folder = by_id.return_value
+
+    def _folder(ref):
+        folder.get = AsyncMock(return_value=MagicMock(id=f"id-of-{ref}"))
+        return folder
+
+    by_id.side_effect = _folder
+    collection = folder.message_rules
     collection.post = AsyncMock(return_value=_make_rule(rule_id="created-1"))
     collection.get = AsyncMock(return_value=MagicMock(value=[]))
     return collection
@@ -483,6 +492,39 @@ class TestForwardingRuleNeedsMailSend:
         )
 
         assert result["status"] == "created"
+
+    @pytest.mark.parametrize("field", ["forward_to", "redirect_to"])
+    @pytest.mark.parametrize("reply", ["as asked", "changed by Graph", "without actions"])
+    async def test_the_result_names_who_gets_the_mail(self, field, reply):
+        """A result of "created" alone hides the one thing that matters about such a rule
+        (the 1.39.0 security review). What Graph stored is what is said."""
+        asked, stored = "elsewhere@example.com", "other@example.com"
+        actions = {
+            "as asked": _make_actions(**{field: [_recipient(asked)]}),
+            "changed by Graph": _make_actions(**{field: [_recipient(stored)]}),
+            "without actions": None,
+        }[reply]
+        client = MagicMock()
+        collection = _wire_listing(_wire_rules(client), [1])
+        collection.post = AsyncMock(return_value=_make_rule(rule_id="new", actions=actions))
+
+        result = await create_rule(
+            client, "Out", config=_CFG, from_addresses=["a@b.com"], **{field: [asked]}
+        )
+
+        assert result[field] == [stored if reply == "changed by Graph" else asked]
+        assert ({"forward_to", "redirect_to"} - {field}).isdisjoint(result)
+
+    async def test_a_rule_that_sends_nothing_out_names_nobody(self):
+        client = MagicMock()
+        collection = _wire_listing(_wire_rules(client), [1])
+        collection.post = AsyncMock(return_value=_make_rule(rule_id="new"))
+
+        result = await create_rule(
+            client, "File", config=_CFG, from_addresses=["a@b.com"], move_to_folder="archive"
+        )
+
+        assert {"forward_to", "redirect_to"}.isdisjoint(result)
 
     async def test_redirect_invalid_email_refused(self):
         client = MagicMock()

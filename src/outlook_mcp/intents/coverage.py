@@ -337,8 +337,12 @@ def settle_partial(env: dict, facts: Facts) -> None:
 
 def _compose(env: dict, facts: Facts) -> str:
     """The line. When it runs long it gives up, in order: the Read clause, the closing
-    clause, the Not read clause, the routes of capped sections, and how to answer an
-    invitation. The status stays.
+    clause, how to answer an invitation, the Not read clause, and the routes of capped
+    sections. The status stays.
+
+    Anyone can send an invitation, so the advice about one never costs the line what says
+    something is missing or where the rest is (security review of 1.39.0): with one shown,
+    the line has the status and the Not read clause it would have had without.
 
     It also settles ``partial`` (``settle_partial``), so the field and the line are
     written from the same facts in one place."""
@@ -347,13 +351,19 @@ def _compose(env: dict, facts: Facts) -> str:
     read = f"{facts.lead} {'; '.join(clauses)}." if clauses else ""
     scope = not_read(facts.scope)
     invited = _invitations(env)
-    for level, advice in [(n, invited) for n in (0, 1, 2)] + [(n, "") for n in (0, 1, 2)]:
+    for level in (0, 1, 2):
         state = status(env, facts, level=level)
+        advised = [
+            (read, scope, state, invited, facts.after),
+            (None, scope, state, invited, facts.after),
+            (None, scope, state, invited, ""),
+        ]
         for parts in (
-            (read, scope, state, advice, facts.after),
-            (None, scope, state, advice, facts.after),
-            (None, scope, state, advice, ""),
-            (None, "", state, advice, ""),
+            *(advised if invited else ()),
+            (read, scope, state, "", facts.after),
+            (None, scope, state, "", facts.after),
+            (None, scope, state, "", ""),
+            (None, "", state, "", ""),
         ):
             if parts[0] is None:
                 room = COVERAGE_MAX - len(" ".join(p for p in parts[1:] if p)) - 1
@@ -368,7 +378,9 @@ def _invitations(env: dict) -> str:
     """How an invitation shown as mail is answered. The 7b-2 eval (S736): told "I can't
     make trivia", agents wrote a reply to a weekly series' invitation and never asked
     which nights. Said only where one is shown, so other answers cost nothing more; never
-    for one the owner sent, or one whose sender failed a check."""
+    for one the owner sent, or one whose sender is known to have failed a check. A sender
+    nobody checked (catch_up's flagged mail, a row past the header reads) still brings it:
+    all it can do is send the agent to the calendar and to the user."""
     invited = [
         i["meeting"]
         for s in env["sections"]
@@ -811,12 +823,14 @@ def _find_listing(env: dict, loaded: Collection[str], facts: Facts) -> str:
     raise_limit = f"raise limit, up to {LIST_MAX}"
     if u.get("kind") == "rule":
         facts.reads.append(("every Inbox rule", ("matches",)))
-        # A rule item is its name, state and place: not what the rule does (review N4).
+        # A rule item is its name, state and place, and whether it sends mail out: not what
+        # else the rule does (review N4).
         does = _tool(loaded, LIST_RULES, f" ({LIST_RULES} shows what each does)") or ""
         facts.whole = (
             "Complete: there are no Inbox rules."
             if _none(env)
-            else f"Complete: every Inbox rule is listed, by name only{does}."
+            else "Complete: every Inbox rule is listed, by name, with sends_mail_out on any "
+            f"that forwards or redirects mail{does}."
         )
         more = _tool(loaded, LIST_RULES, f"{LIST_RULES} lists them all") or NO_ROUTE
     else:

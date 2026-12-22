@@ -921,16 +921,58 @@ async def test_no_words_lists_every_rule_in_rule_order(fake):
     assert env["understood"]["listed"] == "in rule order"
     # A rule item is its name, state and place: the line says so (review N4).
     assert env["coverage"] == (
-        "Listed every Inbox rule. Complete: every Inbox rule is listed, by name only."
+        "Listed every Inbox rule. Complete: every Inbox rule is listed, by name, with "
+        "sends_mail_out on any that forwards or redirects mail."
     )
     fake.routes.clear()
     env = await run(fake, box, kind="rule", words=None, tools=ALL_TOOLS | {"outlook_list_rules"})
-    assert env["coverage"].endswith("by name only (outlook_list_rules shows what each does).")
+    assert env["coverage"].endswith("mail (outlook_list_rules shows what each does).")
     fake.routes.clear()
     box.rules = []
     env = await run(fake, box, kind="rule", words=None)
     assert env["outcome"] == "answered" and ids_of(env) == []
     assert env["coverage"] == "Listed every Inbox rule. Complete: there are no Inbox rules."
+
+
+SENDS_OUT = {
+    "forwards": ({"forwardTo": [{"emailAddress": {"address": "a@example.net"}}]}, True),
+    "redirects": ({"redirectTo": [{"emailAddress": {"address": "a@example.net"}}]}, True),
+    "forwards as a file": (
+        {"forwardAsAttachmentTo": [{"emailAddress": {"address": "a@example.net"}}]},
+        True,
+    ),
+    "does something this version can't name": ({"sendsToChat": "x"}, True),
+    "files": ({"moveToFolder": "receipts-id", "forwardTo": [], "redirectTo": None}, False),
+    "does nothing": ({}, False),
+}
+
+
+@pytest.mark.parametrize("words", [None, "budget"], ids=["listed", "by name"])
+@pytest.mark.parametrize(("actions", "sends"), SENDS_OUT.values(), ids=SENDS_OUT)
+async def test_a_rule_that_sends_mail_out_says_so(fake, actions, sends, words):
+    """The 1.39.0 security review: by its name alone, a rule that redirects your mail to
+    someone looks like any other. Where it sends it is another person's text: not shown."""
+    box = mailbox()
+    box.rules = [
+        {
+            "id": "rule-a",
+            "displayName": "Budget",
+            "isEnabled": True,
+            "sequence": 1,
+            "actions": {"@odata.type": "x", "stopProcessingRules": False, **actions},
+        }
+    ]
+    env = await run(fake, box, kind="rule", words=words)
+    (item,) = env["sections"][0]["items"]
+    assert item.get("sends_mail_out") is (True if sends else None)
+    assert "example.net" not in json.dumps(env)
+
+
+async def test_a_rule_whose_actions_cannot_be_read_counts_as_sending(fake):
+    box = mailbox()
+    box.rules = [{"id": "rule-a", "displayName": "Budget", "isEnabled": True, "actions": "?"}]
+    env = await run(fake, box, kind="rule", words=None)
+    assert env["sections"][0]["items"][0]["sends_mail_out"] is True
 
 
 async def test_a_rule_listing_without_a_limit_lists_every_rule(fake):

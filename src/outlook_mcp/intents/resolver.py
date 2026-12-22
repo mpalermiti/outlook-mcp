@@ -2073,6 +2073,9 @@ async def _rules(lookup: Lookup, words: str | None) -> _Found:
             "warnings": [],
             "others_wrote": others_wrote(title=row.get("displayName")),
         }
+        if inbox_rules.sends_mail_out(row):
+            # Not to whom: that is `outlook_list_rules`' to show.
+            item["sends_mail_out"] = True
         order = (math.inf if sequence is None else sequence,) if words is None else (-score,)
         ranked.append(Candidate(item=item, known=True, sort_key=(*order, row["id"])))
     if words is None:
