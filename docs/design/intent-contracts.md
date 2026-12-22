@@ -184,7 +184,7 @@ Item fields by kind. All of them also carry `why`, `warnings` and `others_wrote`
 
 | kind | Structured fields |
 | --- | --- |
-| message | `id`, `conversation_id`, `received` utc, `folder` path, `from` {`address`, `known`: bool, `sender_auth`: SenderAuth}, `to_me`: "to" \| "cc" \| "bcc" \| "none", `has_attachments`, `is_read`, `flag` {`status`, `start`, `due`} \| null, `meeting` {`what`: "invitation" \| "cancellation" \| "accepted" \| "tentative" \| "declined", `of`: "one_meeting" \| "series" \| "one_day_of_series", `yours`: true} \| null (1.38.1, below) |
+| message | `id`, `conversation_id`, `received` utc, `folder` path, `from` {`address`, `known`: bool, `sender_auth`: SenderAuth}, `to_me`: "to" \| "cc" \| "bcc" \| "none", `has_attachments`, `is_read`, `flag` {`status`, `start`, `due`} \| null, `meeting` {`what`: "invitation" \| "cancellation" \| "accepted" \| "tentative" \| "declined", `of`: "one_meeting" \| "series" \| "one_day_of_series", `yours`: true} \| null (1.39.0, below) |
 | thread | `conversation_id`, `last_message_id`, `last_from` {address, known}, `last_at` utc, `message_count` int \| null, `waits_on`: "me" \| "them", `waiting_since` utc |
 | event | `id`, `series_master_id` \| null, `start`/`end` {`utc`, `local`, `zone`}, `all_day`, `calendar` id, `is_organizer`, `organizer` {address, known}, `response`: none \| notResponded \| accepted \| tentativelyAccepted \| declined \| organizer, `show_as`, `is_cancelled`, `attendee_count` |
 | task | `id`, `list_id`, `due` date \| null, `status`, `importance`, `linked_message_id` \| null |
@@ -1636,7 +1636,7 @@ The refusal points to compose, never to a classic send, which has no summary che
 | The zone of that time | a send time is set | "Times in America/Los_Angeles" |
 | A sender other than the account | `from` names another address (an alias) | "From: alias@example.com" |
 | The subject | always | "Subject: «Re: Q3 budget»" |
-| Every recipient, by address | `to` always; `cc`, `bcc` when not empty | "To: sam@example.com, kim@example.org (first time)", continued "Also to: …"; "Cc: …"/"Also cc: …"; "Bcc: …"/"Also bcc: …". One too long for a line with its opening and mark (1.38.1): "To (first time):", then "Address: …" |
+| Every recipient, by address | `to` always; `cc`, `bcc` when not empty | "To: sam@example.com, kim@example.org (first time)", continued "Also to: …"; "Cc: …"/"Also cc: …"; "Bcc: …"/"Also bcc: …". One too long for a line with its opening and mark (1.39.0): "To (first time):", then "Address: …" |
 | Each lookalike, and what it looks like | a recipient marked "(lookalike)" | "Lookalike: sam.jonse@example.com", then "It looks like sam.jones@example.com, which you write to" |
 | Where replies go | `replyTo` is not empty | "Replies go to: …", continued "Also replies to: …" |
 | The files | always | "No files"; "File (120 KB): «invoice.pdf»"; "Files: 3 (1.2 MB); first «invoice.pdf»". Then "Also 2 inline images and 1 cloud link" when there are any, and "And «budget.xlsx»" when a line is left |
@@ -1734,7 +1734,7 @@ The refusal points to compose, never to a classic send, which has no summary che
 ### 9.5 D5, and the classic tools
 
 - **Intent plans** need `mail_send` whenever Exchange will email anyone. When `mail_send` is withheld, they offer the `send_response: false` path (5.4).
-- **The classic tools were not changed with step 7b.** They were aligned afterwards, in 1.38.1 (#279, drafted in Appendix A). With `mail_send` withheld:
+- **The classic tools were not changed with step 7b.** They were aligned afterwards, in 1.39.0 (#279, drafted in Appendix A). With `mail_send` withheld:
   - `delete_event` reads the event and refuses a meeting you organize that has attendees, on the series or on one edited day. It also refuses one someone else organizes: Microsoft's docs don't say whether deleting that tells its organizer, and it hasn't been measured. The refusal names the untold decline (§12.9).
   - `rsvp` takes `send_response`, and refuses unless it is false. A message with it false is invalid input, as a note is here.
   - `update_event` refuses a change of time or recurrence, or removing everyone, on an event with attendees, as it already refused rewording one.
@@ -2075,7 +2075,7 @@ Every page uses the same conventions:
 - `outcome`: `exact`, `single`, `candidates` or `nothing_found`; a listing `answered` (below).
 - One section, `matches`, of Candidates (2.4).
 - `understood`: kind, words, the resolved filters, and the queries sent.
-- As built (1.38.1, the 7b-2 eval's S736): a message item says when it is a meeting email, in `meeting`. Told "I can't make trivia. Let Jordan know", agents wrote a reply about one evening: nothing in `find` or `outlook_read_message` said the message was an invitation to a weekly series.
+- As built (1.39.0, the 7b-2 eval's S736): a message item says when it is a meeting email, in `meeting`. Told "I can't make trivia. Let Jordan know", agents wrote a reply about one evening: nothing in `find` or `outlook_read_message` said the message was an invitation to a weekly series.
   - It comes from Graph's types only, never the subject, which the sender chooses: the `eventMessage` cast's `meetingMessageType` and `type`, which `MESSAGE_SELECT` now asks for. No request is added. `of` is left out when Graph didn't say, or the read didn't ask. `yours` is there only when the owner sent it: Outlook types the organizer's copy in Sent Items as a request too (P-SI1), and it is theirs to change or cancel, not to answer.
   - Where an invitation is shown, `coverage` adds "Answer an invitation on the calendar, not by email.", and for a series "One here is to a whole series: ask whether they mean one day or all." The instructions have no room for a rule (§10.9), and here it costs nothing when there is no invitation. It is left out for an invitation that is `yours` and for one with a blocking warning. A line that runs long gives up its other clauses before this one, all but the status.
   - `outlook_read_message` and `outlook_read_messages` return the same `meeting`, only on a meeting email. `outlook_brief`'s messages carry it too, and `outlook_catch_up`'s flagged mail, whose F1 alone asks for it (`F1_SHOWN_SELECT`); open_loops shares F1 without it, since it shows no meeting mail and its fallbacks have no request to spare. Threads and files carry none.
@@ -3025,7 +3025,7 @@ Declining never cancels a meeting the user organizes: that is a heavier act, and
 `yours`, `not_yours` and `no_free_slot` join `shapes.SKIPPED_REASONS` in step 4. `all_day`, `stranger_invite` and `already_so` are there already: every warning code is a skip reason.
 
 **Moving** (§15.2 C8; revised after the review of #309, S4). Each event the user organizes goes to a free slot of its own length in `move_to`, on the primary calendar, in start order, and **only within working hours** (**decided in step 0**):
-- **Which slot** (1.38.1; it was the earliest). The one whose start is nearest the event's own time of day, by the clock of the zone the plan is told in, also when the mailbox's working hours are kept in another; the earliest day when several are as near. In the 7b-2 eval the earliest slot put a lunch at 8 in the morning. A start it had is kept to the minute; any other is on a multiple of five minutes.
+- **Which slot** (1.39.0; it was the earliest). The one whose start is nearest the event's own time of day, by the clock of the zone the plan is told in, also when the mailbox's working hours are kept in another; the earliest day when several are as near. In the 7b-2 eval the earliest slot put a lunch at 8 in the morning. A start it had is kept to the minute; any other is on a multiple of five minutes.
 - **Working hours** are read once, `GET /me/mailboxSettings/workingHours` (the server asks for `MailboxSettings.Read` at sign-in). That gives their days, start and end, and their own time zone.
 - **If that read fails, or gives no days,** the default is Monday to Friday, 09:00 to 17:00, in the configured zone. `understood.working_hours` says which was used.
 - **A slot lies wholly inside one working day's hours.** So no meeting is moved to midnight, or to a day the person doesn't work, whatever `move_to` spans: an agent that turns "next week" into Monday 00:00 to Friday 23:59 still lands on working time. A `move_to` that holds no working time moves nothing (`no_free_slot`).
@@ -3270,7 +3270,7 @@ To carry out, 2 × events + 2, plus 2 for a move's view (§12.8; as built 7 × e
 
   - An invitee known to the person shares a line with others; one marked "(first time)" takes most of a line to itself, and a lookalike takes two lines more. So the simplest invitation (effect, time) names six first-time people, and the longest create still names one once the place, the note and `show_as` are left out.
   - **A plan that needs a ninth line is refused when planning,** before anything is stored, and the refusal says what to do. A create (`INVITE_FEWER`): "Invite fewer people here, or add them in Outlook, or leave out the place, the note or show_as." An update that adds people (`CHANGE_THEN_INVITE`): "Make the change and add the people as two plans. If the people alone are too many, invite fewer at once, or add them in Outlook." An update that adds nobody but reaches someone (`CHANGE_LESS`): "Change fewer things at once: leave out the place, the note or show_as, or change the title and the time in two plans" (on someone else's calendar the title and the time alone can need nine). A plan that reaches no one keeps 7a's `TOO_LONG`.
-  - An address too wide for a line with its opening and its mark goes on the next line (1.38.1): "Invites (first time):", then "Address: …", which holds 53 characters. The label keeps the rule that a line starts with a Latin letter. One wider still is refused (`CANT_NAME`), never cut: "Invite them in Outlook." `outlook_send` and `outlook_change_meeting` show theirs the same way (`draft_summary.packed`).
+  - An address too wide for a line with its opening and its mark goes on the next line (1.39.0): "Invites (first time):", then "Address: …", which holds 53 characters. The label keeps the rule that a line starts with a Latin letter. One wider still is refused (`CANT_NAME`), never cut: "Invite them in Outlook." `outlook_send` and `outlook_change_meeting` show theirs the same way (`draft_summary.packed`).
 - **Carry-out:**
   - A create with people is one POST with `attendees`, the marker and `transactionId`, through the counted `IntentGraph.write` (only a 429 is sent again), since it sends the invitations. A rerun looks for the marker first (P-MK1).
   - An update is one PATCH with `If-Match`, with the attendee list recomputed live ∪ added.
@@ -3458,7 +3458,7 @@ About 47 sends in all (step 2's check rose from 4 to 10, with its positive contr
 | C5 | catch_up example `+24h` | A look-back is `24h`; a future-only window is refused | §3, §12.2 |
 | C6 | Plan tools "work under read-only" and "say so and stop" | `blocked`, not stored, with `says[0]` saying so | §5.8 |
 | C7 | "a single match you've written to" | Sent letters only: not meeting responses, not contacts, not your own addresses | §2.2 |
-| C8 | clear_time "move" | The free slot in a target window nearest the event's own time of day (1.38.1; it was the earliest), on your own calendar | §5.4 |
+| C8 | clear_time "move" | The free slot in a target window nearest the event's own time of day (1.39.0; it was the earliest), on your own calendar | §5.4 |
 | C9 | catch_up cursor with To Do | No To Do in the cursor | §7.1 |
 | C10 | Prompts name classic tools | A prompt is offered only when its tools are loaded | §10.10 |
 | C11 | One `carry_out` for every outward action | `send`; `carry_out` (one-time, own mailbox); `carry_out_far_reaching` (reaches people or keeps acting). Each takes a `summary`, and the carry-out tools take a `plan_id` | §5.2 |
@@ -3474,7 +3474,7 @@ About 47 sends in all (step 2's check rose from 4 to 10, with its positive contr
 | Gate step 6 on four clients | Claude Code gates; Claude Desktop, Cursor and OpenClaw are spot-checks when available (Desktop gated too until 2026-11-26) | the design has to be safe whatever a client's approval card shows, so the summary rules (§9.2) are the safeguard; one client's prompt proves they work |
 | Detect a "new install" and write config.json at setup | Not taken | The README template defines a new install. Only the explicit `outlook-mcp toolsets` command writes config.json, and an existing install without config.json must not be switched |
 | config.json's `toolsets` overrides the environment | Not taken: the environment wins | a per-client environment selection is the narrower, more specific instruction |
-| Align the classic calendar tools' `mail_send` checks in the same release | Deferred to a follow-up issue (Appendix A); done in 1.38.1 (#279) | it changes behaviour for existing operators |
+| Align the classic calendar tools' `mail_send` checks in the same release | Deferred to a follow-up issue (Appendix A); done in 1.39.0 (#279) | it changes behaviour for existing operators |
 | Move mail with no pre-read | Not taken: one membership listing per plan | a blind move would undo mail the person refiled by hand (5.11) |
 | Chunk one approval over several runs | Not taken: plans are capped | one plan, one approval, one run (5.9) |
 | Hold the sent table in memory between calls | Open (D6) | decided by P-LAT1's timing |
@@ -3580,7 +3580,7 @@ This lands in the same commit as the first tool that uses the plan store. It rep
 
 ## Appendix A. Draft follow-up issue: classic calendar tools and `mail_send`
 
-Filed as #279 and done in 1.38.1; §9.5 says what was built. The draft below is kept as written. It was not part of step 7b: its plan leaves this alignment out (§12.13).
+Filed as #279 and done in 1.39.0; §9.5 says what was built. The draft below is kept as written. It was not part of step 7b: its plan leaves this alignment out (§12.13).
 
 **Title:** `mail_send` doesn't gate everything Exchange emails from the classic calendar tools
 

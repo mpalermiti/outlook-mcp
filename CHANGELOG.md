@@ -4,7 +4,7 @@ All notable changes to outlook-graph-mcp are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.39.0] — 2026-12-21
 
 **If your `allow_categories` has `calendar_write` but not `mail_send`,** the standard calendar tools now refuse some calls they used to make: the ones that make Outlook email other people. Until now, only text the agent wrote was held back.
 
@@ -30,15 +30,16 @@ If you don't use `allow_categories`, or yours has `mail_send`, nothing is refuse
 - `outlook_rsvp` takes `send_response` (default `true`, as before). `false` records the answer without telling the organizer. It can't be combined with `message`, which only a response carries.
 
 ### Changed
-- Mail that is a meeting email says so. Messages from `outlook_find`, `outlook_brief`, `outlook_catch_up`, `outlook_read_message` and `outlook_read_messages` have `meeting`: an invitation, an answer or a cancellation, and whether it is of one meeting, a series or one day of one. When `outlook_find`, `outlook_brief` or `outlook_catch_up` shows an invitation someone sent you, it also says to answer it on the calendar and, for a series, to ask whether you mean one day or all. No request is added.
-- `outlook_clear_time(how="move")` keeps each event near its own time of day: it goes to the free slot closest to it, on the earliest day when several are as close. It used to take the first free working hour, so a lunch could land at 8 AM.
+- Mail that is a meeting email says so. Messages from `outlook_find`, `outlook_brief`, `outlook_catch_up`, `outlook_read_message` and `outlook_read_messages` have `meeting`: an invitation, an answer or a cancellation, and whether it is of one meeting, a series or one day of one. When `outlook_find`, `outlook_brief` or `outlook_catch_up` shows an invitation someone sent you, it also says to answer it on the calendar and, for a series, to ask whether you mean one day or all. No request is added. Read live from a listing, a search and an opened message; the request that prompted it hasn't been rerun with an agent.
+- `outlook_clear_time(how="move")` keeps each event near its own time of day: it goes to the free slot closest to it, on the earliest day when several are as close. It used to take the first free working hour, so a lunch could land at 8 AM. Not run against a live mailbox.
 - With `mail_send` withheld, `outlook_delete_event` reads the event before deleting it, and `outlook_update_event` before `remove_recurrence` or `attendees=[]`. Both, and `outlook_attach_to_event`, read a series nobody is on a second time, for guests on one of its days.
 
 ### Fixed
-- `outlook_schedule`, `outlook_change_meeting` and `outlook_send` no longer refuse someone you haven't written to because their address is long (past about 40 characters). The approval shows it whole on a line of its own, up to 53 characters.
+- `outlook_schedule`, `outlook_change_meeting` and `outlook_send` no longer refuse someone you haven't written to because their address is long (past about 40 characters). The approval shows it whole on a line of its own, up to 53 characters. Not run against a live mailbox.
 
 **Known limits**
 - Still allowed with `calendar_write` alone, because Microsoft doesn't say whether Outlook emails anyone: changing only the `show_as` or `key` of an event with attendees, and removing a file from one.
+- Still not measured: whether the organizer hears a "tentative" you give for a day that Outlook had already turned tentative. See 1.38.0.
 
 ## [1.38.0] — 2026-12-21
 
