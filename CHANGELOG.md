@@ -4,7 +4,7 @@ All notable changes to outlook-graph-mcp are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.39.0] — 2026-12-21
+## [1.39.0] — 2026-12-22
 
 **If your `allow_categories` has `calendar_write` but not `mail_send`,** the standard calendar tools now refuse some calls they used to make: the ones that make Outlook email other people. Until now, only text the agent wrote was held back.
 
