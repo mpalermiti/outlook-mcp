@@ -31,7 +31,7 @@ If you don't use `allow_categories`, or yours has `mail_send`, nothing is refuse
 From a security review of this release:
 - **Putting mail in Outbox needs `mail_send`.** `outlook_move_message`, `outlook_copy_message`, `outlook_batch_triage`, `outlook_create_rule` and `outlook_update_rule` refuse it without, however the folder is named. Moving a draft there may send it, so a policy meant for drafts only could have let one out. Whether Outlook.com does send it hasn't been measured. Every earlier version allowed the move. With `mail_send` withheld, a move, a copy or a rule into any folder but the standard ones now makes two more reads, to tell it from Outbox.
 - **Rules that send mail out say so.** `outlook_find(kind="rule")` marks a rule that forwards or redirects mail, or does something this version can't name, with `sends_mail_out`. It used to give only the name. `outlook_create_rule` returns the `forward_to` and `redirect_to` addresses Outlook stored.
-- **A change let through is held to the event that was checked.** With `mail_send` withheld, `outlook_update_event` is refused if the event changed after it was read, so someone added in between isn't emailed. Outlook doesn't offer this for a delete.
+- **A change let through is held to the event that was checked.** With `mail_send` withheld, `outlook_update_event` is refused if the event changed after it was read, so someone added in between isn't emailed. Outlook doesn't offer this for a delete, and attaching a file isn't held to it.
 
 ### Added
 - `outlook_create_rule` takes `redirect_to` (#291, #333, from @benjamin-di): matching mail goes on to those addresses with its original sender. Like `forward_to`, it needs `mail_send` under `allow_categories`. Not run against a live mailbox.
