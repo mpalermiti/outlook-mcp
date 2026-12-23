@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote, unquote, urlsplit
 
 from outlook_mcp.config import Config
 from outlook_mcp.errors import (
@@ -64,12 +65,48 @@ def _addresses(recipients: Any) -> list[str]:
     return [sanitize_output(address) for address in addresses if address]
 
 
+# Hosts whose legacy `/owa/?ItemID=...` draft webLink is rewritten to a compose deeplink (#292).
+_DRAFT_LINK_HOSTS = {
+    "outlook.live.com": "outlook.live.com",
+    "outlook.office.com": "outlook.office.com",
+    "outlook.office365.com": "outlook.office.com",
+}
+
+
+def _normalize_draft_web_link(web_link: str) -> str:
+    """Rewrite legacy ``/owa/?ItemID=...`` draft links to ``/mail/deeplink/compose/<ItemID>``.
+
+    Graph returns ``/owa/?ItemID=...&viewmodel=ReadMessageItem`` for drafts, which opens
+    read-only on Outlook.com and fails in New Outlook (#292). Any other link is returned
+    unchanged.
+    """
+    try:
+        parsed = urlsplit(web_link)
+    except ValueError:
+        return web_link
+    if parsed.scheme.lower() != "https":
+        return web_link
+    target_host = _DRAFT_LINK_HOSTS.get(parsed.netloc.lower())
+    if target_host is None or parsed.path.lower() not in ("/owa", "/owa/"):
+        return web_link
+    item_ids: list[str] = []
+    for part in parsed.query.split("&"):
+        key, sep, value = part.partition("=")
+        if sep and unquote(key) == "ItemID":
+            item_ids.append(unquote(value))
+    if len(item_ids) != 1 or not item_ids[0]:
+        return web_link
+    return f"https://{target_host}/mail/deeplink/compose/{quote(item_ids[0], safe='')}"
+
+
 def _draft_result(message: Any) -> dict:
     """The draft as stored: its subject, full recipient lists and Outlook on the web link.
 
     A reply's subject is built from the original's, which its sender wrote, so it is
-    scrubbed as the read tools scrub a subject. ``web_link`` is Graph's, as given.
-    Either is ``None`` when Graph's answer does not carry it (#268).
+    scrubbed as the read tools scrub a subject. Legacy ``/owa/?ItemID=...`` ``web_link``
+    values are rewritten to ``/mail/deeplink/compose/<ItemID>`` so drafts open ready to
+    edit (#292); any other link is kept as Graph returned it. Either is ``None`` when
+    Graph's answer does not carry it (#268).
     """
     subject = getattr(message, "subject", None)
     web_link = getattr(message, "web_link", None)
@@ -79,7 +116,7 @@ def _draft_result(message: Any) -> dict:
         "cc": _addresses(getattr(message, "cc_recipients", None)),
         "bcc": _addresses(getattr(message, "bcc_recipients", None)),
         "reply_to": _addresses(getattr(message, "reply_to", None)),
-        "web_link": web_link if isinstance(web_link, str) else None,
+        "web_link": _normalize_draft_web_link(web_link) if isinstance(web_link, str) else None,
     }
 
 
