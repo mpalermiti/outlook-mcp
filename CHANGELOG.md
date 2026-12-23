@@ -4,6 +4,11 @@ All notable changes to outlook-graph-mcp are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.39.1] — 2026-12-29
+
+### Fixed
+- `web_link` from `outlook_create_draft` and `outlook_update_draft` opens the draft ready to edit (#292, #339, from @benjamin-di). It was the link Graph gives, which opens a draft read-only on Outlook.com and failed in new Outlook on a work account. An `/owa/?ItemID=…` link on Outlook's own addresses is now rewritten to `/mail/deeplink/compose/…`; any other link is returned as Graph gave it. The new link was opened in a browser on a personal account, and in new Outlook on a work account. A personal account in new Outlook hasn't been tried.
+
 ## [1.39.0] — 2026-12-22
 
 **If your `allow_categories` has `calendar_write` but not `mail_send`,** the standard calendar tools now refuse some calls they used to make: the ones that make Outlook email other people. Until now, only text the agent wrote was held back.

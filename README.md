@@ -244,6 +244,8 @@ More in [Intent tools](#intent-tools-early-preview--opt-in).
 
 ## What's new
 
+**1.39.1**: the link you get for a draft (`web_link`) opens it ready to edit. It used to open read-only on Outlook.com, and failed in new Outlook on a work account (from [@benjamin-di](https://github.com/benjamin-di)).
+
 **1.39.0**
 
 **Check this first if your `allow_categories` has `calendar_write` but not `mail_send`:** the calendar tools now refuse the calls that make Outlook email other people, such as deleting a meeting you organize. To allow them, add `mail_send` to `allow_categories` and restart your MCP client; that also lets the assistant send mail. Without `mail_send`, mail can't be put in Outbox any more either, since that may send it. Nothing changes if you don't use `allow_categories`, or if yours has `mail_send`.
@@ -503,8 +505,8 @@ Creating, updating or deleting a rule also needs `MailboxSettings.ReadWrite` on 
 | Tool | Description |
 |------|-------------|
 | `outlook_list_drafts` | List draft messages with pagination. |
-| `outlook_create_draft` | Create a draft, with an HTML (`is_html=True`) or Markdown (`is_markdown=True`) body if wanted. With `reply_to_message_id` (`reply_all=True` for reply-all) or `forward_message_id`, the draft is created in that message's thread with the original quoted below, and nothing is sent; Graph fills a reply's recipients and subject, and a forward needs `to`. Creating a reply or forward draft marks the original message as read: Exchange does that as part of the create, and the draft does not put it back, so use `outlook_mark_read` with `is_read=False` if it should stay unread. Supports scheduled delivery via `deferred_send_datetime` (server-side, Outlook-desktop-compatible "Delay Delivery"). Returns the draft's `subject` (a reply's or forward's is the one Graph wrote) and `web_link`, each `null` when Graph gives none. |
-| `outlook_update_draft` | Update draft fields. Accepts `is_html=True` for HTML bodies, `is_markdown=True` for Markdown ones, and `deferred_send_datetime` to set or clear the scheduled delivery time. Returns the draft's `subject` and `web_link` (opens it in Outlook on the web), each `null` when Graph gives none. |
+| `outlook_create_draft` | Create a draft, with an HTML (`is_html=True`) or Markdown (`is_markdown=True`) body if wanted. With `reply_to_message_id` (`reply_all=True` for reply-all) or `forward_message_id`, the draft is created in that message's thread with the original quoted below, and nothing is sent; Graph fills a reply's recipients and subject, and a forward needs `to`. Creating a reply or forward draft marks the original message as read: Exchange does that as part of the create, and the draft does not put it back, so use `outlook_mark_read` with `is_read=False` if it should stay unread. Supports scheduled delivery via `deferred_send_datetime` (server-side, Outlook-desktop-compatible "Delay Delivery"). Returns the draft's `subject` (a reply's or forward's is the one Graph wrote) and `web_link` (opens the draft in Outlook on the web, ready to edit), each `null` when Graph gives none. |
+| `outlook_update_draft` | Update draft fields. Accepts `is_html=True` for HTML bodies, `is_markdown=True` for Markdown ones, and `deferred_send_datetime` to set or clear the scheduled delivery time. Returns the draft's `subject` and `web_link` (opens the draft in Outlook on the web, ready to edit), each `null` when Graph gives none. |
 | `outlook_send_draft` | Send an existing draft. |
 | `outlook_delete_draft` | Delete a draft. |
 

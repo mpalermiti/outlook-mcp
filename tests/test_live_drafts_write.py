@@ -258,10 +258,15 @@ class TestThreadDraftBodies:
 
 
 def _assert_names_the_draft(result: dict, subject: str) -> None:
-    """The subject Graph saved, and a link to the draft in Outlook on the web (#268)."""
+    """The subject Graph saved (#268), and a link that opens the draft to edit (#292).
+
+    The link is made from the ``/owa/?ItemID=`` one Graph gives, so this fails if Graph
+    starts to give another form, which would come back as it is.
+    """
     assert result["subject"] == subject
     link = result["web_link"]
-    assert isinstance(link, str) and link.startswith("https://"), link
+    assert isinstance(link, str), link
+    assert link.startswith("https://outlook.live.com/mail/deeplink/compose/"), link
 
 
 class TestDraftResultsNameTheDraft:
