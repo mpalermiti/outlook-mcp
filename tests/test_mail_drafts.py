@@ -48,6 +48,7 @@ _READ_BACK_FIELDS = {
 
 # What Graph gives as a message's `webLink`: Outlook on the web, opened on that item.
 _WEB_LINK = "https://outlook.live.com/owa/?ItemID=AAMkAG123%3D&exvsurl=1&viewmodel=ReadMessageItem"
+_DRAFT_WEB_LINK = "https://outlook.live.com/mail/deeplink/compose/AAMkAG123%3D"
 
 
 def _make_mock_message(**overrides):
@@ -720,7 +721,7 @@ class TestCreateDraftInThread:
             "cc": [],
             "bcc": [],
             "reply_to": [],
-            "web_link": _WEB_LINK,
+            "web_link": _DRAFT_WEB_LINK,
         }
 
     async def test_reply_all_uses_create_reply_all(self):
@@ -898,7 +899,7 @@ class TestCreateDraftInThread:
             "cc": [],
             "bcc": [],
             "reply_to": [],
-            "web_link": _WEB_LINK,
+            "web_link": _DRAFT_WEB_LINK,
         }
 
     async def test_the_message_id_is_validated_before_any_call(self):
@@ -1486,7 +1487,7 @@ class TestDraftResultsShowSubjectAndWebLink:
         result = await _result_via(path, stored)
 
         assert result["subject"] == "RE: Lunch"
-        assert result["web_link"] == _WEB_LINK
+        assert result["web_link"] == _DRAFT_WEB_LINK
 
     @pytest.mark.parametrize("path", _RESULT_PATHS)
     async def test_a_field_graph_did_not_fill_is_null_not_missing(self, path):
@@ -1512,9 +1513,58 @@ class TestDraftResultsShowSubjectAndWebLink:
         result["subject"].encode("utf-8")
 
     @pytest.mark.parametrize("path", _RESULT_PATHS)
-    async def test_the_web_link_is_graphs_as_given(self, path):
-        link = "https://outlook.office365.com/owa/?ItemID=AAMk%2Fx%2By&exvsurl=1&viewmodel=ReadMessageItem"
+    @pytest.mark.parametrize(
+        "graph_link, expected",
+        [
+            (
+                "https://outlook.live.com/owa/?ItemID=AAMk%2Fx%2By&exvsurl=1&viewmodel=ReadMessageItem",
+                "https://outlook.live.com/mail/deeplink/compose/AAMk%2Fx%2By",
+            ),
+            (
+                "https://outlook.office365.com/owa/?ItemID=AAMk%2Fx%2By&exvsurl=1&viewmodel=ReadMessageItem",
+                "https://outlook.office.com/mail/deeplink/compose/AAMk%2Fx%2By",
+            ),
+            (
+                "https://outlook.office.com/owa/?ItemID=AAMk%2Fx%2By&exvsurl=1&viewmodel=ReadMessageItem",
+                "https://outlook.office.com/mail/deeplink/compose/AAMk%2Fx%2By",
+            ),
+            (
+                "https://Outlook.Office365.com/OWA?ItemID=AAMk/x+y=",
+                "https://outlook.office.com/mail/deeplink/compose/AAMk%2Fx%2By%3D",
+            ),
+        ],
+        ids=["live", "office365", "office", "unencoded-and-mixed-case"],
+    )
+    async def test_owa_draft_web_link_is_rewritten_to_compose_deeplink(
+        self, path, graph_link, expected
+    ):
+        result = await _result_via(path, _stored_draft(web_link=graph_link))
 
+        assert result["web_link"] == expected
+
+    @pytest.mark.parametrize("path", _RESULT_PATHS)
+    @pytest.mark.parametrize(
+        "link",
+        [
+            "https://outlook.cloud.microsoft/mail/deeplink/compose/AAMkAG123%3D",
+            "https://outlook.live.com/mail/deeplink/compose/AAMkAG123%3D",
+            "https://outlook.office.com/owa/?exvsurl=1&viewmodel=ReadMessageItem",
+            "https://outlook.office.com/owa/?ItemID=&exvsurl=1",
+            "https://outlook.live.com/owa/other?ItemID=AAMkAG123%3D",
+            "https://other.example/owa/?ItemID=AAMkAG123%3D",
+            "http://outlook.live.com/owa/?ItemID=AAMkAG123%3D",
+        ],
+        ids=[
+            "cloud-microsoft",
+            "already-compose",
+            "missing-item-id",
+            "empty-item-id",
+            "other-owa-path",
+            "other-host",
+            "http-scheme",
+        ],
+    )
+    async def test_non_owa_or_unrecognized_web_link_is_left_as_given(self, path, link):
         result = await _result_via(path, _stored_draft(web_link=link))
 
         assert result["web_link"] == link
@@ -1529,7 +1579,7 @@ class TestDraftResultsShowSubjectAndWebLink:
             client, to=["a@example.com"], subject="Lunch", body="b", config=_CFG
         )
 
-        assert (result["subject"], result["web_link"]) == ("Lunch", _WEB_LINK)
+        assert (result["subject"], result["web_link"]) == ("Lunch", _DRAFT_WEB_LINK)
         client.me.messages.by_message_id.assert_not_called()
 
     @pytest.mark.parametrize(
@@ -1551,7 +1601,7 @@ class TestDraftResultsShowSubjectAndWebLink:
 
         result = await create_draft(client, to, None, "Thanks", config=_CFG, **kwargs)
 
-        assert (result["subject"], result["web_link"]) == (subject, _WEB_LINK)
+        assert (result["subject"], result["web_link"]) == (subject, _DRAFT_WEB_LINK)
         new_draft.get.assert_awaited_once()
         select = new_draft.get.call_args.kwargs["request_configuration"].query_parameters.select
         assert set(select) == _READ_BACK_FIELDS
@@ -1565,7 +1615,7 @@ class TestDraftResultsShowSubjectAndWebLink:
 
         result = await update_draft(client, "AAMkAG123=", subject="New", config=_CFG)
 
-        assert (result["subject"], result["web_link"]) == ("New", _WEB_LINK)
+        assert (result["subject"], result["web_link"]) == ("New", _DRAFT_WEB_LINK)
         # The one GET is the draft check before the PATCH.
         builder.get.assert_awaited_once()
 
@@ -1583,6 +1633,6 @@ class TestDraftResultsShowSubjectAndWebLink:
 
         result = await update_draft(client, "AAMkAG123=", subject="New", config=_CFG)
 
-        assert (result["subject"], result["web_link"]) == ("New", _WEB_LINK)
+        assert (result["subject"], result["web_link"]) == ("New", _DRAFT_WEB_LINK)
         select = builder.get.call_args.kwargs["request_configuration"].query_parameters.select
         assert set(select) == _READ_BACK_FIELDS
