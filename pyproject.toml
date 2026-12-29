@@ -65,7 +65,12 @@ Issues = "https://github.com/mpalermiti/outlook-mcp/issues"
 [project.optional-dependencies]
 documents = [
     "psutil>=7,<8",
-    "pypdf>=6.21.4,<7",
+    # Floor 7.4.2. Before 7.3.1 pypdf cuts a font's /ToUnicode map into a list
+    # before any limit, so a small crafted PDF can use gigabytes of memory
+    # (GHSA-vxwm-8m4v-3m2w; 7.2.0, the version the advisory names, stops only the
+    # per-line half of it). 7.4.0 to 7.4.2 add limits on text extraction and stream
+    # filters. tests/test_readable_attachments.py checks what an install resolves.
+    "pypdf>=7.4.2,<8",
     "openpyxl>=3.1.5,<4",
     "defusedxml>=0.7.1,<1",
 ]

@@ -138,6 +138,9 @@ outlook-mcp is designed with security in mind:
   short-lived worker process, one at a time, started with a clean environment so it inherits no
   credential variables; the server stops it past 256 MiB of memory, 30 seconds or 8 MiB of
   output. The worker still has the user's filesystem, network and credential-store access.
+  It runs no other program on a file: pypdf would hand a PDF stream marked as JBIG2 to a
+  `jbig2dec` program the host has installed, and the worker turns that off, so such a PDF is
+  reported as using a feature the reader does not support.
   An attachment over 10 MiB is refused before it is downloaded, nothing is written to disk,
   there is no OCR, and formulas are never recalculated (Excel's saved result is reported).
   Results are marked `untrusted_external_content`: the text is the sender's.
