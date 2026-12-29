@@ -35,6 +35,9 @@ def _failure(message: str) -> OutlookMCPError:
 
 _DAMAGED = "Could not extract this document: the file is damaged or not a valid PDF/XLSX file."
 _LIMIT = "Could not extract this document: the file hit a size or time limit."
+_UNSUPPORTED = (
+    "Could not extract this document: it uses a PDF feature this reader does not support."
+)
 _UNEXPECTED = "Could not extract this document: the parser failed on an unexpected problem."
 # Fixed phrases by exception class name. The worker reports only a class name and
 # any name not listed here gets the generic phrase, so no string a document can
@@ -50,6 +53,9 @@ _FAILURE_PHRASES = {
     "KeyError": _DAMAGED,
     "LimitReachedError": _LIMIT,
     "RecursionError": _LIMIT,
+    # pypdf's answer to a stream that needs a decoder the worker leaves out: it never
+    # runs an external jbig2dec, and Brotli streams need a package the extra doesn't bring.
+    "DependencyError": _UNSUPPORTED,
 }
 
 

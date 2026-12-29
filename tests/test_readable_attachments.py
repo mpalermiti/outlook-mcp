@@ -43,7 +43,14 @@ def enabled_reader():
         manager.remove_tool("outlook_read_attachment")
 
 
-def pdf(*pages: str | None, password: str | None = None) -> bytes:
+def pdf(
+    *pages: str | None,
+    password: str | None = None,
+    to_unicode: bytes | None = None,
+    content_filter: str | None = None,
+) -> bytes:
+    """Pages of text. `to_unicode` is the font's character map, as written; `content_filter`
+    marks each page's text stream as needing that filter, without encoding it."""
     pypdf = pytest.importorskip("pypdf")
     from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
@@ -58,11 +65,17 @@ def pdf(*pages: str | None, password: str | None = None) -> bytes:
                     NameObject("/BaseFont"): NameObject("/Helvetica"),
                 }
             )
+            if to_unicode is not None:
+                character_map = DecodedStreamObject()
+                character_map.set_data(to_unicode)
+                font[NameObject("/ToUnicode")] = writer._add_object(character_map)
             page[NameObject("/Resources")] = DictionaryObject(
                 {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})}
             )
             content = DecodedStreamObject()
             content.set_data(f"BT /F1 12 Tf 10 200 Td ({text}) Tj ET".encode())
+            if content_filter is not None:
+                content[NameObject("/Filter")] = NameObject(content_filter)
             page[NameObject("/Contents")] = content
     if password is not None:
         writer.encrypt(password)
@@ -457,6 +470,59 @@ async def test_hostile_pdf_expansion_is_refused(monkeypatch, tmp_path):
     with pytest.raises(OutlookMCPError, match="memory limit"):
         await mail_attachment_read.read_attachment(sdk, **ARGS)
     assert time.monotonic() - started < 2.5
+
+
+def test_a_character_map_cut_into_millions_of_pieces_is_refused_by_pypdf():
+    """pypdf before 7.3.1 cut a font's whole /ToUnicode map into a list on every "<" before
+    any limit, so a small crafted PDF could use gigabytes of memory (GHSA-vxwm-8m4v-3m2w;
+    7.2.0, the version the advisory names, stopped only the per-line half of it). The
+    parent's watchdog stops the large form of such a file on any pypdf. This holds the
+    `documents` extra to one that refuses the map before the list is built: the map here
+    is 2 MB, and an older pypdf reads the page as ordinary text."""
+    data = pdf("Hello", to_unicode=b"begincmap\n" + b"<ab" * 700_000 + b"\nendcmap")
+    from pypdf.errors import LimitReachedError
+
+    from outlook_mcp.tools import _document_worker
+
+    with pytest.raises(LimitReachedError):
+        _document_worker.pdf(data)
+    with pytest.raises(OutlookMCPError, match="size or time limit"):
+        mail_attachment_read._parser_result(b'{"failure": "LimitReachedError"}')
+
+
+def test_an_ordinary_character_map_is_still_read():
+    character_map = (
+        b"begincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+        b"1 beginbfchar\n<48> <0048>\nendbfchar\nendcmap"
+    )
+    from outlook_mcp.tools import _document_worker
+
+    assert "Hello" in _document_worker.pdf(pdf("Hello", to_unicode=character_map))["text"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the stand-in decoder is a shell script")
+def test_a_stream_marked_jbig2_is_never_handed_to_an_external_decoder(tmp_path):
+    """pypdf runs a `jbig2dec` program it finds on the host on any stream marked
+    /JBIG2Decode, after writing the stream to a temporary file, and a sender can mark a
+    page's text that way. The worker starts without PATH, where Python still searches
+    /bin and /usr/bin; here the stand-in is on PATH instead, and must never run."""
+    import subprocess
+
+    ran = tmp_path / "ran"
+    program = tmp_path / "bin" / "jbig2dec"
+    program.parent.mkdir()
+    program.write_text(f"#!/bin/sh\n: > '{ran}'\n")
+    program.chmod(0o755)
+    result = subprocess.run(
+        [sys.executable, "-I", str(mail_attachment_read.WORKER), "pdf"],
+        input=pdf("Hello", content_filter="/JBIG2Decode"),
+        capture_output=True,
+        env={"PATH": str(program.parent)},
+    )
+    assert not ran.exists()
+    assert json.loads(result.stdout) == {"failure": "DependencyError"}
+    with pytest.raises(OutlookMCPError, match="a PDF feature this reader does not support"):
+        mail_attachment_read._parser_result(result.stdout)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group cleanup")

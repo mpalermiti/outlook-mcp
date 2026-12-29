@@ -48,7 +48,13 @@ def append(parts: list[str], text: str, length: int) -> int:
 
 
 def pdf(data: bytes) -> dict:
-    from pypdf import PdfReader
+    from pypdf import PdfReader, overwrite_configuration
+
+    # pypdf hands a stream marked /JBIG2Decode to a `jbig2dec` program when it finds one
+    # on the host, and a sender can mark any stream that way, a page's text included.
+    # Nothing read here needs an image decoder, so none is ever run: such a PDF fails with
+    # pypdf's DependencyError, and its bytes reach no other program and no temporary file.
+    overwrite_configuration(jbig2dec_binary=None)
 
     reader = PdfReader(BytesIO(data))
     if reader.is_encrypted and not reader.decrypt(""):
