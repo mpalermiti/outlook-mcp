@@ -194,7 +194,9 @@ def test_logout_removes_this_instances_record_and_says_what_stays(capsys, monkey
     assert "azure-identity" not in out
     # How to remove a sign-in for good, and which entry never to delete.
     said = " ".join(out.split())
-    assert "delete the outlook-mcp.nocae entry in Keychain Access" in said
+    # A server still running writes the entry back at its next token refresh.
+    assert "first quit every program that runs outlook-mcp" in said
+    assert "Then delete the outlook-mcp.nocae entry in Keychain Access" in said
     assert "signs out every outlook-mcp instance on the Mac" in said
     assert "Don't delete that one: other apps keep their sign-ins in it." in said
     assert "shared across apps" not in out
