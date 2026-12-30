@@ -62,7 +62,8 @@ class TestUploadLargeFile:
         big = _file(tmp_path, 2 * 1024 + 100)
         seen = _graph_replies(monkeypatch, [202, 202, 201], chunk=1024)
 
-        await _upload_large_file(_UPLOAD_URL, str(big), 2148)
+        with open(big, "rb") as f:
+            await _upload_large_file(_UPLOAD_URL, f, 2148)
 
         assert [r.headers["Content-Range"] for r in seen] == [
             "bytes 0-1023/2148",
@@ -75,7 +76,8 @@ class TestUploadLargeFile:
         seen = _graph_replies(monkeypatch, [202, 500, 202], chunk=1024)
 
         with pytest.raises(httpx.HTTPStatusError):
-            await _upload_large_file(_UPLOAD_URL, str(big), 2148)
+            with open(big, "rb") as f:
+                await _upload_large_file(_UPLOAD_URL, f, 2148)
 
         assert len(seen) == 2  # nothing after the refused chunk
 
@@ -84,7 +86,8 @@ class TestUploadLargeFile:
         _graph_replies(monkeypatch, [202, 202, 202], chunk=1024)
 
         with pytest.raises(GraphAPIError) as info:
-            await _upload_large_file(_UPLOAD_URL, str(big), 2148)
+            with open(big, "rb") as f:
+                await _upload_large_file(_UPLOAD_URL, f, 2148)
 
         assert info.value.error_code == "IncompleteUpload"
 
@@ -96,7 +99,8 @@ class TestUploadLargeFile:
         seen = _graph_replies(monkeypatch, [202, 202], chunk=1024)
 
         with pytest.raises(GraphAPIError) as info:
-            await _upload_large_file(_UPLOAD_URL, str(short), 2148)
+            with open(short, "rb") as f:
+                await _upload_large_file(_UPLOAD_URL, f, 2148)
 
         assert info.value.error_code == "IncompleteUpload"
         assert "changed while it was being uploaded" in str(info.value)
@@ -109,7 +113,8 @@ class TestUploadLargeFile:
         _graph_replies(monkeypatch, [403], chunk=1024)
 
         with pytest.raises(httpx.HTTPStatusError) as info:
-            await _upload_large_file(_UPLOAD_URL, str(big), 2148)
+            with open(big, "rb") as f:
+                await _upload_large_file(_UPLOAD_URL, f, 2148)
         error = wrap_http_status_error(info.value)
 
         assert error.error_code == "InvalidRequest"

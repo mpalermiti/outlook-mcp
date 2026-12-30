@@ -29,7 +29,11 @@ from typing import Any
 from outlook_mcp.config import Config
 from outlook_mcp.errors import ToolInputError
 from outlook_mcp.permissions import CATEGORY_CONTACTS_WRITE, check_permission
-from outlook_mcp.tools.mail_attachments import _image_type, resolve_attachment_path
+from outlook_mcp.tools.mail_attachments import (
+    _image_type,
+    open_attachment,
+    resolve_attachment_path,
+)
 from outlook_mcp.validation import validate_graph_id
 
 # This server's limit, not Graph's. Graph's own limit appears to be the mailbox
@@ -46,9 +50,10 @@ def _read_photo(file_path: str, config: Config) -> bytes:
     """The file's bytes, confined to ``attachments_dir`` and checked, or a refusal.
 
     ``OSError`` from the resolver (which may create the directory) or from the
-    read becomes text the model can see: a Windows lock, a permission, a file
-    that went away after ``isfile``. Confinement refusals are ``ValueError`` and
-    pass through unchanged.
+    read becomes text the model can see. Confinement refusals, and
+    ``open_attachment``'s for a file it cannot open (a Windows lock, a permission,
+    a file that went away after ``isfile``), are ``ValueError`` and pass through
+    unchanged.
     """
     try:
         path = resolve_attachment_path(
@@ -59,7 +64,7 @@ def _read_photo(file_path: str, config: Config) -> bytes:
                 f"Photo file not found: {path}. Pass a file inside {config.attachments_dir}; "
                 "no photo was set."
             )
-        with open(path, "rb") as f:
+        with open_attachment(path, config) as f:
             content = f.read(_MAX_PHOTO_BYTES + 1)
     except OSError as exc:
         raise ToolInputError(

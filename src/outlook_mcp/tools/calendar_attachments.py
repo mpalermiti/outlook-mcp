@@ -1,16 +1,18 @@
 """Calendar event attachments: attach files from attachments_dir, remove one.
 
 The mail attachment code does the file handling, as it is: the paths go through
-``resolve_attachment_path`` and its ``attachments_dir`` fence, a file up to 3 MB
-is built by ``_make_inline_attachment``, and a larger one goes through Graph's
-upload session for events and ``_upload_large_file``. Only the request builders
-differ, because an event's attachments hang off ``/me/events/{id}``.
+``resolve_attachment_path`` and its ``attachments_dir`` fence, ``open_attachments``
+opens every file before anything is attached and builds each one of up to 3 MB,
+and a larger one goes through Graph's upload session for events and
+``_upload_large_file``. Only the request builders differ, because an event's
+attachments hang off ``/me/events/{id}``.
 
 Listing an event's attachments is ``outlook_get_event``'s, in ``calendar_read``.
 """
 
 from __future__ import annotations
 
+import contextlib
 import mimetypes
 import os
 from typing import Any
@@ -26,9 +28,9 @@ from outlook_mcp.permissions import (
 from outlook_mcp.throttle import call_without_replay
 from outlook_mcp.tools.calendar_write import people_emailed, refuse_someone_elses_calendar
 from outlook_mcp.tools.mail_attachments import (
-    _LARGE_FILE_THRESHOLD,
-    _make_inline_attachment,
+    OpenedFile,
     _upload_large_file,
+    open_attachments,
     resolve_attachment_path,
 )
 from outlook_mcp.validation import validate_graph_id
@@ -36,12 +38,13 @@ from outlook_mcp.validation import validate_graph_id
 
 def _confined_files(
     attachment_paths: list[str], attachments_dir: str, *, file_root: str | None = None
-) -> list[tuple[str, int]]:
-    """Each path resolved inside ``attachments_dir``, with its size; refused otherwise.
+) -> list[str]:
+    """Each path resolved inside ``attachments_dir``; refused otherwise.
 
-    Every path is checked before anything is sent, so one bad entry attaches
-    nothing. A missing file is a ``ValueError`` so its text reaches the model;
-    an ``OSError`` would arrive as a bare "Error executing tool".
+    Every path is checked, and then opened (``open_attachments``), before anything
+    is sent, so one bad entry attaches nothing. A missing file is a ``ValueError``
+    so its text reaches the model; an ``OSError`` would arrive as a bare "Error
+    executing tool".
     """
     if not attachment_paths:
         raise ValueError("Pass at least one file in attachment_paths.")
@@ -53,7 +56,7 @@ def _confined_files(
                 f"Not a file: {resolved}. Pass files inside {attachments_dir}; nothing "
                 "was attached."
             )
-        files.append((resolved, os.path.getsize(resolved)))
+        files.append(resolved)
     return files
 
 
@@ -86,10 +89,18 @@ async def attach_to_event(
     """
     check_permission(config, CATEGORY_CALENDAR_WRITE, "outlook_attach_to_event")
     event_id = validate_graph_id(event_id)
-    files = _confined_files(
+    paths = _confined_files(
         attachment_paths, config.attachments_dir, file_root=config._attachments_file_root
     )
+    with contextlib.ExitStack() as opened:
+        files = open_attachments(paths, config, opened)
+        return await _attach(graph_client, event_id, files, config)
 
+
+async def _attach(
+    graph_client: Any, event_id: str, files: list[OpenedFile], config: Config
+) -> dict:
+    """``attach_to_event`` once every file is open: the event's checks, then the writes."""
     # Whose calendar the event is on, settled before anything is uploaded.
     await refuse_someone_elses_calendar(graph_client, event_id, config, "outlook_attach_to_event")
 
@@ -105,11 +116,10 @@ async def attach_to_event(
             )
 
     attachment_ids: list[str] = []
-    for path, size in files:
-        if size <= _LARGE_FILE_THRESHOLD:
-            attachment = _make_inline_attachment(path)
+    for opened in files:
+        if opened.file is None:
             created = await call_without_replay(
-                lambda once, attachment=attachment: builder.attachments.post(
+                lambda once, attachment=opened.inline: builder.attachments.post(
                     attachment, request_configuration=once
                 ),
                 outcome_unknown=ATTACHMENT_MAY_HAVE_BEEN_ADDED,
@@ -126,14 +136,14 @@ async def attach_to_event(
 
         item = AttachmentItem()
         item.attachment_type = AttachmentType.File
-        item.name = os.path.basename(path)
-        item.size = size
-        item.content_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        item.name = os.path.basename(opened.path)
+        item.size = opened.size
+        item.content_type = mimetypes.guess_type(opened.path)[0] or "application/octet-stream"
         body = CreateUploadSessionPostRequestBody()
         body.attachment_item = item
 
         session = await builder.attachments.create_upload_session.post(body)
-        await _upload_large_file(session.upload_url, path, size)
+        await _upload_large_file(session.upload_url, opened.file, opened.size)
 
     return {
         "status": "attached",

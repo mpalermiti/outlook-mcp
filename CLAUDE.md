@@ -72,7 +72,7 @@ The live tiers run against two throwaway Outlook.com accounts the project owns: 
   - `todo.py` — To Do task management
   - `todo_attachments.py` — To Do task attachments (inline base64 uploads ≤20 MiB, contentBytes downloads)
   - `mail_drafts.py` — Draft management
-  - `mail_attachments.py` — Mail attachments: list, download (to `attachments_dir`, or `as_content`), send and attach to drafts; home of `resolve_attachment_path`, the download helpers the To Do tools share, and the >3MB upload session the event tools reuse
+  - `mail_attachments.py` — Mail attachments: list, download (to `attachments_dir`, or `as_content`), send and attach to drafts; home of `resolve_attachment_path`, `open_attachment` and `open_attachments` (the check of a host path, and the open of the files it passed), the download helpers the To Do tools share, and the >3MB upload session the event tools reuse
   - `mail_attachment_read.py`, `_document_worker.py` — `outlook_read_attachment` (opt-in `documents` group): PDF, XLSX and text attachments as paged text. PDF/XLSX parse in `_document_worker.py`, a short-lived clean-environment subprocess the parent bounds by memory, wall time and output — containment, not a sandbox
   - `mail_mime.py` — `outlook_export_message` (opt-in `mime` group): a message's original bytes from a raw-httpx GET of `$value`, uncompressed, no redirects, streamed to a 10 MiB cap; returned as a JSON block (`size_bytes`, `sha256`) and a `message/rfc822` resource blob
   - `mail_folders.py` — Folder management
@@ -133,7 +133,10 @@ The live tiers run against two throwaway Outlook.com accounts the project owns: 
   self-sufficient for using *that* tool; sequencing across tools does not belong there
 - Anything taking a host filesystem path routes through `resolve_attachment_path`. Paths come
   from the model, and the model reads email — treat them as untrusted input, and confine by
-  resolving, never by string comparison
+  resolving, never by string comparison. A file that is read is then opened with
+  `open_attachment`, never by its path: from the attachments folder down, through no link, a
+  regular file only. Take its size and content from that open file, and open every file a
+  call names before its first write to Graph (`open_attachments`; `tests/test_attachment_open.py`)
 - Tool schemas are a per-turn cost with a measured baseline — two yardsticks, never compared
   with each other: ~8,644 **o200k** tokens for the 62-tool surface (real tokenizer, ROADMAP
   2026-07) and the budget test's own **chars/4 proxy** measure for the current surface (the

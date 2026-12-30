@@ -42,6 +42,7 @@ from outlook_mcp.permissions import CATEGORY_TODO_WRITE, check_permission
 from outlook_mcp.tools.mail_attachments import (
     attachment_content,
     download_destination,
+    open_attachment,
     resolve_attachment_path,
     write_download,
 )
@@ -243,7 +244,7 @@ async def upload_task_attachment(
     # size. The read itself is the gate: capped at MAX+1 bytes, so an
     # over-cap file is caught without ever being read whole, and the sent
     # size is always the length actually read.
-    with open(file_path, "rb") as f:
+    with open_attachment(file_path, config) as f:
         content = f.read(_MAX_ATTACHMENT_SIZE + 1)
     file_size = len(content)
     if file_size < 1:
