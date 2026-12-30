@@ -307,9 +307,10 @@ def cmd_logout() -> None:
     print("The encrypted token cache the OS keeps for outlook-mcp (on macOS the Keychain item")
     print("Microsoft.Developer.IdentityService, account outlook-mcp.nocae; its equivalent on other")
     print("systems) is shared by every outlook-mcp instance and left in place; its tokens age out")
-    print("on their own. To remove it from a Mac, delete the outlook-mcp.nocae entry in Keychain")
-    print("Access: that signs out every outlook-mcp instance on the Mac. A sign-in saved by")
-    print("outlook-mcp 1.39.2 or earlier may also still be in that service's MSALCache entry.")
+    print("on their own. To remove it from a Mac, first quit every program that runs outlook-mcp,")
+    print("since a running server would save it again. Then delete the outlook-mcp.nocae entry in")
+    print("Keychain Access: that signs out every outlook-mcp instance on the Mac. A sign-in saved")
+    print("by outlook-mcp 1.39.2 or earlier may also still be in that service's MSALCache entry.")
     print("It is left in place too. Don't delete that one: other apps keep their sign-ins in it.")
 
 
