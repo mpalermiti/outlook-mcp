@@ -457,21 +457,20 @@ async def test_hostile_pdf_expansion_is_refused(monkeypatch, tmp_path):
     from pypdf.generic import EncodedStreamObject, NameObject
 
     writer = pypdf.PdfWriter()
-    # 32MiB total decoded streams, rather than a >1GiB bomb. A lower test
-    # watchdog line trips during actual PDF decoding, before CPU/OS limits.
-    spaces = b" " * (8 * 2**20)
-    for number in range(4):
-        page = writer.add_blank_page(width=300, height=300)
-        content = EncodedStreamObject()
-        content[NameObject("/Filter")] = NameObject("/FlateDecode")
-        content._data = zlib.compress(spaces + f"\n% distinct {number}\n".encode())
-        page[NameObject("/Contents")] = content
-    del spaces
+    # One 32MiB decoded stream, rather than a >1GiB bomb. A lower test watchdog
+    # line trips during actual PDF decoding, before CPU/OS limits. It is all on one
+    # page because pypdf 7 lets go of each page's stream once it is read: spread over
+    # four pages, it stayed under the line on Windows until the wall limit.
+    page = writer.add_blank_page(width=300, height=300)
+    content = EncodedStreamObject()
+    content[NameObject("/Filter")] = NameObject("/FlateDecode")
+    content._data = zlib.compress(b" " * (32 * 2**20))
+    page[NameObject("/Contents")] = content
     out = BytesIO()
     writer.write(out)
     assert len(out.getvalue()) < mail_attachment_read.MAX_BYTES
     # Disable OS fallback limits so they cannot mask a removed RSS watchdog.
-    # The fixture itself has only 32 MiB decoded streams and a 3 s wall ceiling.
+    # The fixture itself has only a 32 MiB decoded stream and a 3 s wall ceiling.
     driver = tmp_path / "pdf_driver.py"
     driver.write_text(
         "import runpy\n"
