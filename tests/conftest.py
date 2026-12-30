@@ -520,6 +520,25 @@ def pytest_terminal_summary(terminalreporter):
 # own error wrapping, with `_get_app` replaced so the credential can reach
 # neither MSAL nor the cache — is marked `real_credential`. The rest of the
 # guard still applies to it.
+#
+# Two more markers concern the macOS Keychain, where the sign-in is kept on a Mac
+# (#244):
+#
+# - `fake_keychain`: the test runs the real credential, MSAL client and token
+#   cache code against an in-memory Keychain (tests/fake_keychain.py takes the
+#   place of msal_extensions.osx, the one module that calls the Keychain) and a
+#   home directory of its own, where the cache's signal and lock files go. A
+#   cache file anywhere else, and the network, still fail the test.
+# - `real_keychain`: the one test that writes made-up tokens to a real Keychain.
+#   It is let through only on a GitHub-hosted macOS runner that asks for it
+#   (`real_keychain_allowed`, decided when the run starts); anywhere else the
+#   guard stays as it is for every other test, so the marker alone opens nothing.
+#
+# For every other test the carry-over of a Mac sign-in (`outlook_mcp._mac_signin`)
+# is off, as it is on Linux and Windows, so a test that mocks the credential
+# behaves the same on a Mac. And on a Mac, the functions msal_extensions.osx
+# calls the Keychain with are themselves replaced with refusals, whatever built
+# the object that calls them.
 
 # outlook_mcp.config.CONFIG_DIR_ENV, spelled out: importing outlook_mcp here
 # would fix the settings directory before part 1 can move it.
@@ -545,6 +564,40 @@ TOKEN_CACHE_STORES = (
     "FilePersistenceWithDataProtection",
     "FilePersistence",
 )
+
+
+# What a GitHub-hosted runner sets, and the workflow's own opt-in. A developer's
+# Mac has none of them, and a self-hosted runner names itself as one.
+REAL_KEYCHAIN_ENV = "OUTLOOK_MCP_REAL_KEYCHAIN_TEST"
+HOSTED_RUNNER = {
+    "CI": "true",
+    "GITHUB_ACTIONS": "true",
+    "RUNNER_ENVIRONMENT": "github-hosted",
+    REAL_KEYCHAIN_ENV: "1",
+}
+
+
+def real_keychain_allowed(environ=None, platform=None, home=None) -> bool:
+    """Whether this process may write test items to the real Keychain.
+
+    Only on a GitHub-hosted macOS runner whose job asks for it, and whose home
+    directory has never held an azure-identity cache or outlook-mcp settings: a
+    hosted runner starts empty, a Mac someone signed in on does not.
+    """
+    environ = os.environ if environ is None else environ
+    platform = sys.platform if platform is None else platform
+    home = os.path.expanduser("~") if home is None else home
+    if platform != "darwin":
+        return False
+    if any(environ.get(name) != value for name, value in HOSTED_RUNNER.items()):
+        return False
+    return not any(
+        os.path.lexists(os.path.join(home, name)) for name in (".IdentityService", ".outlook-mcp")
+    )
+
+
+# Decided once, when the run starts: the test itself leaves a cache file in the home.
+real_keychain_run = False
 
 
 class SignInReached(pytest.fail.Exception):
@@ -589,7 +642,8 @@ def selects_a_live_tier(markexpr: str) -> bool:
 
 def pytest_configure(config):
     """Part 1: an offline run never sees the real settings directory, even at import."""
-    global run_settings
+    global run_settings, real_keychain_run
+    real_keychain_run = real_keychain_allowed()
     if selects_a_live_tier(config.getoption("markexpr")):
         return
     previous = os.environ.get(CONFIG_DIR_ENV)
@@ -682,19 +736,90 @@ def _no_name_lookups(getaddrinfo):
     return guarded
 
 
-def _install_guard(monkeypatch, *, real_credential_allowed: bool) -> None:
+def _keychain_of(item) -> str:
+    """Which Keychain a test gets: "fake", "real" or, for nearly all, "refused"."""
+    if item.get_closest_marker("fake_keychain"):
+        return "fake"
+    if item.get_closest_marker("real_keychain") and real_keychain_run:
+        return "real"
+    return "refused"
+
+
+def _only_under(home: str, build):
+    """A file store may be built for a path inside `home`, and nowhere else."""
+
+    @functools.wraps(build)
+    def guarded(self, location, *args, **kwargs):
+        inside = os.path.realpath(home)
+        try:
+            outside = os.path.commonpath([inside, os.path.realpath(location)]) != inside
+        except ValueError:  # another drive, on Windows
+            outside = True
+        if outside:
+            _breach("opened a token cache file outside the test's own home directory")
+        return build(self, location, *args, **kwargs)
+
+    return guarded
+
+
+def _refuse_keychain_calls(monkeypatch) -> None:
+    """On a Mac, replace everything msal_extensions.osx calls the Keychain with.
+
+    Importing the module loads the Security framework and calls nothing.
+    """
+    if sys.platform != "darwin":
+        return
+    import msal_extensions.osx as osx
+
+    refused = _refuse("called the macOS Keychain")
+    for name in ("__enter__", "get_generic_password", "set_generic_password"):
+        monkeypatch.setattr(osx.Keychain, name, refused)
+    for name in vars(osx):
+        if name.startswith("_SECURITY_KEYCHAIN"):
+            monkeypatch.setattr(osx, name, refused)
+
+
+def _install_guard(
+    monkeypatch, *, real_credential_allowed: bool, keychain: str = "refused", home: str = ""
+) -> None:
     import azure.identity
     import msal
     import msal_extensions
 
-    if not real_credential_allowed:
+    from outlook_mcp import _mac_signin
+
+    stores = set(TOKEN_CACHE_STORES)
+    if keychain == "fake":
+        from tests import fake_keychain
+
+        # Before the stand-in goes in: this needs the real module.
+        _refuse_keychain_calls(monkeypatch)
+        monkeypatch.setitem(
+            sys.modules, fake_keychain.MODULE, fake_keychain.module(fake_keychain.Store())
+        )
+        for name in ("HOME", "USERPROFILE"):  # expanduser reads the second on Windows
+            monkeypatch.setenv(name, home)
+        stores -= {"KeychainPersistence", "FilePersistence"}
+        monkeypatch.setattr(
+            msal_extensions.FilePersistence,
+            "__init__",
+            _only_under(home, msal_extensions.FilePersistence.__init__),
+        )
+    elif keychain == "real":
+        stores -= {"KeychainPersistence", "FilePersistence"}
+    else:
+        _refuse_keychain_calls(monkeypatch)
+        monkeypatch.setattr(_mac_signin, "on_a_mac", lambda: False)
+
+    if not (real_credential_allowed or keychain == "fake"):
         monkeypatch.setattr(
             azure.identity.DeviceCodeCredential,
             "__init__",
             _refuse("built a real DeviceCodeCredential"),
         )
-    monkeypatch.setattr(msal.ClientApplication, "__init__", _refuse("built an MSAL client"))
-    for store in TOKEN_CACHE_STORES:
+    if keychain != "fake":
+        monkeypatch.setattr(msal.ClientApplication, "__init__", _refuse("built an MSAL client"))
+    for store in sorted(stores):
         monkeypatch.setattr(
             getattr(msal_extensions, store),
             "__init__",
@@ -726,6 +851,8 @@ def _offline(item):
     from outlook_mcp import config
 
     settings = tempfile.mkdtemp(prefix="outlook-mcp-offline-")
+    keychain = _keychain_of(item)
+    home = tempfile.mkdtemp(prefix="outlook-mcp-offline-home-") if keychain == "fake" else ""
     monkeypatch = pytest.MonkeyPatch()
     try:
         # Part 2: this process, and child processes through the environment.
@@ -736,6 +863,8 @@ def _offline(item):
         _install_guard(
             monkeypatch,
             real_credential_allowed=item.get_closest_marker("real_credential") is not None,
+            keychain=keychain,
+            home=home,
         )
         yield
     finally:
@@ -745,6 +874,8 @@ def _offline(item):
         _move_settings(setattr, settings, config.DEFAULT_CONFIG_DIR)
         _breaches.clear()
         shutil.rmtree(settings, ignore_errors=True)
+        if home:
+            shutil.rmtree(home, ignore_errors=True)
 
 
 @pytest.hookimpl(wrapper=True)

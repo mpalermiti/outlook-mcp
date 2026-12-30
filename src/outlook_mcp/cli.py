@@ -304,12 +304,11 @@ def cmd_logout() -> None:
         print("No auth record was present for this instance.")
     print("This server will ask for `outlook-mcp auth` again on next start.")
     print()
-    print(
-        "The encrypted token cache the OS keeps for azure-identity "
-        "(Keychain item Microsoft.Developer.IdentityService on macOS, its"
-    )
-    print("equivalent on other systems) is shared across apps and left in place; its tokens")
-    print("age out on their own.")
+    print("The encrypted token cache the OS keeps for outlook-mcp (on macOS the Keychain item")
+    print("Microsoft.Developer.IdentityService, account outlook-mcp.nocae; its equivalent on other")
+    print("systems) is shared by every outlook-mcp instance and left in place; its tokens age out")
+    print("on their own. On a Mac, a sign-in saved before azure-identity 1.27 may also still be")
+    print("in that service's MSALCache account, which other apps share. It is left in place too.")
 
 
 def cmd_serve() -> None:

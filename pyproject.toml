@@ -36,12 +36,12 @@ dependencies = [
     # pair the new kiota with the broken core. tests/test_me_rewrite_reaches_the_wire.py
     # checks the rewrite against whatever an install resolves.
     "msgraph-core>=1.5.2",
-    # Capped below 1.27 (#244). On macOS, 1.27.0 keeps a named token cache under
+    # A floor, not a cap (#244). On macOS, 1.27.0 keeps a named token cache under
     # a Keychain account named after the cache; 1.26 and earlier used one shared
-    # account. So under 1.27 the sign-in saved before is not found, and an
-    # upgraded install reports "Not authenticated" until `outlook-mcp auth`
-    # runs again. Lift once auth.py moves an existing sign-in across.
-    "azure-identity>=1.25,<1.27",
+    # account. `_mac_signin.py` copies a sign-in saved before across, once, and
+    # reads the two entries by the names 1.27 uses. The floor leaves one layout
+    # to support: below it the copy would go where nothing reads it.
+    "azure-identity>=1.27",
     "pydantic>=2.0",
     # zoneinfo reads the host's IANA time zone database. Windows ships none at
     # all and slim Linux images (python:*-slim, Alpine) routinely omit
@@ -133,6 +133,8 @@ markers = [
     "live_write: WRITES to the test mailbox — creates and deletes events, contacts, tasks and unsent drafts to prove Graph accepts a payload the mocks can only assert we built (scripts/live-tests.sh live_write; see tests/conftest.py)",
     "live_send: the one tier that SENDS — real mail and invitations from the main test account to its pair only, counted against a per-run budget (scripts/live-tests.sh live_send --sends N; see tests/conftest.py)",
     "real_credential: an offline test that builds a real DeviceCodeCredential on purpose, with its `_get_app` replaced; the offline guard in tests/conftest.py still fails it if it reaches MSAL, the token cache or the network (#267)",
+    "fake_keychain: an offline test that runs the real credential, MSAL client and token cache against an in-memory macOS Keychain and a home directory of its own (tests/fake_keychain.py); a cache file anywhere else, or the network, still fails it (#244)",
+    "real_keychain: the test that writes made-up tokens to a real macOS Keychain; it runs only on a GitHub-hosted macOS runner whose job asks for it, and is skipped everywhere else (tests/conftest.py, real_keychain_allowed; #244)",
 ]
 
 [dependency-groups]

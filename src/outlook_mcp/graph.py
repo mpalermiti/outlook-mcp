@@ -26,12 +26,12 @@ class GraphClient:
         # Disable CAE (Continuous Access Evaluation) — the default enables it,
         # which forces a fresh interactive auth flow instead of using the
         # cached token from `outlook-mcp auth`. It would also persist through
-        # a SECOND cache: every cache name gets a signal-file suffix in
-        # ~/.IdentityService (.nocae for this non-CAE cache, .cae for a CAE
-        # one), and the two suffixes are two signal files writing the same
-        # host-wide Keychain item — each believing it owns the item, they
-        # clobber each other's writes. One non-CAE cache, one signal file:
-        # ~/.IdentityService/outlook-mcp.nocae.
+        # a SECOND cache: azure-identity adds a suffix to every cache name
+        # (.nocae for this non-CAE cache, .cae for a CAE one), and each has its
+        # own signal file in ~/.IdentityService and, on macOS from
+        # azure-identity 1.27, its own Keychain item. The sign-in is in the
+        # non-CAE one, and that is the only one `_mac_signin.py` carries over
+        # from 1.26: ~/.IdentityService/outlook-mcp.nocae.
         #
         # `allowed_hosts` because kiota's default is "every host is valid": the
         # provider asks the credential for a token scoped to whatever host a

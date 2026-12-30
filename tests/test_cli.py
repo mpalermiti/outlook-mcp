@@ -182,10 +182,14 @@ def test_logout_removes_this_instances_record_and_says_what_stays(capsys, monkey
     out = capsys.readouterr().out
     assert "auth_record.json" in out
     assert "outlook-mcp auth" in out  # next start asks for auth again
-    # the OS cache entry is shared and stays — and the old advice ("remove
-    # 'outlook-mcp' from Keychain Access") named an entry that never existed
+    # The OS cache entry stays. On a Mac it is named after the cache from
+    # azure-identity 1.27 (#244), and every outlook-mcp instance shares it; the
+    # item other apps share may still hold a sign-in saved before, and stays too.
     assert "Microsoft.Developer.IdentityService" in out
+    assert "outlook-mcp.nocae" in out
+    assert "MSALCache" in out
     assert "left in place" in out
+    assert "shared across apps" not in out
     assert "remove 'outlook-mcp'" not in out
 
 
