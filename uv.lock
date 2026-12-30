@@ -1567,6 +1567,7 @@ dev = [
     { name = "ruff" },
 ]
 documents = [
+    { name = "cryptography" },
     { name = "defusedxml" },
     { name = "openpyxl" },
     { name = "psutil" },
@@ -1584,6 +1585,7 @@ dev = [
 requires-dist = [
     { name = "azure-identity", specifier = ">=1.25,<1.27" },
     { name = "certifi", specifier = ">=2026.10.19" },
+    { name = "cryptography", marker = "extra == 'documents'", specifier = ">=43" },
     { name = "defusedxml", marker = "extra == 'documents'", specifier = ">=0.7.1,<1" },
     { name = "mcp", extras = ["cli"], specifier = ">=2" },
     { name = "msgraph-core", specifier = ">=1.5.2" },

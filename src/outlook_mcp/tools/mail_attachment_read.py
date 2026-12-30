@@ -56,6 +56,10 @@ _FAILURE_PHRASES = {
     # pypdf's answer to a stream that needs a decoder the worker leaves out: it never
     # runs an external jbig2dec, and Brotli streams need a package the extra doesn't bring.
     "DependencyError": _UNSUPPORTED,
+    # pypdf 7's answer to a stream that names its filter by the short form the PDF format
+    # keeps for inline images (/Fl for /FlateDecode). pypdf also raises it for calls it has
+    # removed, but the worker's own calls are fixed and every PDF test here makes them.
+    "DeprecationError": _UNSUPPORTED,
 }
 
 

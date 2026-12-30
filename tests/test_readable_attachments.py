@@ -7,6 +7,7 @@ CI's --all-extras includes it. The ordinary byte-download tests remain unchanged
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import errno
 import hashlib
 import json
@@ -82,6 +83,14 @@ def pdf(
     file = BytesIO()
     writer.write(file)
     return file.getvalue()
+
+
+def worker_pdf(data: bytes) -> dict:
+    """The worker's own `pdf()`, in this process. It runs in a copy of the context, so what
+    it sets in pypdf's configuration doesn't reach another test."""
+    from outlook_mcp.tools import _document_worker
+
+    return contextvars.copy_context().run(_document_worker.pdf, data)
 
 
 def xlsx() -> bytes:
@@ -185,7 +194,15 @@ async def test_xlsx_preserves_sheets_formulas_saved_results_and_number_formats()
 
 
 @pytest.mark.parametrize(
-    "case,expected", [("empty", "OCR"), ("locked", "password"), ("corrupt", "Could not extract")]
+    "case,expected",
+    [
+        ("empty", "OCR"),
+        ("locked", "password"),
+        ("corrupt", "Could not extract"),
+        # /Fl is the short name of /FlateDecode, which the PDF format keeps for inline
+        # images. pypdf 6 read a stream that used it; pypdf 7 refuses the file.
+        ("short-filter-name", "a PDF feature this reader does not support"),
+    ],
 )
 async def test_unreadable_pdf_errors_reach_mcp(monkeypatch, case, expected):
     pytest.importorskip("pypdf")
@@ -193,6 +210,7 @@ async def test_unreadable_pdf_errors_reach_mcp(monkeypatch, case, expected):
         "empty": lambda: pdf(None),
         "locked": lambda: pdf("Secret", password="locked"),
         "corrupt": lambda: b"not a PDF",
+        "short-filter-name": lambda: pdf("Hello", content_filter="/Fl"),
     }[case]()
     sdk, _ = graph(data, "scan.pdf", "application/pdf")
     monkeypatch.setattr(server, "_get_graph_client", lambda ctx: SimpleNamespace(sdk_client=sdk))
@@ -482,10 +500,8 @@ def test_a_character_map_cut_into_millions_of_pieces_is_refused_by_pypdf():
     data = pdf("Hello", to_unicode=b"begincmap\n" + b"<ab" * 700_000 + b"\nendcmap")
     from pypdf.errors import LimitReachedError
 
-    from outlook_mcp.tools import _document_worker
-
     with pytest.raises(LimitReachedError):
-        _document_worker.pdf(data)
+        worker_pdf(data)
     with pytest.raises(OutlookMCPError, match="size or time limit"):
         mail_attachment_read._parser_result(b'{"failure": "LimitReachedError"}')
 
@@ -495,9 +511,19 @@ def test_an_ordinary_character_map_is_still_read():
         b"begincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
         b"1 beginbfchar\n<48> <0048>\nendbfchar\nendcmap"
     )
-    from outlook_mcp.tools import _document_worker
+    assert "Hello" in worker_pdf(pdf("Hello", to_unicode=character_map))["text"]
 
-    assert "Hello" in _document_worker.pdf(pdf("Hello", to_unicode=character_map))["text"]
+
+def test_an_aes_protected_pdf_that_opens_without_a_password_is_read():
+    """pypdf 7 has no AES of its own and uses `cryptography` only from 43: with an older one
+    this file fails with DependencyError, where pypdf 6 read it. msal and azure-identity
+    accept `cryptography` 2.5, so the `documents` extra sets the floor itself."""
+    pypdf = pytest.importorskip("pypdf")
+    writer = pypdf.PdfWriter(clone_from=BytesIO(pdf("Printing only")))
+    writer.encrypt("", owner_password="owner", algorithm="AES-256")
+    file = BytesIO()
+    writer.write(file)
+    assert "Printing only" in worker_pdf(file.getvalue())["text"]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the stand-in decoder is a shell script")
@@ -518,11 +544,44 @@ def test_a_stream_marked_jbig2_is_never_handed_to_an_external_decoder(tmp_path):
         input=pdf("Hello", content_filter="/JBIG2Decode"),
         capture_output=True,
         env={"PATH": str(program.parent)},
+        timeout=60,
     )
     assert not ran.exists()
     assert json.loads(result.stdout) == {"failure": "DependencyError"}
     with pytest.raises(OutlookMCPError, match="a PDF feature this reader does not support"):
         mail_attachment_read._parser_result(result.stdout)
+
+
+def test_reading_a_pdf_leaves_pypdf_with_no_external_decoder(monkeypatch):
+    """The same guard on every platform, with no program to run: pypdf is told the host has
+    a `jbig2dec`, and the worker's `pdf()` must take that away before it reads anything."""
+    data = pdf("Hello", content_filter="/JBIG2Decode")
+    import pypdf
+    import pypdf.filters
+
+    from outlook_mcp.tools import _document_worker
+
+    started = []
+
+    def run(*args, **kwargs):
+        started.append(args)
+        return SimpleNamespace(stdout=b"", stderr=b"", returncode=0)
+
+    monkeypatch.setattr(pypdf.filters.subprocess, "run", run)
+    before = pypdf.get_configuration()
+
+    def read() -> tuple[str, str | None]:
+        pypdf.overwrite_configuration(jbig2dec_binary="jbig2dec-on-this-host")
+        try:
+            _document_worker.pdf(data)
+        except Exception as exc:
+            return type(exc).__name__, pypdf.get_configuration().jbig2dec_binary
+        return "read", pypdf.get_configuration().jbig2dec_binary
+
+    # In a copy of the context: neither setting reaches another test.
+    assert contextvars.copy_context().run(read) == ("DependencyError", None)
+    assert started == []
+    assert pypdf.get_configuration() is before
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group cleanup")
