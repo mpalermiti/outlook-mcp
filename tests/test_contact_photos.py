@@ -12,7 +12,6 @@ that reason, not because the bytes stopped looking like an image.
 
 from __future__ import annotations
 
-import builtins
 import inspect
 import json
 import os
@@ -35,6 +34,7 @@ from outlook_mcp.config import Config
 from outlook_mcp.errors import PermissionDeniedError, ReadOnlyError, ToolInputError
 from outlook_mcp.tools import contact_photos
 from outlook_mcp.tools.contact_photos import _MAX_PHOTO_BYTES, set_contact_photo
+from outlook_mcp.tools.mail_attachments import open_attachment
 
 CONTACT_ID = "AAMkAGContact123="
 
@@ -119,7 +119,7 @@ class _ReadSpy:
 
     def __call__(self, *args, **kwargs):
         self.opened += 1
-        handle = builtins.open(*args, **kwargs)
+        handle = open_attachment(*args, **kwargs)
         spy = self
         real_read = handle.read
 
@@ -131,10 +131,22 @@ class _ReadSpy:
         return handle
 
 
+def _lock(monkeypatch, name):
+    """Make opening the file called ``name`` fail the way a locked file does."""
+    real = os.open
+
+    def locked(path, *args, **kwargs):
+        if os.path.basename(os.fspath(path)) == name:
+            raise PermissionError(13, "Permission denied")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", locked)
+
+
 @pytest.fixture
 def read_spy(monkeypatch):
     spy = _ReadSpy()
-    monkeypatch.setattr(contact_photos, "open", spy, raising=False)
+    monkeypatch.setattr(contact_photos, "open_attachment", spy)
     return spy
 
 
@@ -290,10 +302,7 @@ async def test_an_unreadable_file_is_reported_not_crashed(cfg, monkeypatch):
     client, put = _client()
     name = _write(cfg, "locked.png", png())
 
-    def locked(*args, **kwargs):
-        raise PermissionError(13, "Permission denied")
-
-    monkeypatch.setattr(contact_photos, "open", locked, raising=False)
+    _lock(monkeypatch, name)
 
     with pytest.raises(ToolInputError, match="Could not open locked.png in attachments_dir"):
         await set_contact_photo(client, CONTACT_ID, name, config=cfg)
@@ -459,10 +468,7 @@ async def test_each_refusal_reaches_the_client_as_text(
     elif setup == "locked":
         _write(cfg, path, png())
 
-        def locked(*args, **kwargs):
-            raise PermissionError(13, "Permission denied")
-
-        monkeypatch.setattr(contact_photos, "open", locked, raising=False)
+        _lock(monkeypatch, path)
     elif setup == "resolver-oserror":
 
         def broken(*args, **kwargs):

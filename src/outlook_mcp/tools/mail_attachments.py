@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import base64
 import codecs
+import contextlib
+import errno
 import json
 import mimetypes
 import ntpath
 import os
 import re
+import stat
 import tempfile
+import time
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, NamedTuple
 from urllib.parse import quote
 
 from mcp.types import (
@@ -59,6 +63,36 @@ _UPLOAD_NOT_ATTACHED = (
 
 # Where resolving a path can reach the network — see _network_path_outside.
 _WINDOWS = os.name == "nt"
+
+# How open_attachment opens. A folder on the way is only passed through, so it is opened
+# for that alone where the platform has a flag for it (a folder the user may enter but not
+# list still works), never through a link. The file is opened without following a link.
+# O_NONBLOCK: the open never waits, and it changes nothing for reading a regular file.
+_OPEN_FOLDER = (
+    getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | (getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0))
+)
+_OPEN_FILE = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_NOCTTY", 0)
+    | getattr(os, "O_BINARY", 0)
+)
+# Whether a file can be opened one folder at a time, each name relative to the open folder
+# above it. Linux and macOS can. Windows cannot (no folder-relative open, no O_NOFOLLOW):
+# there open_attachment checks after opening instead, see _open_then_check.
+_OPENS_STEPWISE = (
+    os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+)
+# What an open that will not follow a link fails with when it meets one, by platform.
+_MET_A_LINK = (errno.ELOOP, errno.ENOTDIR, errno.EMLINK)
+# An open that never waits can find the file held by another program (a file server that
+# has lent it out, say). Asking is what makes the holder let go, so the open is tried
+# again after each of these waits, in seconds: about a sixth of a second in all, and
+# only for such a file.
+_BUSY_WAITS = (0.02, 0.05, 0.1)
 
 # `as_content=True` puts the attachment into the model's context rather than onto the disk,
 # so what it may return is capped. Over 10 MiB it is refused and save_path is the way.
@@ -198,6 +232,146 @@ def resolve_attachment_path(
     return str(resolved)
 
 
+def open_attachment(path: str, config: Config) -> BinaryIO:
+    """Open for reading a file whose path ``resolve_attachment_path`` returned.
+
+    Opens the file the check named. It starts at the attachments folder (at the file's
+    configured root for an environment-narrowed one, as the check does) and goes down
+    one folder at a time, each name opened relative to the folder above it, never
+    through a link and never upwards: a path that is not below that folder, or has
+    ``..`` in it, is refused. What it returns is a regular file: a link, a folder, a
+    pipe or a device is refused, and the open never waits. A link inside the folder
+    that resolves inside it still works, because the path given here is already the
+    resolved one.
+
+    Take size and content from the returned file, not from the path again. A refusal
+    is a ``ToolInputError`` (a ``ValueError``) that names the file and nothing above
+    it, and no file is left open after one.
+    """
+    file_root = config._attachments_file_root
+    root = Path(file_root) if file_root else _attachments_root(config.attachments_dir)
+    reason = "its path was not checked against this folder first"
+    fd = None
+    try:
+        parts = Path(path).relative_to(root).parts
+        if ".." in parts:
+            raise ValueError("a checked path has no '..' in it")
+        reason = "the file or a folder above it changed after its path was checked"
+        fd = _open_when_free(root, parts, path)
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            if hasattr(os, "O_NONBLOCK"):
+                os.set_blocking(fd, True)  # only the open had to be non-blocking
+            return os.fdopen(fd, "rb")
+        reason = "it is not a regular file"
+    except (OSError, RuntimeError, ValueError) as exc:
+        if isinstance(exc, BlockingIOError):
+            reason = "another program is using it, so try again"
+        elif isinstance(exc, OSError) and exc.errno not in _MET_A_LINK and exc.strerror:
+            # Any other failed open (missing, no permission) in the system's own words.
+            reason = exc.strerror
+    if fd is not None:
+        os.close(fd)
+    raise ToolInputError(f"Could not open {os.path.basename(path)} in attachments_dir: {reason}.")
+
+
+def _open_when_free(root: Path, parts: tuple[str, ...], path: str) -> int:
+    """A descriptor for ``path``, tried again briefly while another program holds the file.
+
+    The waits are short (``_BUSY_WAITS``) because they hold up everything else the server
+    is doing; a file still held after them is reported as in use.
+    """
+
+    def attempt() -> int:
+        return _open_stepwise(root, parts) if _OPENS_STEPWISE else _open_then_check(path)
+
+    for wait in _BUSY_WAITS:
+        try:
+            return attempt()
+        except BlockingIOError:
+            time.sleep(wait)
+    return attempt()
+
+
+def _open_stepwise(root: Path, parts: tuple[str, ...]) -> int:
+    """A descriptor for ``root/parts``, reached one name at a time and through no link."""
+    fd = os.open(root, _OPEN_FOLDER)
+    try:
+        for depth, part in enumerate(parts, 1):
+            below = os.open(part, _OPEN_FILE if depth == len(parts) else _OPEN_FOLDER, dir_fd=fd)
+            os.close(fd)
+            fd = below
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_then_check(path: str) -> int:
+    """A descriptor for ``path`` where it cannot be opened one folder at a time (Windows).
+
+    Python has no folder-relative open on Windows, so the comparison is made after
+    opening: Windows is asked for the path of the file that is now open, and it must be
+    the checked path. A drive that cannot say (some network and virtual drives) gets
+    the check that is left, that the path still resolves to itself, and is never
+    refused for that alone.
+    """
+    fd = os.open(path, _OPEN_FILE)
+    try:
+        opened = _path_of_open_file(fd)
+        if opened is None:
+            same = Path(path).resolve() == Path(path)
+        else:
+            same = Path(_without_long_prefix(opened)) == Path(_without_long_prefix(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    if not same:
+        os.close(fd)
+        raise ValueError("no longer the file at this path")
+    return fd
+
+
+def _path_of_open_file(fd: int) -> str | None:
+    """The path Windows gives for the open file ``fd``, or None where it gives none.
+
+    ``GetFinalPathNameByHandleW``, the call ``os.path.realpath`` makes for a path on
+    Windows, asked of the open file itself: links, short names and letter case come
+    back resolved, as they do in a checked path. None on a drive that does not
+    support the call, and off Windows.
+    """
+    try:
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        ask = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+        ask.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+        ask.restype = wintypes.DWORD
+        handle = msvcrt.get_osfhandle(fd)
+        size = 512
+        while True:
+            buffer = ctypes.create_unicode_buffer(size)
+            # 0: the normalized name with a drive letter, as realpath asks for it.
+            length = ask(handle, buffer, size, 0)
+            if length == 0:
+                return None
+            if length < size:
+                return buffer.value
+            size = length + 1  # too small: ``length`` is the room the path needs
+    except (ImportError, AttributeError, OSError, ValueError):
+        return None
+
+
+def _without_long_prefix(path: str) -> str:
+    r"""A Windows path without the ``\\?\`` it may carry: the call above always answers
+    with one, and ``realpath`` takes it off a checked path wherever it can."""
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
+
+
 def _file_attachment(name: str, content: bytes, content_type: str | None) -> Any:
     """Build a FileAttachment SDK object; the type defaults to a guess from the name."""
     from msgraph.generated.models.file_attachment import FileAttachment
@@ -210,11 +384,52 @@ def _file_attachment(name: str, content: bytes, content_type: str | None) -> Any
     return att
 
 
-def _make_inline_attachment(file_path: str) -> Any:
-    """Build a FileAttachment SDK object from a local file (<=3MB path)."""
-    with open(file_path, "rb") as f:
-        content = f.read()
-    return _file_attachment(os.path.basename(file_path), content, None)
+def _inline_attachment(file_path: str, file: BinaryIO) -> Any:
+    """Build a FileAttachment SDK object from an open file of at most 3 MiB.
+
+    The read is bounded: a file that is longer than its size said is refused, not read
+    whole.
+    """
+    name = os.path.basename(file_path)
+    content = file.read(_LARGE_FILE_THRESHOLD + 1)
+    if len(content) > _LARGE_FILE_THRESHOLD:
+        raise ValueError(
+            f"{name} grew past the inline limit of 3 MiB while it was being attached, so it "
+            "was not sent. Try again."
+        )
+    return _file_attachment(name, content, None)
+
+
+class OpenedFile(NamedTuple):
+    """A checked file once opened: ``inline`` is the attachment built from one of at most
+    3 MiB, ``file`` the still-open file of a larger one. ``size`` is the open file's."""
+
+    path: str
+    size: int
+    inline: Any = None
+    file: BinaryIO | None = None
+
+
+def open_attachments(
+    paths: list[str], config: Config, opened: contextlib.ExitStack
+) -> list[OpenedFile]:
+    """Open every checked path, in order, before a tool's first write to Graph.
+
+    A file that cannot be opened is refused here, so the call attaches nothing. Size
+    and size class come from the open file, never from its name. A file of at most
+    3 MiB is read and closed; a larger one stays open for its upload session, and
+    ``opened`` closes it however the tool's ``with`` block is left.
+    """
+    files = []
+    for path in paths:
+        file = opened.enter_context(open_attachment(path, config))
+        size = os.fstat(file.fileno()).st_size
+        if size > _LARGE_FILE_THRESHOLD:
+            files.append(OpenedFile(path, size, file=file))
+            continue
+        files.append(OpenedFile(path, size, inline=_inline_attachment(path, file)))
+        file.close()
+    return files
 
 
 def _require_something_to_attach(
@@ -790,10 +1005,14 @@ async def fetch_attachment(
 
 async def _upload_large_file(
     upload_url: str,
-    file_path: str,
+    file: BinaryIO,
     file_size: int,
 ) -> None:
     """Upload a large file in chunks via an upload session.
+
+    ``file`` is the open file from ``open_attachment`` and ``file_size`` its size as
+    opened (``os.fstat``): every chunk is read from that one open file, and no more than
+    ``file_size`` bytes of it are sent.
 
     Uses httpx to PUT chunks to the upload URL provided by Graph. Every chunk's reply is
     checked (#125): a refused chunk raises ``httpx.HTTPStatusError``, which
@@ -809,29 +1028,28 @@ async def _upload_large_file(
     status = None
     async with httpx.AsyncClient() as client:
         offset = 0
-        with open(file_path, "rb") as f:
-            while offset < file_size:
-                chunk = f.read(_UPLOAD_CHUNK_SIZE)
-                if not chunk:
-                    # The file shrank after its size was read. An empty PUT would carry a
-                    # backwards Content-Range, and a 2xx reply to it would never move ``offset``.
-                    raise GraphAPIError(
-                        0,
-                        "IncompleteUpload",
-                        f"The file changed while it was being uploaded: it ended after "
-                        f"{offset:,} of the {file_size:,} bytes Graph was told to expect.",
-                        action=_UPLOAD_NOT_ATTACHED,
-                    )
-                chunk_size = len(chunk)
-                end = offset + chunk_size - 1
-                headers = {
-                    "Content-Range": f"bytes {offset}-{end}/{file_size}",
-                    "Content-Length": str(chunk_size),
-                }
-                response = await client.put(upload_url, content=chunk, headers=headers)
-                response.raise_for_status()
-                status = response.status_code
-                offset += chunk_size
+        while offset < file_size:
+            chunk = file.read(min(_UPLOAD_CHUNK_SIZE, file_size - offset))
+            if not chunk:
+                # The file shrank after its size was read. An empty PUT would carry a
+                # backwards Content-Range, and a 2xx reply to it would never move ``offset``.
+                raise GraphAPIError(
+                    0,
+                    "IncompleteUpload",
+                    f"The file changed while it was being uploaded: it ended after "
+                    f"{offset:,} of the {file_size:,} bytes Graph was told to expect.",
+                    action=_UPLOAD_NOT_ATTACHED,
+                )
+            chunk_size = len(chunk)
+            end = offset + chunk_size - 1
+            headers = {
+                "Content-Range": f"bytes {offset}-{end}/{file_size}",
+                "Content-Length": str(chunk_size),
+            }
+            response = await client.put(upload_url, content=chunk, headers=headers)
+            response.raise_for_status()
+            status = response.status_code
+            offset += chunk_size
     if status not in (200, 201):
         raise GraphAPIError(
             status or 0,
@@ -924,16 +1142,6 @@ async def send_with_attachments(
             raise ToolInputError(f"Attachment file not found: {path}")
     inline = _inline_attachments(attachments)
 
-    # Partition files into small (inline) and large (upload session)
-    small_files = []
-    large_files = []
-    for path in attachment_paths:
-        file_size = os.path.getsize(path)
-        if file_size > _LARGE_FILE_THRESHOLD:
-            large_files.append((path, file_size))
-        else:
-            small_files.append(path)
-
     from msgraph.generated.models.body_type import BodyType
     from msgraph.generated.models.email_address import EmailAddress
     from msgraph.generated.models.importance import Importance
@@ -968,69 +1176,73 @@ async def send_with_attachments(
         msg.importance = importance_map.get(importance, Importance.Normal)
         return msg
 
-    if not large_files:
-        # All small — send inline via sendMail
-        from msgraph.generated.users.item.send_mail.send_mail_post_request_body import (
-            SendMailPostRequestBody,
-        )
-
+    with contextlib.ExitStack() as opened:
+        # Every file is open before anything is written, so one that cannot be opened
+        # sends nothing and leaves no draft behind. Files up to 3 MiB go inline, larger
+        # ones through an upload session.
+        files = open_attachments(attachment_paths, config, opened)
         msg = _build_message()
-        msg.attachments = [_make_inline_attachment(p) for p in small_files] + inline
+        msg.attachments = [f.inline for f in files if f.file is None] + inline
+        uploads = [f for f in files if f.file is not None]
 
-        request_body = SendMailPostRequestBody()
-        request_body.message = msg
-        request_body.save_to_sent_items = True
+        if not uploads:
+            # All small — send inline via sendMail
+            from msgraph.generated.users.item.send_mail.send_mail_post_request_body import (
+                SendMailPostRequestBody,
+            )
 
-        await call_without_replay(
-            lambda once: graph_client.me.send_mail.post(request_body, request_configuration=once),
-            outcome_unknown=MESSAGE_MAY_HAVE_BEEN_SENT,
-        )
-    else:
-        # Has large files — create draft, attach via upload sessions, then send
-        from msgraph.generated.models.attachment_item import AttachmentItem
-        from msgraph.generated.models.attachment_type import AttachmentType
-        from msgraph.generated.users.item.messages.item.attachments.create_upload_session.create_upload_session_post_request_body import (  # noqa: E501
-            CreateUploadSessionPostRequestBody,
-        )
+            request_body = SendMailPostRequestBody()
+            request_body.message = msg
+            request_body.save_to_sent_items = True
 
-        msg = _build_message()
-        # Attach small files inline on the draft
-        msg.attachments = [_make_inline_attachment(p) for p in small_files] + inline
+            await call_without_replay(
+                lambda once: graph_client.me.send_mail.post(
+                    request_body, request_configuration=once
+                ),
+                outcome_unknown=MESSAGE_MAY_HAVE_BEEN_SENT,
+            )
+        else:
+            # Has large files — create draft, attach via upload sessions, then send
+            from msgraph.generated.models.attachment_item import AttachmentItem
+            from msgraph.generated.models.attachment_type import AttachmentType
+            from msgraph.generated.users.item.messages.item.attachments.create_upload_session.create_upload_session_post_request_body import (  # noqa: E501
+                CreateUploadSessionPostRequestBody,
+            )
 
-        # Create draft message
-        draft = await graph_client.me.messages.post(msg)
+            # Create draft message, the small files inline on it
+            draft = await graph_client.me.messages.post(msg)
 
-        # Upload each large file. A failure from here on leaves the draft in Drafts, so the
-        # error names it (see _draft_left_behind).
-        try:
-            for file_path, file_size in large_files:
-                content_type, _ = mimetypes.guess_type(file_path)
-                att_item = AttachmentItem()
-                att_item.attachment_type = AttachmentType.File
-                att_item.name = os.path.basename(file_path)
-                att_item.size = file_size
-                att_item.content_type = content_type or "application/octet-stream"
+            # Upload each large file. A failure from here on leaves the draft in Drafts, so
+            # the error names it (see _draft_left_behind).
+            try:
+                for upload in uploads:
+                    content_type, _ = mimetypes.guess_type(upload.path)
+                    att_item = AttachmentItem()
+                    att_item.attachment_type = AttachmentType.File
+                    att_item.name = os.path.basename(upload.path)
+                    att_item.size = upload.size
+                    att_item.content_type = content_type or "application/octet-stream"
 
-                upload_body = CreateUploadSessionPostRequestBody()
-                upload_body.attachment_item = att_item
+                    upload_body = CreateUploadSessionPostRequestBody()
+                    upload_body.attachment_item = att_item
 
-                session = await graph_client.me.messages.by_message_id(
-                    draft.id
-                ).attachments.create_upload_session.post(upload_body)
+                    session = await graph_client.me.messages.by_message_id(
+                        draft.id
+                    ).attachments.create_upload_session.post(upload_body)
 
-                await _upload_large_file(session.upload_url, file_path, file_size)
-        except Exception as exc:
-            named = _draft_left_behind(exc, draft.id)
-            if named is exc:
-                raise
-            raise named from exc
+                    await _upload_large_file(session.upload_url, upload.file, upload.size)
+            except Exception as exc:
+                named = _draft_left_behind(exc, draft.id)
+                if named is exc:
+                    raise
+                raise named from exc
 
-        # Send the draft
-        send_builder = graph_client.me.messages.by_message_id(draft.id).send
-        await call_without_replay(
-            lambda once: send_builder.post(request_configuration=once),
-            outcome_unknown=MESSAGE_MAY_HAVE_BEEN_SENT,
-        )
+            # Send the draft
+            send_builder = graph_client.me.messages.by_message_id(draft.id).send
+            await call_without_replay(
+                lambda once: send_builder.post(request_configuration=once),
+                outcome_unknown=MESSAGE_MAY_HAVE_BEEN_SENT,
+            )
 
     return {
         "status": "sent",
@@ -1078,50 +1290,47 @@ async def attach_to_draft(
             raise ToolInputError(f"Attachment file not found: {path}")
     inline = _inline_attachments(attachments)
 
-    # Partition files into small (inline) and large (upload session)
-    small_files: list[str] = []
-    large_files: list[tuple[str, int]] = []
-    for path in attachment_paths:
-        file_size = os.path.getsize(path)
-        if file_size > _LARGE_FILE_THRESHOLD:
-            large_files.append((path, file_size))
-        else:
-            small_files.append(path)
-
-    if attachment_paths or inline:
-        # After the paths are confined and found, before anything is uploaded.
-        await require_draft(graph_client, draft_id, "outlook_attach_to_draft")
-
     attachment_ids: list[str] = []
     msg_builder = graph_client.me.messages.by_message_id(draft_id)
 
-    # Small files and inline content — POST each as an inline FileAttachment
-    for att in [_make_inline_attachment(p) for p in small_files] + inline:
-        created = await msg_builder.attachments.post(att)
-        if created is not None and getattr(created, "id", None):
-            attachment_ids.append(created.id)
+    with contextlib.ExitStack() as opened:
+        # Every file is open before Graph is asked anything, so one that cannot be opened
+        # attaches nothing. Files up to 3 MiB go inline, larger ones through an upload
+        # session.
+        files = open_attachments(attachment_paths, config, opened)
 
-    # Large files — upload session
-    if large_files:
-        from msgraph.generated.models.attachment_item import AttachmentItem
-        from msgraph.generated.models.attachment_type import AttachmentType
-        from msgraph.generated.users.item.messages.item.attachments.create_upload_session.create_upload_session_post_request_body import (  # noqa: E501
-            CreateUploadSessionPostRequestBody,
-        )
+        if attachment_paths or inline:
+            # After the paths are confined and found, before anything is uploaded.
+            await require_draft(graph_client, draft_id, "outlook_attach_to_draft")
 
-        for file_path, file_size in large_files:
-            content_type, _ = mimetypes.guess_type(file_path)
-            att_item = AttachmentItem()
-            att_item.attachment_type = AttachmentType.File
-            att_item.name = os.path.basename(file_path)
-            att_item.size = file_size
-            att_item.content_type = content_type or "application/octet-stream"
+        # Small files and inline content — POST each as an inline FileAttachment
+        for att in [f.inline for f in files if f.file is None] + inline:
+            created = await msg_builder.attachments.post(att)
+            if created is not None and getattr(created, "id", None):
+                attachment_ids.append(created.id)
 
-            upload_body = CreateUploadSessionPostRequestBody()
-            upload_body.attachment_item = att_item
+        # Large files — upload session
+        uploads = [f for f in files if f.file is not None]
+        if uploads:
+            from msgraph.generated.models.attachment_item import AttachmentItem
+            from msgraph.generated.models.attachment_type import AttachmentType
+            from msgraph.generated.users.item.messages.item.attachments.create_upload_session.create_upload_session_post_request_body import (  # noqa: E501
+                CreateUploadSessionPostRequestBody,
+            )
 
-            session = await msg_builder.attachments.create_upload_session.post(upload_body)
-            await _upload_large_file(session.upload_url, file_path, file_size)
+            for upload in uploads:
+                content_type, _ = mimetypes.guess_type(upload.path)
+                att_item = AttachmentItem()
+                att_item.attachment_type = AttachmentType.File
+                att_item.name = os.path.basename(upload.path)
+                att_item.size = upload.size
+                att_item.content_type = content_type or "application/octet-stream"
+
+                upload_body = CreateUploadSessionPostRequestBody()
+                upload_body.attachment_item = att_item
+
+                session = await msg_builder.attachments.create_upload_session.post(upload_body)
+                await _upload_large_file(session.upload_url, upload.file, upload.size)
 
     return {
         "status": "attached",

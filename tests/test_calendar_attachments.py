@@ -92,9 +92,10 @@ class TestAttachToEvent:
             "application/pdf",
         )
         assert item.attachment_type.value == "file"
-        upload.assert_awaited_once_with(
-            "https://outlook.office.com/upload/session", str(big.resolve()), _LARGE
-        )
+        url, file, size = upload.await_args.args
+        assert (url, size) == ("https://outlook.office.com/upload/session", _LARGE)
+        # The open file, not its path: opened before the session was asked for, closed after.
+        assert file.closed
         builder.attachments.post.assert_not_called()
         # No ID yet for an upload-session file: the shared helper does not read
         # the final chunk's response (#125).
