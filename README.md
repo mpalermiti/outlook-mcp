@@ -813,7 +813,7 @@ One server process serves one mailbox. To work against two accounts, register **
 
 Then run `outlook-mcp auth` once per instance, with the same env set, to write each auth record in its own directory. Each instance reads its own `config.json` (own `client_id`, `timezone`, permissions) from its own directory.
 
-**Only move the config directory — never `HOME`.** The token cache is not in it: it stays in the OS keyring, and on macOS every azure-identity cache on the host shares one Keychain item, coordinated through a signal file — on this server, `~/.IdentityService/outlook-mcp.nocae` (azure-identity appends `.nocae` to every non-CAE cache name; a CAE cache would be a different file over the same item). Both processes must keep consulting that same signal file so their cache writes lock and merge into the one shared entry — which is exactly what moving the config directory preserves and redirecting `HOME` (or the cache location) would break: two signal files that each believe they own the Keychain item overwrite each other's token. `OUTLOOK_MCP_CONFIG_DIR` deliberately moves only where config.json, the auth record, and attachments live; unset or empty keeps the default `~/.outlook-mcp`.
+**Only move the config directory — never `HOME`.** The token cache is not in it: it stays in the OS keyring, and on macOS every outlook-mcp instance shares one Keychain item (service `Microsoft.Developer.IdentityService`, account `outlook-mcp.nocae`), coordinated through a signal file of the same name, `~/.IdentityService/outlook-mcp.nocae` (azure-identity appends `.nocae` to the name of every non-CAE cache). Both processes must keep consulting that same signal file so their cache writes lock and merge into the one shared entry — which is exactly what moving the config directory preserves and redirecting `HOME` (or the cache location) would break: two signal files that each believe they own the Keychain item overwrite each other's token. `OUTLOOK_MCP_CONFIG_DIR` deliberately moves only where config.json, the auth record, and attachments live; unset or empty keeps the default `~/.outlook-mcp`.
 
 Since 1.29, to require a particular sign-in for an instance, add
 `"expected_username": "owner@example.com"` to that instance's `config.json`. Older versions ignore
@@ -988,7 +988,7 @@ When `allow_categories` is set, any tool in a non-allowed category returns a per
 
 **What happened.** outlook-mcp keeps your Microsoft sign-in in the Mac Keychain, through azure-identity, Microsoft's sign-in library. Version 1.27 of that library, released on Oct 26, 2026, saves sign-ins under a different Keychain entry. outlook-mcp 1.31.4 and earlier accepted any newer version of the library, so an install or upgrade from Oct 26 on picked up 1.27. It then looked in the new entry, found nothing, and reported "Not authenticated", although your sign-in was still in the Keychain.
 
-**The fix.** 1.32.0 keeps the library below 1.27, so outlook-mcp reads the original entry again. Only Macs were affected.
+**The fix.** 1.32.0 to 1.39.2 keep the library below 1.27, so they read the original entry. Later releases use 1.27 or newer and, the first time they start, copy your sign-in from the original entry to the new one. Only your own account's sign-in for your own app registration is copied, and the original entry is left as it was. Only Macs were affected.
 
 **What to do.**
 
@@ -997,9 +997,9 @@ uv tool upgrade outlook-graph-mcp    # or: pipx upgrade outlook-graph-mcp
 outlook-mcp status
 ```
 
-If it says `authenticated`, you're done. If it says `not authenticated`, run `outlook-mcp auth` once. That happens when you signed in again after Oct 26, often to get past this problem: that sign-in went to the new entry, which 1.32.0 doesn't read.
+If it says `authenticated`, you're done. If it says `not authenticated`, run `outlook-mcp auth` once. On 1.32.0 to 1.39.2 that happens when you signed in again after Oct 26, often to get past this problem: that sign-in went to the new entry, which those releases don't read. On a later release it happens when the sign-in could not be copied, for example because you answered "Deny" when macOS asked whether Python may read the Keychain entry; a copy that failed is tried again at the next start. It also happens when the sign-in that was copied has expired.
 
-**Next.** [#244](https://github.com/mpalermiti/outlook-mcp/issues/244) tracks reading a sign-in from either entry and moving it across, so the library can be updated again without signing anyone out.
+If both entries hold a sign-in for the same account, the one saved last is used.
 
 ### `me-token-to-replace is invalid` on every call
 
