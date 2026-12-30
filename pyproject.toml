@@ -42,6 +42,11 @@ dependencies = [
     # reads the two entries by the names 1.27 uses. The floor leaves one layout
     # to support: below it the copy would go where nothing reads it.
     "azure-identity>=1.27",
+    # `_mac_signin.py` reads and writes the Keychain entries through it, under
+    # its lock. azure-identity 1.27 needs the same version, so this changes no
+    # install; it is named because we import it, and without it the sign-in
+    # would quietly not be carried over.
+    "msal-extensions>=1.2",
     "pydantic>=2.0",
     # zoneinfo reads the host's IANA time zone database. Windows ships none at
     # all and slim Linux images (python:*-slim, Alpine) routinely omit

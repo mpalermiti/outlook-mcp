@@ -26,6 +26,9 @@ OTHER_USER = "00000000-0000-0000-bbbb-000000000002"
 USERNAME = "someone@example.com"
 OTHER_USERNAME = "someone.else@example.com"
 SCOPES = ["https://graph.microsoft.com/Mail.ReadWrite", "https://graph.microsoft.com/User.Read"]
+# A second sign-in of the same account and app, consented for less. MSAL files a
+# refresh token under its scope list, so the two are two entries.
+NARROW_SCOPES = ["https://graph.microsoft.com/Mail.Read", "https://graph.microsoft.com/User.Read"]
 
 REFRESH_TOKEN = "made-up-refresh-token-saved-under-1.26"
 ACCESS_TOKEN = "made-up-access-token-saved-under-1.26"
@@ -42,13 +45,16 @@ def client_info(user: str = USER) -> str:
 
 
 def record(
-    user: str = USER, client_id: str = CLIENT_ID, username: str = USERNAME
+    user: str = USER,
+    client_id: str = CLIENT_ID,
+    username: str = USERNAME,
+    authority: str = ENVIRONMENT,
 ) -> AuthenticationRecord:
     """The record `outlook-mcp auth` saved for that sign-in."""
     return AuthenticationRecord(
         tenant_id=TENANT,
         client_id=client_id,
-        authority=ENVIRONMENT,
+        authority=authority,
         home_account_id=home_account_id(user),
         username=username,
     )
@@ -64,6 +70,7 @@ def sign_in(
     written: int = 1_000_000,
     environment: str = ENVIRONMENT,
     family: str | None = None,
+    scopes: list[str] | None = None,
 ) -> msal.SerializableTokenCache:
     """Add one sign-in to `cache`, as MSAL does after a device-code flow."""
     response = {
@@ -80,7 +87,7 @@ def sign_in(
     cache.add(
         {
             "client_id": client_id,
-            "scope": SCOPES,
+            "scope": SCOPES if scopes is None else scopes,
             "token_endpoint": f"https://{environment}/consumers/oauth2/v2.0/token",
             "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
             "response": response,
