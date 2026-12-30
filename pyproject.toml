@@ -71,6 +71,11 @@ documents = [
     # per-line half of it). 7.4.0 to 7.4.2 add limits on text extraction and stream
     # filters. tests/test_readable_attachments.py checks what an install resolves.
     "pypdf>=7.4.2,<8",
+    # pypdf 7 reads AES-protected PDFs only with cryptography 43 or later: with an older
+    # one it falls back to its own code, which has no AES, where pypdf 6 still used it.
+    # msal and azure-identity, which bring cryptography, accept 2.5, so an environment
+    # that already holds an older one would keep it. No cap here: msal sets its own.
+    "cryptography>=43",
     "openpyxl>=3.1.5,<4",
     "defusedxml>=0.7.1,<1",
 ]
