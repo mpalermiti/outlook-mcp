@@ -39,3 +39,8 @@ RUN uv sync --locked --all-extras
 # keeps its token cache under $HOME/.IdentityService.
 ENV OUTLOOK_MCP_CONFIG_DIR=/config \
     HOME=/config
+
+# Says "this is the live-tests image". Its own build files (this file, its ignore
+# file, .gitignore) are not copied in, so tests/test_live_image.py, which checks
+# them, skips where this is set and they are missing. Set nowhere else.
+ENV OUTLOOK_MCP_LIVE_TESTS_IMAGE=1
