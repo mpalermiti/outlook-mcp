@@ -4,6 +4,14 @@ All notable changes to outlook-graph-mcp are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **A Mac keeps its sign-in when azure-identity moves to 1.27 (#244).** azure-identity, Microsoft's sign-in library, keeps the sign-in in the Mac Keychain. Up to 1.26 every app's sign-in was in one shared entry; from 1.27 outlook-mcp has an entry of its own, where a sign-in saved before isn't found. 1.32.0 held the library below 1.27 for that reason. outlook-mcp now needs 1.27 or newer and, the first time it starts, copies your sign-in from the shared entry to its own. It copies only the saved account's sign-in for your own app registration, and it never changes the shared entry, so other apps and an earlier outlook-mcp release still find what they saved. If both entries hold a sign-in for the same account, the one saved last is used. macOS may ask once whether Python may read the shared entry, as it did at any start before. If the copy fails, nothing changes, the server reports "Not authenticated" as before, and the next start tries again; `outlook-mcp auth` always works. `outlook-mcp logout` now names both entries, and still removes neither. Linux and Windows are unchanged.
+
+### Changed
+- **`azure-identity` 1.27 or newer is required** (was `>=1.25,<1.27`). `uv.lock` moves to 1.27.1.
+
 ## [1.39.2] — 2026-12-29
 
 ### Security

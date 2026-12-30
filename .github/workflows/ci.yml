@@ -68,6 +68,31 @@ jobs:
           uv run pytest tests/test_readable_attachments.py tests/test_document_paging.py
           tests/test_document_review_guards.py tests/test_document_followups.py -v
 
+  # The carry-over of a Mac sign-in to the Keychain entry azure-identity 1.27
+  # reads (#244). Every other job runs it over an in-memory Keychain; this one
+  # writes made-up tokens to the runner's own, the way 1.26 did, and reads them
+  # back the way 1.27 does. The variable below is the job's opt-in, and it is
+  # not enough alone: tests/conftest.py opens the Keychain only on a
+  # GitHub-hosted macOS runner with an empty home (real_keychain_allowed). With
+  # the variable set, the test fails where it would otherwise skip.
+  keychain-macos:
+    if: github.event_name != 'schedule'
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.5"
+          python-version: "3.13"
+      - run: uv sync --locked --all-extras
+      - name: Carry a made-up sign-in over in the runner's Keychain
+        env:
+          OUTLOOK_MCP_REAL_KEYCHAIN_TEST: "1"
+        run: >-
+          uv run pytest tests/test_mac_signin_real_keychain.py tests/test_mac_signin.py
+          tests/test_offline_isolation.py -v -rs
+
   # Guards the failure mode that shipped 1.12.0 and 1.13.0 broken for five weeks:
   # `mcp[cli]` was declared with no upper bound, mcp 2.0.0 removed
   # `mcp.server.fastmcp`, and every fresh `pip install` got a server that died on

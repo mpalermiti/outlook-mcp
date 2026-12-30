@@ -43,7 +43,15 @@ outlook-mcp is designed with security in mind:
   encrypted store is available (Linux without libsecret), the server refuses to
   persist the cache rather than fall back to cleartext; set
   `allow_unencrypted_token_cache: true` in `~/.outlook-mcp/config.json` to
-  accept plaintext storage instead.
+  accept plaintext storage instead. On macOS the cache is one Keychain item,
+  service `Microsoft.Developer.IdentityService`, account `outlook-mcp.nocae`,
+  shared by every outlook-mcp instance on the Mac. A sign-in saved under
+  azure-identity 1.26 or earlier is in that service's `MSALCache` account,
+  which every app using azure-identity shared. The first start copies it
+  across: only the entries of the saved sign-in's own account and app
+  registration, and never anything back. The shared item is only read, so the
+  earlier copy of the refresh token stays there until it expires. `logout`
+  removes neither.
 - **Delta cursors:** `delta_token` is caller-held state and is treated as
   untrusted input. Every URL that receives a Graph bearer token — the cursor and
   each `@odata.nextLink` — is parsed and required to be https on
