@@ -4,7 +4,7 @@ All notable changes to outlook-graph-mcp are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.39.2] — 2026-12-29
 
 ### Security
 - **The `documents` extra requires pypdf 7.4.2.** `outlook_read_attachment` parses PDFs with pypdf, and versions before 7.3.1 can use gigabytes of memory on a small PDF with a crafted font character map (GHSA-vxwm-8m4v-3m2w; 7.2.0, the version the advisory names, stops only part of it). The parse already runs in a worker that is stopped past 256 MiB or 30 seconds, so such a PDF failed that one read rather than the server. The floor was 6.21.4, below 7, so upgrading this package kept pypdf 6; it now moves it to 7.4.2 or later. The text read from some PDFs is spaced slightly differently under pypdf 7. A PDF that names a stream's filter by its short form (`/Fl` for `/FlateDecode`), which pypdf 6 read, is no longer read: it is reported as using a feature the reader does not support. The extra also requires cryptography 43 or later, which pypdf 7 needs to read an AES-protected PDF; msal and azure-identity accept older ones.

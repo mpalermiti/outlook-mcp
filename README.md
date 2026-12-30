@@ -244,6 +244,8 @@ More in [Intent tools](#intent-tools-early-preview--opt-in).
 
 ## What's new
 
+**1.39.2**: a security update for reading PDF attachments; it changes nothing unless you installed the `documents` extra. It moves to pypdf 7.4.2, since a small crafted PDF could make older versions use a lot of memory; the reader's own limits already kept that to one failed read. The reader also never runs another program on a PDF now. A few unusual PDFs that used to be read are reported as not supported.
+
 **1.39.1**: the link you get for a draft (`web_link`) opens it ready to edit. It used to open read-only on Outlook.com, and failed in new Outlook on a work account (from [@benjamin-di](https://github.com/benjamin-di)).
 
 **1.39.0**
