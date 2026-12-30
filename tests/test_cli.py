@@ -189,6 +189,14 @@ def test_logout_removes_this_instances_record_and_says_what_stays(capsys, monkey
     assert "outlook-mcp.nocae" in out
     assert "MSALCache" in out
     assert "left in place" in out
+    # In the reader's terms: which release saved it, not which library version.
+    assert "saved by outlook-mcp 1.39.2 or earlier" in " ".join(out.split())
+    assert "azure-identity" not in out
+    # How to remove a sign-in for good, and which entry never to delete.
+    said = " ".join(out.split())
+    assert "delete the outlook-mcp.nocae entry in Keychain Access" in said
+    assert "signs out every outlook-mcp instance on the Mac" in said
+    assert "Don't delete that one: other apps keep their sign-ins in it." in said
     assert "shared across apps" not in out
     assert "remove 'outlook-mcp'" not in out
 

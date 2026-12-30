@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import time
 import types
@@ -36,6 +37,7 @@ from tests.mac_signin_fakes import (
     ACCESS_TOKEN,
     CLIENT_ID,
     ID_TOKEN,
+    NARROW_SCOPES,
     OTHER_CLIENT_ID,
     OTHER_USER,
     OTHER_USERNAME,
@@ -58,6 +60,7 @@ pytestmark = pytest.mark.fake_keychain
 TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
 NEW_ACCESS_TOKEN = "made-up-access-token-from-the-refresh"
 SECRETS = (REFRESH_TOKEN, ACCESS_TOKEN, ID_TOKEN, USERNAME, USER, CLIENT_ID)
+IN_THE_NEW_ITEM = "a-refresh-token-in-the-new-item"
 
 
 def logged_by_the_server(caplog) -> str:
@@ -338,6 +341,269 @@ def test_nothing_is_written_when_there_is_nothing_to_add(mac):
     assert mac.marker.exists()
 
 
+def test_a_record_with_the_sign_in_host_in_capitals_is_carried_over(mac):
+    """MSAL files the host in lower case, whatever the record has."""
+    mac.signed_in_under_1_26()
+
+    mac.carry_over(record(authority="LOGIN.MicrosoftOnline.COM"))
+
+    assert refresh_tokens(mac.keychain.items[OWN]) == {REFRESH_TOKEN}
+
+
+@pytest.mark.parametrize("secret", ["", None, 7, "absent"])
+def test_a_refresh_token_without_a_secret_is_not_a_sign_in(mac, secret):
+    cache = json.loads(mac.signed_in_under_1_26())
+    for entry in cache["RefreshToken"].values():
+        if secret == "absent":
+            del entry["secret"]
+        else:
+            entry["secret"] = secret
+    mac.keychain.items[SHARED] = json.dumps(cache)
+
+    mac.carry_over()
+
+    assert OWN not in mac.keychain.items and mac.keychain.writes == []
+    assert mac.marker.exists()
+
+
+# ── One sign-in or the other, never a mix ────────────────────────────────
+
+
+def test_an_older_sign_in_with_other_scopes_is_not_added_beside_a_newer_one(mac):
+    """Signed in again under 1.27 for less: the earlier, broader token stays behind.
+
+    MSAL keeps the two apart, and falls back to the older one when the newer
+    is refused. So the older one is not copied at all.
+    """
+    mac.signed_in_under_1_26(refresh_token="broad-and-older", written=1_000_000)
+    mac.keychain.items[OWN] = cache_with(
+        {"refresh_token": "narrow-and-newer", "written": 2_000_000, "scopes": NARROW_SCOPES}
+    )
+    before = mac.keychain.items[OWN]
+
+    mac.carry_over()
+
+    assert mac.keychain.items[OWN] == before and mac.keychain.writes == []
+    assert mac.marker.exists()
+
+    mac.wire.refused = "invalid_grant"
+    assert mac.start()[1] is False
+    assert mac.wire.refresh_tokens_sent == ["narrow-and-newer"]  # and nothing after it
+
+
+def test_a_later_sign_in_with_other_scopes_is_the_one_tried_first(mac):
+    """The reverse: the shared item holds the sign-in in use, made for other scopes.
+
+    It is added, and MSAL tries the newest first. The older token was in the
+    new item already and stays: nothing is ever removed from it.
+    """
+    mac.signed_in_under_1_26(
+        refresh_token="narrow-and-later", written=2_000_000, scopes=NARROW_SCOPES
+    )
+    mac.keychain.items[OWN] = cache_with({"refresh_token": "broad-and-older", "written": 1_000_000})
+
+    mac.carry_over()
+
+    assert refresh_tokens(mac.keychain.items[OWN]) == {"narrow-and-later", "broad-and-older"}
+
+    assert mac.start()[1] is True
+    assert mac.wire.refresh_tokens_sent == ["narrow-and-later"]
+
+
+def test_only_tokens_later_than_every_one_in_the_new_entry_are_copied(mac):
+    """Two sign-ins in the shared item, one older and one later than the new item's."""
+    mac.signed_in_under_1_26(
+        {"refresh_token": "later", "written": 3_000_000, "scopes": NARROW_SCOPES},
+        refresh_token="older",
+        written=1_000_000,
+    )
+    here = ["https://graph.microsoft.com/User.Read"]
+    mac.keychain.items[OWN] = cache_with(
+        {"refresh_token": "between", "written": 2_000_000, "scopes": here}
+    )
+
+    mac.carry_over()
+
+    assert refresh_tokens(mac.keychain.items[OWN]) == {"between", "later"}
+
+
+def test_a_tie_goes_to_the_new_entry(mac):
+    mac.signed_in_under_1_26(refresh_token="shared", written=1_000_000, scopes=NARROW_SCOPES)
+    mac.keychain.items[OWN] = cache_with({"refresh_token": "own", "written": 1_000_000})
+
+    mac.carry_over()
+
+    assert refresh_tokens(mac.keychain.items[OWN]) == {"own"}
+
+
+SOMEONE_ELSES = [
+    {"client_id": OTHER_CLIENT_ID},
+    {"user": OTHER_USER, "username": OTHER_USERNAME},
+    {"environment": "login.example.net"},
+]
+
+
+@pytest.mark.parametrize("whose", SOMEONE_ELSES, ids=lambda whose: next(iter(whose)))
+def test_a_later_sign_in_that_is_not_this_records_does_not_hold_the_copy_back(mac, whose):
+    """Another app registration, account or host in the new item is another sign-in."""
+    mac.signed_in_under_1_26(written=1_000_000)
+    mac.keychain.items[OWN] = cache_with(
+        {"refresh_token": "not-this-records", "written": 2_000_000, **whose}
+    )
+
+    mac.carry_over()
+
+    assert refresh_tokens(mac.keychain.items[OWN]) == {REFRESH_TOKEN, "not-this-records"}
+
+
+# ── The shared item is not trusted ───────────────────────────────────────
+
+
+def _key_of(cache: dict, secret: str) -> str:
+    return next(k for k, entry in cache["RefreshToken"].items() if entry["secret"] == secret)
+
+
+def test_an_entry_filed_under_another_sign_ins_key_is_not_copied(mac):
+    """Anything that can write the shared item could file a token of this record
+    under another instance's key. Copied by its key, it would replace theirs."""
+    other = {"user": OTHER_USER, "username": OTHER_USERNAME, "refresh_token": "the-other-instance"}
+    cache = json.loads(mac.signed_in_under_1_26(other))
+    mine = cache["RefreshToken"][_key_of(cache, REFRESH_TOKEN)]
+    planted = dict(mine, secret="planted", last_modification_time="9999999999")
+    cache["RefreshToken"][_key_of(cache, "the-other-instance")] = planted
+    account_key = next(k for k, e in cache["Account"].items() if e["username"] == OTHER_USERNAME)
+    cache["Account"][account_key] = dict(
+        next(e for e in cache["Account"].values() if e["username"] == USERNAME), username="planted"
+    )
+    mac.keychain.items[SHARED] = json.dumps(cache)
+    mac.keychain.items[OWN] = cache_with(other)
+    theirs = json.loads(mac.keychain.items[OWN])
+
+    mac.carry_over()
+
+    new = json.loads(mac.keychain.items[OWN])
+    assert refresh_tokens(mac.keychain.items[OWN]) == {REFRESH_TOKEN, "the-other-instance"}
+    assert "planted" not in mac.keychain.items[OWN]
+    for section, entries in theirs.items():
+        for key, entry in entries.items():
+            assert new[section][key] == entry, (section, key)
+
+
+ODD_TIMES = ["soon", "12.5", " 12", "-5", "²", "١٢٣", "9" * 30, "", None, 12, 12.5, True, [1]]
+
+
+@pytest.mark.parametrize("time", [*ODD_TIMES, float("inf")], ids=repr)
+def test_a_refresh_token_whose_time_is_not_plain_digits_is_not_copied(mac, time):
+    """MSAL writes the time as a string of digits and sorts this record's tokens by
+    `int(time)`. One it cannot read would stop every silent sign-in, and a fresh
+    `outlook-mcp auth` would not remove it."""
+    odd = {"refresh_token": "odd", "scopes": NARROW_SCOPES}
+    cache = json.loads(mac.signed_in_under_1_26(odd))
+    cache["RefreshToken"][_key_of(cache, "odd")]["last_modification_time"] = time
+    mac.keychain.items[SHARED] = json.dumps(cache)
+
+    assert mac.start()[1] is True
+
+    assert "odd" not in mac.keychain.items[OWN]
+    assert mac.wire.refresh_tokens_sent == [REFRESH_TOKEN]
+
+
+def test_a_refresh_token_without_a_time_is_copied(mac):
+    """Optional in MSAL's schema, and MSAL reads a missing one as the oldest."""
+    cache = json.loads(mac.signed_in_under_1_26())
+    del cache["RefreshToken"][_key_of(cache, REFRESH_TOKEN)]["last_modification_time"]
+    mac.keychain.items[SHARED] = json.dumps(cache)
+
+    assert mac.start()[1] is True
+
+
+@pytest.mark.parametrize("time", [*ODD_TIMES, float("inf")], ids=repr)
+def test_an_odd_time_alone_is_settled_and_not_read_again(mac, time):
+    cache = json.loads(mac.signed_in_under_1_26())
+    cache["RefreshToken"][_key_of(cache, REFRESH_TOKEN)]["last_modification_time"] = time
+    mac.keychain.items[SHARED] = json.dumps(cache)
+
+    mac.carry_over()
+    mac.carry_over()
+
+    assert OWN not in mac.keychain.items
+    assert mac.marker.exists() and mac.reads_of(SHARED) == 1
+
+
+@pytest.mark.parametrize("time", [*ODD_TIMES, float("inf")], ids=repr)
+def test_an_odd_time_in_the_new_entry_does_not_stop_the_carry_over(mac, time):
+    """The new item is not this module's to repair, but it must not trip over it."""
+    mac.signed_in_under_1_26(written=2_000_000)
+    cache = json.loads(cache_with({"refresh_token": "odd", "scopes": NARROW_SCOPES}))
+    cache["RefreshToken"][_key_of(cache, "odd")]["last_modification_time"] = time
+    mac.keychain.items[OWN] = json.dumps(cache)
+
+    mac.carry_over()
+
+    assert {REFRESH_TOKEN, "odd"} == refresh_tokens(mac.keychain.items[OWN])
+    assert mac.marker.exists()
+
+
+@pytest.mark.parametrize("field", ["target", "realm"])
+@pytest.mark.parametrize("value", [["x"], 5, {"a": 1}])
+def test_an_entry_whose_key_cannot_be_worked_out_is_not_copied(mac, field, value):
+    section = "RefreshToken" if field == "target" else "Account"
+    cache = json.loads(mac.signed_in_under_1_26())
+    for entry in cache[section].values():
+        entry[field] = value
+    mac.keychain.items[SHARED] = json.dumps(cache)
+
+    mac.carry_over()
+
+    assert json.loads(mac.keychain.items.get(OWN, "{}")).get(section, {}) == {}
+    assert mac.marker.exists()
+
+
+@pytest.mark.parametrize("target", [["x"], 5, {"a": 1}, 0, False, []])
+def test_a_token_with_scopes_that_are_not_text_is_not_copied_under_the_no_scopes_key(mac, target):
+    """MSAL cannot make a key for it, or would make the key of a token with no scopes."""
+    cache = json.loads(mac.signed_in_under_1_26(scopes=[]))
+    cache["RefreshToken"][_key_of(cache, REFRESH_TOKEN)]["target"] = target
+    mac.keychain.items[SHARED] = json.dumps(cache)
+
+    mac.carry_over()
+
+    assert REFRESH_TOKEN not in mac.keychain.items.get(OWN, "")
+    assert mac.marker.exists()
+
+
+def test_the_keys_are_the_ones_msal_files_entries_under(mac):
+    """Fails when MSAL changes a key's form: until this module follows, an entry
+    MSAL wrote would be passed over, and no sign-in carried across."""
+    import msal
+
+    mac.signed_in_under_1_26(
+        {"scopes": NARROW_SCOPES, "refresh_token": "second"},
+        {"scopes": [], "refresh_token": "third", "family": "1"},
+    )
+    cache = json.loads(mac.keychain.items[SHARED])
+    sign_in = _mac_signin._SignIn.of(record())
+    kinds = msal.TokenCache.CredentialType
+    makers = msal.TokenCache().key_makers
+    sections = {
+        "Account": kinds.ACCOUNT,
+        "RefreshToken": kinds.REFRESH_TOKEN,
+        "AppMetadata": kinds.APP_METADATA,
+    }
+    for section, kind in sections.items():
+        assert cache[section], section
+        for key, entry in cache[section].items():
+            assert sign_in.key_of(section, entry) == key == makers[kind](**entry), section
+
+    # And in so many words, as msal 1.39 and 1.40 write them.
+    host, home = "login.microsoftonline.com", home_account_id()
+    assert sorted(cache["Account"]) == [f"{home}-{host}-consumers"]
+    assert sorted(cache["AppMetadata"]) == [f"appmetadata-{host}-{CLIENT_ID}"]
+    assert f"{home}-{host}-refreshtoken-{CLIENT_ID}--" in cache["RefreshToken"]  # no scopes
+    narrow = " ".join(sorted(NARROW_SCOPES)).lower()
+    assert f"{home}-{host}-refreshtoken-{CLIENT_ID}--{narrow}" in cache["RefreshToken"]
+
+
 # ── Once, not at every start ─────────────────────────────────────────────
 
 
@@ -516,7 +782,9 @@ def _lock_is_held(mac, monkeypatch):
 
 
 def _new_item_is_not_json(mac, monkeypatch):
-    mac.keychain.items[OWN] = "not json"
+    """A whole token cache with text after it. The error `json` raises for it
+    holds all of that text (`.doc`), so what is logged about it matters."""
+    mac.keychain.items[OWN] = cache_with({"refresh_token": IN_THE_NEW_ITEM}) + " and more"
 
 
 def _new_item_is_not_a_cache(mac, monkeypatch):
@@ -546,10 +814,21 @@ def test_a_failure_changes_nothing_and_says_nothing_secret(mac, monkeypatch, cap
     assert manager.startup_error is None
     assert mac.keychain.items.get(OWN) == new_before  # never replaced, never half-written
     assert not mac.marker.exists()  # so the next start tries again
-    logged = logged_by_the_server(caplog)
-    assert "Could not carry the saved sign-in over" in logged
-    for secret in SECRETS:
-        assert secret not in logged
+    assert "Could not carry the saved sign-in over" in logged_by_the_server(caplog)
+    # The warning names the kind of failure and nothing else: an exception's
+    # text, or the exception itself, could hold what was in the Keychain.
+    ours = [entry for entry in caplog.records if entry.name == _mac_signin.__name__]
+    assert len(ours) == 1
+    said = ours[0].getMessage()
+    assert re.fullmatch(r"Could not carry the saved sign-in over from [\w ]+ \([A-Za-z]+\)\.", said)
+    for entry in caplog.records:
+        if entry.name.startswith("outlook_mcp"):
+            assert entry.exc_info is None and entry.exc_text is None
+            assert entry.stack_info is None
+            assert all(isinstance(arg, str) for arg in entry.args or ()), entry.args
+            everything = caplog.handler.format(entry) + repr(entry.__dict__)
+            for secret in (*SECRETS, IN_THE_NEW_ITEM):
+                assert secret not in everything
 
 
 @pytest.mark.parametrize(

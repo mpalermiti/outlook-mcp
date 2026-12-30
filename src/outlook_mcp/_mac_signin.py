@@ -18,12 +18,25 @@ sign-in record:
   ones.
 - The shared item is only ever read. Other apps use it, and a downgrade to an
   earlier release needs it as it was.
+- The shared item is not trusted: any program of the user's can write it. An
+  entry is copied only under the key MSAL itself files it under, so one filed
+  under another sign-in's key cannot replace that sign-in. A refresh token is
+  copied only when its time is missing or plain digits, because MSAL sorts a
+  record's tokens by that time and one it cannot read stops every sign-in.
 - The new item is shared by every outlook-mcp instance on the Mac, so it is
   merged into under the lock azure-identity's own cache takes, never replaced.
-  An entry already there is kept. The one exception is a refresh token of the
-  same record that the shared item holds a later copy of. Every release from
-  1.32.0 to this one read the shared item, so on the first start after the
-  upgrade that later copy is the sign-in in use.
+  Nothing is removed from it, and an account or app entry already there is
+  kept.
+- One sign-in or the other, never a mix. A refresh token is copied only when
+  it was written after every refresh token the new item already holds for the
+  record. Every release from 1.32.0 to 1.39.2 read the shared item, so on the
+  first start after the upgrade a later token there is the sign-in in use, and
+  MSAL tries the newest first. An older one stays behind: MSAL keeps tokens for
+  different scope lists apart and falls back from one to the next, so an older
+  token copied beside a newer sign-in could be used in its place. A later one
+  made for another scope list is added beside the token the new item holds,
+  and that older token stays as MSAL's second choice: taking it out on the
+  shared item's word would let a planted entry sign the user out.
 - When the shared item has been looked at, a marker file next to the record
   says so, and the Keychain is not read for it again: reading an item another
   program created can make macOS ask for permission. The marker names the
@@ -67,6 +80,9 @@ _NOT_CAE = ".nocae"
 _ACCOUNT = "Account"
 _REFRESH_TOKEN = "RefreshToken"
 _APP_METADATA = "AppMetadata"
+
+# When MSAL wrote a refresh token: a string of digits, seconds since 1970.
+_TIME = "last_modification_time"
 
 Cache = dict[str, Any]
 
@@ -120,13 +136,44 @@ class _SignIn:
         secret = entry.get("secret")
         return entry.get("client_id") == self.client_id and isinstance(secret, str) and bool(secret)
 
-    def entries_in(self, cache: Cache) -> dict[str, dict[str, dict]]:
+    def key_of(self, section: str, entry: dict) -> str | None:
+        """The key MSAL files this sign-in's entry under, or None when a part is not text.
+
+        MSAL's own forms (`TokenCache.key_makers`), written out here because they
+        decide what may be copied; a test holds them to the installed MSAL.
+        """
+        if section == _APP_METADATA:
+            return f"appmetadata-{self.environment}-{self.client_id}"
+        last = entry.get("realm" if section == _ACCOUNT else "target")
+        if last is None:
+            last = ""
+        if not isinstance(last, str):
+            return None
+        middle = [] if section == _ACCOUNT else [_REFRESH_TOKEN, self.client_id, ""]
+        return "-".join([self.home_account_id, self.environment, *middle, last]).lower()
+
+    def entries_in(self, cache: Cache, *, to_copy: bool = False) -> dict[str, dict[str, dict]]:
+        """This sign-in's entries in a cache, as MSAL would find them.
+
+        With `to_copy`, only those safe to put in another item: filed under
+        MSAL's own key, and a refresh token only with a time MSAL can sort by.
+        """
         found: dict[str, dict[str, dict]] = {}
         for section in (_ACCOUNT, _REFRESH_TOKEN, _APP_METADATA):
             entries = cache.get(section)
             if isinstance(entries, dict):
-                found[section] = {k: v for k, v in entries.items() if self.owns(section, v)}
+                found[section] = {
+                    key: entry
+                    for key, entry in entries.items()
+                    if self.owns(section, entry)
+                    and (not to_copy or self._may_copy(section, key, entry))
+                }
         return found
+
+    def _may_copy(self, section: str, key: str, entry: dict) -> bool:
+        if key != self.key_of(section, entry):
+            return False
+        return section != _REFRESH_TOKEN or _TIME not in entry or _is_plain_time(entry[_TIME])
 
     def stamp(self, record_path: Path) -> str:
         """Names this sign-in as the record file holds it now, without repeating it."""
@@ -213,7 +260,7 @@ def _copy(sign_in: _SignIn, cache_name: str) -> bool:
     # the shared item, and no other process should wait on a dialog.
     signed_in = _is_a_sign_in(sign_in.entries_in(_read(own_item)))
     try:
-        ours = sign_in.entries_in(_read_shared(shared_item))
+        ours = sign_in.entries_in(_read_shared(shared_item), to_copy=True)
     except Exception:
         if signed_in:
             # Most likely "Deny" to that dialog. There is a sign-in to use, so
@@ -226,7 +273,7 @@ def _copy(sign_in: _SignIn, cache_name: str) -> bool:
     os.makedirs(os.path.dirname(signal), exist_ok=True)
     with CrossPlatLock(lock_file(cache_name)):
         cache = _read(own_item)  # again: another process may have written since
-        if not _merge(cache, ours):
+        if not _merge(cache, ours, sign_in):
             return False
         # The only write to the Keychain in this module, and never to the shared
         # item. It also touches the signal file, so running caches read again.
@@ -266,8 +313,15 @@ def _read(item: Any) -> Cache:
     return cache
 
 
-def _merge(cache: Cache, ours: dict[str, dict[str, dict]]) -> bool:
-    """Add `ours` to `cache`, keeping what it holds. True when it changed."""
+def _merge(cache: Cache, ours: dict[str, dict[str, dict]], sign_in: _SignIn) -> bool:
+    """Add `ours` to `cache`, removing nothing from it. True when it changed.
+
+    An account or app entry is added when its key is free. A refresh token is
+    added, or put in place of the one under its key, only when it was written
+    after every refresh token `cache` already holds for the sign-in.
+    """
+    held_tokens = sign_in.entries_in(cache).get(_REFRESH_TOKEN, {})
+    newest_held = max((_written(token) for token in held_tokens.values()), default=-1)
     changed = False
     for section, entries in ours.items():
         if not entries:
@@ -276,21 +330,26 @@ def _merge(cache: Cache, ours: dict[str, dict[str, dict]]) -> bool:
         if not isinstance(held, dict):
             raise ValueError("not a token cache")
         for key, entry in entries.items():
-            if key not in held or _is_later(section, entry, held[key]):
+            if section == _REFRESH_TOKEN:
+                wanted = _written(entry) > newest_held
+            else:
+                wanted = key not in held
+            if wanted:
                 held[key] = entry
                 changed = True
     return changed
 
 
-def _is_later(section: str, entry: dict, held: Any) -> bool:
-    """Whether `entry` is a refresh token written after the one held under its key."""
-    if section != _REFRESH_TOKEN:
-        return False
-    return _written(entry) > _written(held)
+def _is_plain_time(value: Any) -> bool:
+    """A time as MSAL writes it: digits only, and no more of them than a time has.
+
+    `int()` takes more than that (a sign, spaces, other scripts' digits) and
+    refuses a very long run of digits; MSAL writes none of those.
+    """
+    return isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 20
 
 
 def _written(entry: Any) -> int:
-    try:
-        return int(entry["last_modification_time"])
-    except (KeyError, TypeError, ValueError):
-        return 0
+    """When a refresh token was written; one without a readable time counts as oldest."""
+    value = entry.get(_TIME) if isinstance(entry, dict) else None
+    return int(value) if _is_plain_time(value) else 0

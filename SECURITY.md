@@ -49,9 +49,13 @@ outlook-mcp is designed with security in mind:
   azure-identity 1.26 or earlier is in that service's `MSALCache` account,
   which every app using azure-identity shared. The first start copies it
   across: only the entries of the saved sign-in's own account and app
-  registration, and never anything back. The shared item is only read, so the
-  earlier copy of the refresh token stays there until it expires. `logout`
-  removes neither.
+  registration, and never anything back. The shared item is not trusted: an
+  entry is copied only under the key MSAL itself gives it, so it cannot
+  replace another sign-in, and a refresh token only when it is later than
+  every one outlook-mcp's own item already holds for that sign-in. The shared
+  item is only read, so the earlier copy of the refresh token stays there
+  until it expires. `logout` removes neither, and says how to remove
+  outlook-mcp's own item by hand.
 - **Delta cursors:** `delta_token` is caller-held state and is treated as
   untrusted input. Every URL that receives a Graph bearer token — the cursor and
   each `@odata.nextLink` — is parsed and required to be https on

@@ -999,7 +999,7 @@ outlook-mcp status
 
 If it says `authenticated`, you're done. If it says `not authenticated`, run `outlook-mcp auth` once. On 1.32.0 to 1.39.2 that happens when you signed in again after Oct 26, often to get past this problem: that sign-in went to the new entry, which those releases don't read. On a later release it happens when the sign-in could not be copied, for example because you answered "Deny" when macOS asked whether Python may read the Keychain entry; a copy that failed is tried again at the next start. It also happens when the sign-in that was copied has expired.
 
-If both entries hold a sign-in for the same account, the one saved last is used.
+At that first start, if both entries hold a sign-in for the same account, the one saved last is used. Once the copy has been made, the original entry is not read again for that sign-in.
 
 ### `me-token-to-replace is invalid` on every call
 
