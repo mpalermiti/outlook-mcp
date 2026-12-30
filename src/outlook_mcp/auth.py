@@ -14,6 +14,7 @@ from azure.identity import (
     TokenCachePersistenceOptions,
 )
 
+from outlook_mcp import _mac_signin
 from outlook_mcp.config import DEFAULT_CONFIG_DIR, Config, _ensure_dir, atomic_write
 from outlook_mcp.errors import (
     AccountLockedError,
@@ -70,6 +71,9 @@ SCOPES_READONLY = [
 
 CACHE_NAME = "outlook-mcp"
 AUTH_RECORD_FILE = "auth_record.json"
+# Written on a Mac once the sign-in this instance's record names needs nothing
+# from the Keychain entry azure-identity used before 1.27 (`_mac_signin.py`).
+CARRIED_OVER_FILE = "mac_signin_carried_over"
 
 
 def _unencrypted_fallback_will_be_used() -> bool:
@@ -188,6 +192,10 @@ def _auth_record_path() -> Path:
     # config.json wherever OUTLOOK_MCP_CONFIG_DIR has moved the settings
     # directory — this must stay the only place the record location is decided.
     return Path(DEFAULT_CONFIG_DIR) / AUTH_RECORD_FILE
+
+
+def _carried_over_path() -> Path:
+    return Path(DEFAULT_CONFIG_DIR) / CARRIED_OVER_FILE
 
 
 def _save_auth_record(record: AuthenticationRecord) -> None:
@@ -396,6 +404,9 @@ class AuthManager:
             raise AccountMismatchError()
         if record:
             _save_auth_record(record)
+            # This sign-in went to the entry 1.27 reads, and is the newest
+            # there is: nothing older is worth carrying over for this record.
+            _mac_signin.settle(record, record_path=_auth_record_path(), marker=_carried_over_path())
 
         self.credential = cred
         print("Authenticated successfully.")
@@ -432,6 +443,17 @@ class AuthManager:
             self.startup_error = ClientIdMismatchError(self.config.client_id, saved_client_id)
             logger.warning("%s", self.startup_error)
             return False
+
+        # On a Mac, a sign-in saved under azure-identity 1.26 or earlier sits in
+        # a Keychain entry 1.27 does not read. Copy it across first, once. Only
+        # here, after the checks above: what they refuse is never copied, and
+        # after `logout` there is no record to copy for.
+        _mac_signin.carry_over(
+            record,
+            cache_name=CACHE_NAME,
+            record_path=_auth_record_path(),
+            marker=_carried_over_path(),
+        )
 
         try:
             cred = self._make_credential(auth_record=record, silent=True)
@@ -487,13 +509,17 @@ class AuthManager:
         """Clear in-memory credentials and remove this instance's auth record.
 
         The OS-level encrypted cache (Keychain item / DPAPI file / libsecret
-        entry that azure-identity maintains) is shared across apps and is NOT
-        touched — its tokens age out on their own. Callers report that part;
-        this stays mechanical.
+        entry that azure-identity maintains) is shared by every outlook-mcp
+        instance and is NOT touched — its tokens age out on their own. Nor is
+        the Keychain item other apps share, where a Mac may still hold a sign-in
+        saved before azure-identity 1.27 (`_mac_signin.py`). Callers report that
+        part; this stays mechanical.
         """
         self.credential = None
         path = _auth_record_path()
         removed = path.exists()
         if removed:
             path.unlink()
+        # The note that this record's sign-in was carried over goes with it.
+        _carried_over_path().unlink(missing_ok=True)
         return {"status": "logged_out", "record_removed": removed}

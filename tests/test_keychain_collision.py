@@ -2,31 +2,31 @@
 
 How the cache really works, from azure-identity's own persistence layer:
 
-- On macOS, every persisted azure-identity cache on the host — this server's,
-  Visual Studio's, the Azure CLI's — serializes into ONE Keychain item:
-  service ``Microsoft.Developer.IdentityService``, account ``MSALCache``.
-  ``TokenCachePersistenceOptions(name=...)`` does NOT buy a second Keychain
-  item. It buys a distinct *signal file* — on disk
-  ``~/.IdentityService/outlook-mcp.nocae``: azure-identity appends a
-  suffix to every cache name (``.nocae`` non-CAE, ``.cae`` CAE), so the
-  name keys the signal file, never the storage —
-  which is the lock-and-merge coordinator: a credential whose signal file
-  says "changed" reloads the shared item, merges its accounts, and writes the
-  whole view back under a lock. Windows (a DPAPI file per name) and Linux
-  (libsecret keyed by name) really do key storage by name; macOS does not.
-  The comment must not claim more for a cache name than that.
+- From azure-identity 1.27, a named cache on macOS is a Keychain item of its
+  own: service ``Microsoft.Developer.IdentityService``, account the cache's
+  file name. azure-identity appends a suffix to every cache name (``.nocae``
+  non-CAE, ``.cae`` CAE), so this server's is ``outlook-mcp.nocae``. Up to 1.26
+  every cache on the host shared one item, account ``MSALCache``;
+  ``_mac_signin.py`` carries a sign-in over from it (``test_mac_signin.py``).
+  Windows (a DPAPI file per name) and Linux (libsecret keyed by name) always
+  keyed storage by name.
+- Beside the item is a *signal file* of the same name, on disk
+  ``~/.IdentityService/outlook-mcp.nocae``, which is the lock-and-merge
+  coordinator: a credential whose signal file says "changed" reloads the item,
+  merges its accounts, and writes the whole view back under a lock.
 
-That fact makes the one-process-per-account design (each instance sets
-``OUTLOOK_MCP_CONFIG_DIR``) correct only while two invariants hold, and this
-suite holds them offline:
+Every outlook-mcp instance on a host (each sets ``OUTLOOK_MCP_CONFIG_DIR``)
+uses the one cache name, so they share that item on purpose. The
+one-process-per-account design is correct only while these invariants hold, and
+this suite holds them offline:
 
-1. every credential writes through the ONE cache name — one signal file, so
-   every writer goes through the same lock-and-merge into the one item;
-2. authenticating instance B must not evict instance A: with one shared name,
-   B's save serializes a view that *includes* A's account; giving each
-   instance its own name (the tempting "isolation") makes B load an empty
-   view instead, and B's save clobbers the shared item — a bug no mock of
-   Graph can see, because it happens entirely inside the cache;
+1. every credential writes through the ONE cache name: one item and one signal
+   file, so every writer goes through the same lock-and-merge. It is also the
+   name a sign-in is carried over to from 1.26, and the name every existing
+   install's sign-in is saved under; another name finds neither;
+2. authenticating instance B must not evict instance A: B's save serializes a
+   view that *includes* A's account, a property no mock of Graph can see,
+   because it lives entirely inside the cache;
 3. each instance's AuthenticationRecord is what pins which identity in the
    merged item its credential serves — the record, not the client, selects
    the account.
@@ -58,30 +58,30 @@ IDENTITIES = {
 
 
 class _MacKeychainStore:
-    """Persistence with macOS Keychain semantics: ONE shared slot.
+    """Persistence with macOS Keychain semantics, as azure-identity 1.27 uses it.
 
-    ``load(name)`` is what a credential named ``name`` sees when it opens the
-    cache: the shared slot when ``name``'s signal file exists (that name has
-    written before), an empty cache otherwise. ``save(name, cache)`` replaces
-    the shared slot with the caller's serialized view — there is nothing else
-    to write to — and creates ``name``'s signal file. The name never keys the
-    storage; it only keys the signal file. That is the whole collision.
+    One slot per cache name. ``load(name)`` is what a credential named ``name``
+    sees when it opens the cache: that name's slot when its signal file exists
+    (the name has been written before), an empty cache otherwise.
+    ``save(name, cache)`` replaces the name's slot with the caller's serialized
+    view and creates its signal file. Instances that share a name share a slot,
+    and each save carries the whole of it.
     """
 
     def __init__(self) -> None:
-        self._slot: dict[str, str] = {}  # home_account_id -> access token
+        self._slots: dict[str, dict[str, str]] = {}  # name -> home_account_id -> token
         self._signal_files: set[str] = set()
         self.written_names: list[str] = []  # audit: the name given to each save
         self.constructed_cache_names: list[str] = []  # audit: per construction
 
     def load(self, name: str) -> dict[str, str]:
         if name in self._signal_files:
-            return dict(self._slot)
+            return dict(self._slots.get(name, {}))
         return {}
 
     def save(self, name: str, cache: dict[str, str]) -> None:
         self.written_names.append(name)
-        self._slot = dict(cache)
+        self._slots[name] = dict(cache)
         self._signal_files.add(name)
 
 
@@ -93,7 +93,7 @@ class _FakeDeviceCodeCredential:
     ``authentication_record`` / ``disable_automatic_authentication`` /
     ``prompt_callback``, then asked for tokens via ``get_token(scope)``.
 
-    Token semantics mirror azure-identity + MSAL over the shared item:
+    Token semantics mirror azure-identity + MSAL over the item the instances share:
 
     - a credential with an ``authentication_record`` serves exactly that
       record's identity, whatever ``client_id`` it was constructed with —
@@ -263,9 +263,9 @@ def test_every_write_goes_through_the_one_cache_name(monkeypatch, tmp_path):
     with its own settings directory constructing its credential the way a
     second deployed server would.
 
-    A distinct name per instance would not isolate anything on macOS — the
-    Keychain item is the same — it would only split the signal file, and each
-    writer would then reload-through-its-own-lock believing it owns the item.
+    A distinct name per instance would be a second cache: its own item and its
+    own signal file, holding none of the sign-ins saved under this name, by this
+    release or carried over from azure-identity 1.26.
     """
     two = _TwoInstances(monkeypatch)
 
@@ -281,10 +281,12 @@ def test_every_write_goes_through_the_one_cache_name(monkeypatch, tmp_path):
 def test_second_instance_does_not_evict_the_first(monkeypatch):
     """Invariant 2: auth B after A, then a restart of A: BOTH still work.
 
-    With per-instance cache names this is the live-only macOS failure: B's
-    first save serialized a cache that had never seen A over the shared
-    item, and A's silent refresh came back empty. Here that runs offline, so
-    the regression cannot ship quietly again.
+    Each save writes the whole item, so B's must carry A's account with it.
+    Up to azure-identity 1.26, per-instance cache names broke this on macOS and
+    only a live run showed it: B's first save serialized a cache that had never
+    seen A over the one item every name shared, and A's silent refresh came
+    back empty. Here that runs offline, so the regression cannot ship quietly
+    again.
     """
     two = _TwoInstances(monkeypatch)
 

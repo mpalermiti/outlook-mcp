@@ -34,12 +34,14 @@ from tests.conftest import (
     is_loopback,
     is_offline,
     needs_dns,
+    real_keychain_allowed,
     selects_a_live_tier,
 )
 from tests.live_guard import OWN_MAILBOX_ENV
 
 CLIENT_ID = "00000000-0000-0000-0000-000000000000"
 REAL_SETTINGS = os.path.realpath(os.path.expanduser("~/.outlook-mcp"))
+REAL_HOME = os.path.realpath(os.path.expanduser("~"))  # read at import, before any test
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -171,6 +173,133 @@ def test_a_loopback_connection_is_allowed():
 )
 def test_what_counts_as_loopback(host, loopback):
     assert is_loopback(host) is loopback
+
+
+# ── The macOS Keychain (#244) ────────────────────────────────────────────
+
+
+def test_the_mac_carry_over_is_off_unless_a_test_asks_for_a_keychain():
+    from outlook_mcp import _mac_signin
+
+    assert _mac_signin.on_a_mac() is False
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="msal_extensions.osx loads only on macOS")
+def test_on_a_mac_every_call_into_the_keychain_is_replaced():
+    """Called with no arguments: the real functions would refuse that before doing anything."""
+    import msal_extensions.osx as osx
+
+    calls = [getattr(osx.Keychain, name) for name in ("__enter__", "get_generic_password")]
+    calls.append(osx.Keychain.set_generic_password)
+    calls += [value for name, value in vars(osx).items() if name.startswith("_SECURITY_KEYCHAIN")]
+    assert len(calls) >= 8  # the three methods, and each Security function the module binds
+    for call in calls:
+        with expect_breach() as caught:
+            call()
+        assert "Keychain" in str(caught.value)
+
+
+@pytest.mark.fake_keychain
+def test_a_fake_keychain_test_gets_a_keychain_and_a_home_of_its_own():
+    home = os.path.expanduser("~")
+    assert os.path.realpath(home) != REAL_HOME
+    assert os.listdir(home) == []
+
+    store = msal_extensions.KeychainPersistence(
+        os.path.join(home, ".IdentityService", "cache"), "a service", "an account"
+    )
+    store.save("made up")
+
+    assert store.load() == "made up"
+    assert sys.modules["msal_extensions.osx"].store.items == {
+        ("a service", "an account"): "made up"
+    }
+
+
+@pytest.mark.fake_keychain
+def test_a_fake_keychain_test_has_the_real_calls_replaced_too():
+    if sys.platform != "darwin":
+        pytest.skip("msal_extensions.osx loads only on macOS")
+    import importlib.util
+
+    assert sys.modules["msal_extensions.osx"].__spec__ is None  # the stand-in
+    spec = importlib.util.find_spec("msal_extensions.persistence")
+    real = Path(spec.origin).with_name("osx.py")
+    assert real.is_file()
+    # The real module was loaded first, and what it calls the Keychain with is refused.
+    assert msal_extensions.osx is not sys.modules["msal_extensions.osx"]
+    with expect_breach():
+        msal_extensions.osx.Keychain.get_generic_password()
+
+
+@pytest.mark.fake_keychain
+def test_a_fake_keychain_test_may_not_open_a_cache_file_outside_its_home(tmp_path):
+    with expect_breach():
+        msal_extensions.KeychainPersistence(str(tmp_path / "signal"), "a service", "an account")
+    with expect_breach():
+        msal_extensions.FilePersistence(str(tmp_path / "cache"))
+
+
+@pytest.mark.fake_keychain
+@pytest.mark.parametrize("store", ["LibsecretPersistence", "FilePersistenceWithDataProtection"])
+def test_a_fake_keychain_test_may_open_no_other_store(store):
+    with expect_breach():
+        getattr(msal_extensions, store)(os.path.join(os.path.expanduser("~"), "cache"))
+
+
+@pytest.mark.fake_keychain
+def test_a_fake_keychain_test_still_has_no_network():
+    with expect_breach():
+        socket.getaddrinfo("outlook-mcp-offline-guard-test.invalid", 443)
+
+
+HOSTED_MAC = ("darwin", dict(conftest.HOSTED_RUNNER))
+
+
+def test_the_real_keychain_opens_for_a_hosted_mac_runner_that_asks(tmp_path):
+    platform, environ = HOSTED_MAC
+    assert real_keychain_allowed(environ, platform, str(tmp_path))
+
+
+@pytest.mark.parametrize("name", sorted(conftest.HOSTED_RUNNER))
+@pytest.mark.parametrize("value", [None, "", "0", "false", "self-hosted", "TRUE"])
+def test_one_sign_of_a_hosted_runner_missing_keeps_the_real_keychain_shut(tmp_path, name, value):
+    platform, environ = HOSTED_MAC
+    environ = {key: held for key, held in environ.items() if key != name}
+    if value is not None:
+        environ[name] = value
+    assert not real_keychain_allowed(environ, platform, str(tmp_path))
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_the_real_keychain_is_a_macs(tmp_path, platform):
+    assert not real_keychain_allowed(HOSTED_MAC[1], platform, str(tmp_path))
+
+
+@pytest.mark.parametrize("left_behind", [".IdentityService", ".outlook-mcp"])
+def test_a_home_someone_signed_in_from_keeps_the_real_keychain_shut(tmp_path, left_behind):
+    (tmp_path / left_behind).mkdir()
+    platform, environ = HOSTED_MAC
+    assert not real_keychain_allowed(environ, platform, str(tmp_path))
+
+
+def test_the_computer_running_this_suite_is_not_let_through_by_accident():
+    """True on a developer's Mac and in every CI job but the one that asks."""
+    if os.environ.get(conftest.REAL_KEYCHAIN_ENV) == "1":
+        pytest.skip("this job asked for the real Keychain")
+    assert not real_keychain_allowed()
+    assert conftest.real_keychain_run is False
+
+
+def test_the_real_keychain_marker_alone_opens_nothing(monkeypatch):
+    monkeypatch.setattr(conftest, "real_keychain_run", False)
+    assert conftest._keychain_of(_Item("real_keychain")) == "refused"
+    assert conftest._keychain_of(_Item()) == "refused"
+    assert conftest._keychain_of(_Item("fake_keychain")) == "fake"
+
+    monkeypatch.setattr(conftest, "real_keychain_run", True)
+    assert conftest._keychain_of(_Item("real_keychain")) == "real"
+    assert conftest._keychain_of(_Item()) == "refused"  # still only the test that is marked
 
 
 # ── A breach fails the test even when the exception is swallowed ─────────
