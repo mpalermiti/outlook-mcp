@@ -244,6 +244,12 @@ More in [Intent tools](#intent-tools-early-preview--opt-in).
 
 ## What's new
 
+**1.40.0**
+
+- **A Mac stays signed in.** Microsoft's sign-in library keeps sign-ins in a new place since its version 1.27. outlook-mcp now needs that version, and copies your sign-in over the first time it starts. macOS may ask once whether Python may read the old entry ([more](#not-authenticated-after-upgrading-macos)).
+- **Attachments go out as they were when they were opened.** Every file is opened before anything is written, so one that can't be opened stops the call, is named in the error, and leaves no half-finished draft. Files in your attachments folder are also opened more carefully.
+- **Approval summaries stay whole with emoji and symbols in them** (intent tools, still an opt-in preview).
+
 **1.39.2**: a security update for reading PDF attachments; it changes nothing unless you installed the `documents` extra. It moves to pypdf 7.4.2, since a small crafted PDF could make older versions use a lot of memory; the reader's own limits already kept that to one failed read. The reader also never runs another program on a PDF now. A few unusual PDFs that used to be read are reported as not supported.
 
 **1.39.1**: the link you get for a draft (`web_link`) opens it ready to edit. It used to open read-only on Outlook.com, and failed in new Outlook on a work account (from [@benjamin-di](https://github.com/benjamin-di)).
@@ -281,15 +287,6 @@ What you get:
 Know before you use it: accepting one day of a series nobody has answered, or marking it tentative, makes Outlook mark the rest of the series tentative. The summary says so. In one of three live runs, two of ten answers within one series were refused and reported as `failed`; the cause is open, so check the results. The [CHANGELOG](https://github.com/mpalermiti/outlook-mcp/blob/main/CHANGELOG.md) has the details.
 
 Also new, with or without the intent tools: `outlook_read_message` returns a message's Message-ID. If your `allow_categories` has `calendar_write` but not `mail_send`, upgrade: the check meant to refuse changes on someone else's calendar was reading the wrong calendar, and is fixed.
-
-**1.37.1** (intent tools, still an opt-in preview): `outlook_find` marks mail that came through a mailing list, so your agent can tell a promotion from personal mail. In our tests, "Delete promotional email older than 30 days" now gets done in 11 of 12 runs, up from 1 of 6. It still shows you the plan first.
-
-**1.37.0** (intent tools, still an opt-in preview):
-
-- **Send, once you approve.** `outlook_send` sends a draft `outlook_compose` wrote, after you approve a summary that names every recipient by address and shows the files and the start of the text. A draft changed since is refused.
-- **Rules that keep working, once you approve.** A tidy plan can now add an inbox rule or a Focused Inbox setting that keeps acting on new mail. Its summary starts "From now on, without asking: …", and `outlook_carry_out_far_reaching` carries it out.
-- **Undo takes the rule away.** `outlook_undo` deletes a rule a tidy made, if it's still as tidy made it, and still puts the messages back when you've already deleted the rule yourself.
-- In Claude Code, answer these approvals with "Yes", not "Yes, and don't ask again" ([why](https://github.com/mpalermiti/outlook-mcp/blob/main/SECURITY.md#security-design)).
 
 Every earlier change is in the [CHANGELOG](https://github.com/mpalermiti/outlook-mcp/blob/main/CHANGELOG.md).
 
@@ -988,7 +985,7 @@ When `allow_categories` is set, any tool in a non-allowed category returns a per
 
 **What happened.** outlook-mcp keeps your Microsoft sign-in in the Mac Keychain, through azure-identity, Microsoft's sign-in library. Version 1.27 of that library, released on Oct 26, 2026, saves sign-ins under a different Keychain entry. outlook-mcp 1.31.4 and earlier accepted any newer version of the library, so an install or upgrade from Oct 26 on picked up 1.27. It then looked in the new entry, found nothing, and reported "Not authenticated", although your sign-in was still in the Keychain.
 
-**The fix.** 1.32.0 to 1.39.2 keep the library below 1.27, so they read the original entry. Later releases use 1.27 or newer and, the first time they start, copy your sign-in from the original entry to the new one. Only your own account's sign-in for your own app registration is copied, and the original entry is left as it was. Only Macs were affected.
+**The fix.** 1.32.0 to 1.39.2 keep the library below 1.27, so they read the original entry. 1.40.0 and later use 1.27 or newer and, the first time they start, copy your sign-in from the original entry to the new one. Only your own account's sign-in for your own app registration is copied, and the original entry is left as it was. Only Macs were affected.
 
 **What to do.**
 
