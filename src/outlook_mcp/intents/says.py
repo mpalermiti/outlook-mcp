@@ -10,8 +10,9 @@ P-UI1 measured that prompt: at 80x24 a client shows the arguments whole and push
 the top off-screen, so
 
 - every line fits in **70 columns** (``SAYS_MAX_WIDTH``), measured as the prompt
-  draws it: wide East Asian characters take two, combining marks none, and ``"`` and
-  ``\\`` two, since the prompt draws each line as a JSON string (``\\"``, ``\\\\``);
+  draws it (``display_width``): wide East Asian characters take two, combining marks
+  none, ``"`` and ``\\`` two, since the prompt draws each line as a JSON string
+  (``\\"``, ``\\\\``), and eight what it can draw as a code point (``<U+200D>``);
 - there are at most **8 lines** (``SAYS_MAX_LINES``); bulk plans aggregate, and a plan
   that can't show what it does in 8 is refused, never cut. It was 10 until Claude Code
   2.1.346, which draws two more rows on an act tool's approval prompt ("This tool: …"
@@ -34,11 +35,13 @@ else (``joins_emoji``): a variation selector or a skin tone right after an emoji
 airplane and U+FE0F), a keycap (1, U+FE0F, U+20E3), and a zero-width joiner between two
 emoji (man, U+200D, woman, U+200D, girl: a family), at most three in one emoji, the most
 any has. An emoji is one of Unicode's (``_EMOJI_RANGES``), not any symbol, so a circled
-letter joins nothing. So bounded, one emoji is at most 19 columns wide. A cut falls
-between whole emoji, or, when even the first piece is wider than the slot, inside it,
-so the slot always shows how the text starts. Each part is measured as if drawn alone
-(a selector as one more column, a joiner as one, a regional indicator as two), so a
-terminal that doesn't join them still fits the line.
+letter joins nothing. So bounded, one emoji is at most 64 columns wide as counted. A
+cut falls between whole emoji, or, when even the first piece is wider than the slot,
+inside it, so the slot always shows how the text starts. Each part is measured as wide
+as the prompt may draw it (a selector or a joiner as the eight columns of its code
+point, a regional indicator as two): which emoji a client joins is its own table, so
+the line fits whether it joins them or not. A plain emoji, a flag or a skin tone costs
+what it did; a title of many selectors or joiners is cut sooner.
 
 **Right-to-left subjects.** A Hebrew or Arabic subject needs no format character to
 reorder a line: under the bidi algorithm, digits and punctuation right after it join
@@ -77,7 +80,8 @@ SAYS_MAX_WIDTH = 70
 PROMPT_WIDTH = 62
 SLOT_MAX_WIDTH = 60
 # Narrower than this, a subject can't tell one event from another: the template is wrong.
-SLOT_MIN_WIDTH = 8
+# The least a slot is given: the widest one character counts (``display_width``) and "…".
+SLOT_MIN_WIDTH = 9
 
 # Fixed openings (§5.1, §5.4). Anything that deletes, keeps acting or can't be
 # undone goes first (`compose_says(first=…)`).
@@ -89,11 +93,21 @@ OPEN, CLOSE = "«", "»"
 # private use, unassigned, line and paragraph separators.
 _DROPPED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 # Invisible characters that aren't "format": the combining grapheme joiner, Hangul and
-# Khmer fillers, Mongolian selectors, the braille blank and the variation selectors.
+# Khmer fillers, Mongolian selectors, the braille blank, the variation selectors, and the
+# Brahmi number joiner and the Khitan filler, two marks that draw nothing. With them, the
+# marks Unicode 17 added (``_NEWER_MARKS``): the approval prompt measured in P-UI1 draws
+# none of them on its letter, and a Python before 3.15 has them as unassigned.
+_NEWER_MARKS = (
+    (0x1ACF, 0x1ADD), (0x1AE0, 0x1AEB), (0x10EFA, 0x10EFB), (0x11B60, 0x11B60),
+    (0x11B62, 0x11B64), (0x11B66, 0x11B66), (0x1E6E3, 0x1E6E3), (0x1E6E6, 0x1E6E6),
+    (0x1E6EE, 0x1E6EF), (0x1E6F5, 0x1E6F5),
+)  # fmt: skip
 _INVISIBLE = frozenset(
     "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2800\u3164\uffa0"
+    "\U0001107f\U00016fe4"
     + "".join(chr(c) for c in range(0xFE00, 0xFE10))
     + "".join(chr(c) for c in range(0xE0100, 0xE01F0))
+    + "".join(chr(c) for first, last in _NEWER_MARKS for c in range(first, last + 1))
 )
 # The guillemets, and brackets that look like them, so a subject can't seem to close
 # the slot and start server text of its own.
@@ -148,6 +162,33 @@ _EMOJI_STARTS = tuple(first for first, _ in _EMOJI_RANGES)
 # was drawn up to 88, on two rows. Nothing else a line may hold is escaped: control,
 # separator and surrogate characters never reach one (``_check_line``).
 _DRAWN_ESCAPED = frozenset('"\\')
+# P-UI1 on Claude Code 2.1.355 and 2.1.358 (2026-12-31): the prompt draws some of what a
+# line may hold as its code point, "<U+200D>", eight columns for any of these. A selector
+# and a joiner are drawn so outside the emoji the client's own table knows, so each is
+# counted as written out wherever it stands. ``_AS_CODE_POINT`` is always drawn so: a
+# Hangul vowel or final letter that stands apart from its syllable (NFC leaves no other
+# kind), and three letters (the Bengali anji, the Kannada spacing candrabindu, Malayalam
+# ttta). It draws "<" that way too where the text already reads like a code point
+# ("<U+0041>").
+_WRITTEN_OUT = 8
+_AS_CODE_POINT = (
+    (0x0980, 0x0980), (0x0C80, 0x0C80), (0x0D3A, 0x0D3A), (0x1160, 0x11FF), (0xD7B0, 0xD7FF),
+)  # fmt: skip
+_READS_AS_CODE_POINT = ("U+", "u+")
+# Two columns on the prompt, whatever this Python's Unicode table says: wide since
+# Unicode 16 (the Yijing symbols, Tai Xuan Jing and the counting rods), the emoji that
+# take a skin tone and are narrow in Unicode's table (☝ ⛹ ✌ ✍ and five more), and what
+# the prompt draws wide on its own (two Khmer signs, the two-em and three-em dashes,
+# eight circled numbers, two symbols beside the sports emoji).
+_DRAWN_WIDE = (
+    (0x17A4, 0x17A4), (0x17D8, 0x17D8), (0x261D, 0x261D), (0x2630, 0x2637),
+    (0x268A, 0x268F), (0x26F9, 0x26F9), (0x270C, 0x270D), (0x2E3A, 0x2E3B),
+    (0x3248, 0x324F), (0x4DC0, 0x4DFF), (0x1D300, 0x1D356), (0x1D360, 0x1D376),
+    (0x1F3CB, 0x1F3CC), (0x1F574, 0x1F575), (0x1F590, 0x1F590), (0x1F93B, 0x1F93B),
+    (0x1F946, 0x1F946),
+)  # fmt: skip
+# Marks that take a column of their own in newer Unicode tables than some Pythons have.
+_SPACING_NOW = frozenset("\u1734\U0001171e")
 
 
 def _is_mark(char: str) -> bool:
@@ -218,26 +259,46 @@ def joins_emoji(before: str, char: str, after: str) -> bool:
     return False
 
 
+def _among(code: int, ranges: tuple[tuple[int, int], ...]) -> bool:
+    """Whether ``code`` is in one of ``ranges``, which are sorted."""
+    found = bisect_right(ranges, (code, 0x10FFFF)) - 1
+    return found >= 0 and code <= ranges[found][1]
+
+
+def _drawn_wide(char: str) -> bool:
+    return unicodedata.east_asian_width(char) in ("W", "F") or _among(ord(char), _DRAWN_WIDE)
+
+
 def display_width(text: str) -> int:
     """Columns ``text`` takes on an approval prompt, measured so it is never less than
-    drawn: 2 for wide and fullwidth, 0 for combining, and 2 for ``"`` and ``\\``, which the
-    prompt draws escaped (``_DRAWN_ESCAPED``). An emoji sequence counts each part as if
-    drawn alone (N2): a variation selector 1 (it can widen a one-column symbol to two),
-    a zero-width joiner 1, and a regional indicator 2 (half a flag, or a letter alone)."""
+    drawn (P-UI1; the table is in the contracts, §5.1):
+
+    - 2 for wide and fullwidth (``_drawn_wide``), and for ``"`` and ``\\``, which the
+      prompt draws escaped (``_DRAWN_ESCAPED``);
+    - 0 for a mark drawn on its letter, 1 for a keycap's, and a spacing mark as any
+      other character;
+    - an emoji sequence part by part, each as wide as the prompt may draw it: a
+      variation selector and a zero-width joiner ``_WRITTEN_OUT``, a skin tone 2, and a
+      regional indicator 2 (half a flag, or a letter alone);
+    - ``_WRITTEN_OUT`` for what is in ``_AS_CODE_POINT``, and for ``<`` before ``U+``.
+    """
     width = 0
-    for char in text:
+    for n, char in enumerate(text):
+        code = ord(char)
         if char in _DRAWN_ESCAPED:
             width += 2
-            continue
-        if char in _SELECTORS:
+        elif char in _SELECTORS or char == ZWJ or _among(code, _AS_CODE_POINT):
+            width += _WRITTEN_OUT
+        elif char == "<" and text[n + 1 : n + 3] in _READS_AS_CODE_POINT:
+            width += _WRITTEN_OUT
+        elif char == _KEYCAP or char in _SPACING_NOW:
             width += 1
+        elif _is_mark(char):
             continue
-        if unicodedata.combining(char) or _is_mark(char):
-            continue
-        if ord(char) in _REGIONAL_INDICATORS:
+        elif code in _REGIONAL_INDICATORS:
             width += 2
-            continue
-        width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        else:
+            width += 2 if _drawn_wide(char) else 1
     return width
 
 
@@ -259,14 +320,15 @@ def _clusters(text: str) -> list[str]:
 
 
 def _fitting(pieces: Iterable[str], room: int) -> list[str]:
-    """The first of ``pieces`` that fit ``room`` columns together."""
-    kept, used = [], 0
+    """The first of ``pieces`` that fit ``room`` columns together, measured joined: a
+    character's width can depend on what follows it (``display_width``)."""
+    kept: list[str] = []
+    shown = ""
     for piece in pieces:
-        step = display_width(piece)
-        if used + step > room:
+        if display_width(shown + piece) > room:
             break
         kept.append(piece)
-        used += step
+        shown += piece
     return kept
 
 

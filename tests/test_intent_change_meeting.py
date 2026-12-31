@@ -36,6 +36,7 @@ from outlook_mcp.intents.ids import IdFamily
 from outlook_mcp.intents.says import PROMPT_WIDTH, SAYS_MAX_LINES, display_width
 from outlook_mcp.intents.undo import plan_undo
 from outlook_mcp.permissions import CATEGORY_CALENDAR_WRITE, CATEGORY_MAIL_SEND
+from tests.approval_prompt_model import drawn_width
 from tests.intent_fakes import error, letter, page
 from tests.intent_schedule_fakes import HOST, KIDS, PRIMARY, SHARED, MeetingBox, utc
 from tests.intent_tidy_fakes import ACCOUNT, NOW, ZONE
@@ -1618,6 +1619,8 @@ HOSTILE = {
     "wide": "\u6771\u4eac" * 60,
     "empty": "",
     "invisible": "\u200b\u200d",
+    "text-style hearts": "\u2764\ufe0e" * 100,
+    "joined faces": "\u200d".join(["\U0001f600"] * 4) * 30,
 }
 
 
@@ -1635,8 +1638,23 @@ async def test_a_hostile_subject_stays_in_its_slot(box, plan_store, case, subjec
     assert [x for i, x in enumerate(says) if i != 1] == [x for i, x in enumerate(plain) if i != 1]
     for line in says:
         assert display_width(line) <= PROMPT_WIDTH and line[0].isascii() and line[0].isalpha()
+        assert drawn_width(line) <= PROMPT_WIDTH
     assert says[1].count("«") <= 1 and says[1].count("»") <= 1
     assert not set("\u202e\u2066\n\r\u200b") & set("".join(says))
+
+
+@pytest.mark.parametrize("subject", ["text-style hearts", "joined faces"])
+async def test_an_invitation_titled_in_emoji_parts_is_answered_under_the_summary_it_showed(
+    box, plan_store, subject
+):
+    """The plan's lines, counted as the prompt draws them (P-UI1, 2026-12-31), are the
+    ones the act tool takes back."""
+    box.invitation(1, subject=HOSTILE[subject])
+    env = await plan(box, plan_store, "accept")
+    assert env["outcome"] == "planned"
+    assert all(drawn_width(line) <= PROMPT_WIDTH for line in env["plan"]["says"])
+    await carry(box, plan_store, env)
+    assert [(w.method, w.path) for w in writes(box)] == [("POST", f"{EVENT}/accept")]
 
 
 @pytest.mark.parametrize("case", CASES)
