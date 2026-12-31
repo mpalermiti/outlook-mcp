@@ -946,7 +946,7 @@ def test_n2_an_emoji_is_never_measured_narrower_than_a_terminal_may_draw_it(text
 def test_n2_a_cut_never_splits_an_emoji_sequence():
     family = "\U0001f468\u200d\U0001f469\u200d\U0001f467"
     for text in (family * 20, "x" + "1\ufe0f\u20e3" * 30, "✈\ufe0f" * 40, "a" + family * 9):
-        for width in range(14, says.SAYS_MAX_WIDTH + 1):
+        for width in range(6 + says.SLOT_MIN_WIDTH, says.SAYS_MAX_WIDTH + 1):
             line = says.slot_line("Add ", text, width=width)
             says.check_says([line])
             assert display_width(line) <= width

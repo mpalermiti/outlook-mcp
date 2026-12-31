@@ -55,6 +55,7 @@ from outlook_mcp.intents.says import SAYS_MAX_LINES, display_width, slot_line
 from outlook_mcp.intents.send import send
 from outlook_mcp.intents.store import MAX_ENTRIES
 from outlook_mcp.intents.undo import plan_undo
+from tests.approval_prompt_model import drawn_width
 from tests.intent_fakes import ME, FakeGraph, Mailbox, error, letter
 from tests.intent_send_fakes import (
     DELETED_ID,
@@ -810,6 +811,24 @@ def test_decomposed_hangul_in_a_subject_is_wider_than_its_line():
     line = slot_line("Subject: ", "한국어 회의 " * 8, width=drafts.WIDTH)
     assert display_width(line) <= drafts.WIDTH
     assert display_width(unicodedata.normalize("NFD", line)) > drafts.WIDTH
+
+
+EMOJI_PARTS = {
+    "text-style hearts": "❤\ufe0e" * 100,
+    "joined faces": "\u200d".join(["\U0001f600"] * 4) * 30,
+    "a family": "\U0001f468\u200d\U0001f469\u200d\U0001f467 Family dinner",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subject", EMOJI_PARTS.values(), ids=EMOJI_PARTS)
+async def test_a_subject_of_emoji_parts_is_sent_under_the_summary_compose_gave(fake, subject):
+    """Each line is counted as the prompt draws it (P-UI1, 2026-12-31), and the summary
+    compose hands out is the one send recomputes."""
+    fake.drafts.add(draft_row(subject=subject))
+    lines = await ready_lines(fake)
+    assert all(drawn_width(line) <= display_width(line) <= drafts.WIDTH for line in lines)
+    assert (await call(fake, lines))["outcome"] == "sent"
 
 
 # ── Between the read and the send (review of #309, B1) ────────────────────
