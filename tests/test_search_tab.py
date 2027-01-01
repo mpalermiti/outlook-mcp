@@ -21,7 +21,7 @@ import pytest
 from outlook_mcp.intents import budget, ids, transport
 from outlook_mcp.intents.ids import IdFamily
 from outlook_mcp.tools.mail_read import list_inbox, search_mail
-from tests.intent_fakes import FakeGraph, error, received
+from tests.intent_fakes import FakeGraph, error, letter, received
 from tests.test_intent_brief import run as brief
 from tests.test_intent_find import ids_of, mailbox
 from tests.test_intent_find import run as find
@@ -163,17 +163,45 @@ async def test_the_reads_stay_within_what_the_call_may_make(fake, monkeypatch):
     whole = await find(fake, box, **args)
     assert whole["graph_requests"] <= budget.CEILINGS["outlook_find"]
     assert "not_searched" not in whole["understood"] and len(_tab_reads(fake)) == 22
-    order = _tab_reads(fake)
     fake.routes.clear()
     fake.seen.clear()
     monkeypatch.setitem(budget.CEILINGS, "outlook_find", whole["graph_requests"] - 15)
     env = await find(fake, box, **args)
-    assert _tab_reads(fake) == order[:7]
+    # Every one names the search whole and is from someone written to, but for m2: newest first.
+    assert _tab_reads(fake) == ["m1", "b19", "b18", "b17", "b16", "b15", "b14"]
     assert env["graph_requests"] == whole["graph_requests"] - 15
     assert env["understood"]["not_searched"] == [
         "15 matching messages whose tab (Focused or Other) wasn't read"
     ]
     assert env["sections"][0]["total"] == 7 and env["sections"][0]["total_exact"] is False
+
+
+@pytest.mark.parametrize("confirmed, read", [("by no reply", 24), ("but not in a batch", 23)])
+async def test_a_read_by_id_is_one_request_where_ids_are_not_confirmed(fake, confirmed, read):
+    """A batched read whose reply doesn't confirm immutable ids is made again alone when
+    its ids are handed out. Neither the tab's nor the headers' are, so neither is: made
+    twice, they would pass what the call may make, and lose every match. Where only a
+    batch doesn't confirm them, the sent table's first page is read twice and the search's
+    ids are translated, which leaves room for one tab fewer: the answer says so."""
+    if confirmed == "by no reply":
+        fake.preference_applied = None
+    else:
+        fake.batch_preference_applied = False
+    box = mailbox()
+    box.sent = [letter(["sam.jones@example.com"], sent="2026-11-20T10:00:00Z")] * 250  # three pages
+    box.received = [
+        received(
+            f"b{n:02}", "sam.jones@example.com", "Budget", when=f"2026-11-{n + 1:02}T08:00:00Z"
+        )
+        for n in range(24)
+    ]
+    del box.received[-1]["internetMessageHeaders"]  # the newest: shown first
+    env = await find(fake, box, kind="message", words="budget", tab="focused")
+    assert env["sections"][0]["status"] == "ok" and env["outcome"] == "candidates"
+    assert env["sections"][0]["total"] == len(_tab_reads(fake)) == read
+    unread = ["1 matching message whose tab (Focused or Other) wasn't read"]
+    assert env["understood"].get("not_searched") == (None if read == 24 else unread)
+    assert env["graph_requests"] == budget.CEILINGS["outlook_find"]
 
 
 async def test_the_header_reads_keep_their_share(fake, monkeypatch):

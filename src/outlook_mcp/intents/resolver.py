@@ -680,8 +680,10 @@ async def _header_reads(
     wanted = missing[:HEADER_READS] if read_missing else []
     if not wanted:
         return reads
+    # ``ids=False``: no id from these replies is handed out, so one that doesn't confirm
+    # immutable ids isn't read again. Each is then one request, as ``_in_tab`` reckons.
     replies = await lookup.graph.batch(
-        [f"/me/messages/{quote(m, safe='')}?$select={HEADER_SELECT}" for m in wanted]
+        [f"/me/messages/{quote(m, safe='')}?$select={HEADER_SELECT}" for m in wanted], ids=False
     )
     for message_id, reply in zip(wanted, replies, strict=True):
         body = reply.get("body") if isinstance(reply.get("body"), dict) else {}
