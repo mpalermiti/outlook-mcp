@@ -72,10 +72,10 @@ SUMMARY_SELECT = (
 # ``search_mail``'s `$select`. Keep ``ccRecipients``, though no row shows it: it is what
 # makes ``classification`` right. With the summary's fields alone, a message `$search`
 # says "focused" of every message, those in Other too (and so did this tool, from 1.23.0
-# to 1.40.0). Graph seems to answer from its search index then: with any one of these as
-# well every row is right, in a folder and over all mail: toRecipients, ccRecipients,
-# bccRecipients, replyTo, internetMessageHeaders, body, uniqueBody. This is the smallest
-# (measured 2026-12-31).
+# to 1.40.0). Graph seems to answer from its search index then. Measured 2026-12-31: each of
+# toRecipients, ccRecipients, bccRecipients, replyTo, internetMessageHeaders, body and
+# uniqueBody, asked for as well, makes every row right in the Inbox; this list does over all
+# mail too (``test_live_intent_queries.py`` checks both).
 SEARCH_SELECT = SUMMARY_SELECT + ",ccRecipients"
 
 
