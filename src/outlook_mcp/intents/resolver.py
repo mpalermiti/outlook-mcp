@@ -730,6 +730,33 @@ async def _immutable(lookup: Lookup, rows: list[dict]) -> list[dict]:
     return translated
 
 
+async def _in_tab(lookup: Lookup, rows: list[dict], tab: str) -> tuple[list[dict], int]:
+    """The ``rows`` of a ``$search`` that are in the Inbox's ``tab``, and how many of them
+    weren't read.
+
+    A ``$search`` says "focused" of every message, those in Other too (measured
+    2026-12-31), so each row is read by id, in ``$batch``. That is one counted request a
+    row, so it comes after every other check and takes what the call has left, less the
+    header reads still to come: the best matches first. A row that couldn't be read is in
+    neither tab: it is left out, never guessed, and the caller says so."""
+    headers = sum(1 for r in rows if header_read(r) is None)
+    room = max(0, lookup.graph.budget.remaining - min(HEADER_READS, headers))
+    wanted = rows[:room]
+    replies = await lookup.graph.batch(
+        [f"/me/messages/{quote(r['id'], safe='')}?$select={TAB_SELECT}" for r in wanted],
+        ids=False,
+    )
+    kept, unread = [], len(rows) - len(wanted)
+    for row, reply in zip(wanted, replies, strict=True):
+        body = reply.get("body") if isinstance(reply.get("body"), dict) else {}
+        read = body.get(TAB_SELECT) if 200 <= (reply.get("status") or 0) < 300 else None
+        if read not in VALID_CLASSIFICATIONS:
+            unread += 1
+        elif read == tab:
+            kept.append(row)
+    return kept, unread
+
+
 # ── People (§2.6 Q1-Q8) ───────────────────────────────────────────────────
 
 
@@ -1224,6 +1251,7 @@ async def _mail(
     if isinstance(senders, _Found):
         return senders
 
+    select = SEARCH_MESSAGE_SELECT
     path = "/me/messages"
     if kind == "draft":
         path = "/me/mailFolders/drafts/messages"
@@ -1240,11 +1268,7 @@ async def _mail(
         has_attachments=True if kind == "file" else filters.has_file,
         focused=filters.tab,
     )
-    query = {
-        "$search": search_kql(selection),
-        "$select": SEARCH_MESSAGE_SELECT,
-        "$top": SEARCH_TOP,
-    }
+    query = {"$search": search_kql(selection), "$select": select, "$top": SEARCH_TOP}
     if kind == "draft":
         body = await lookup.graph.get(path, query)  # the owner's own: no sent table
     else:
@@ -1331,33 +1355,6 @@ async def _mail(
     reads = await _header_reads(lookup, _others(rows, table))
     ranked = [_mail_candidate(r, table, reads, words, filters.folder) for r in rows]
     return _Found(ranked=ranked, sources=sources, notes=notes, not_searched=not_searched)
-
-
-async def _in_tab(lookup: Lookup, rows: list[dict], tab: str) -> tuple[list[dict], int]:
-    """The ``rows`` of a ``$search`` that are in the Inbox's ``tab``, and how many of them
-    weren't read.
-
-    A ``$search`` says "focused" of every message, those in Other too (measured
-    2026-12-31), so each row is read by id, in ``$batch``. That is one counted request a
-    row, so it comes after every other check and takes what the call has left, less the
-    header reads still to come: the best matches first. A row that couldn't be read is in
-    neither tab: it is left out, never guessed, and the caller says so."""
-    headers = sum(1 for r in rows if header_read(r) is None)
-    room = max(0, lookup.graph.budget.remaining - min(HEADER_READS, headers))
-    wanted = rows[:room]
-    replies = await lookup.graph.batch(
-        [f"/me/messages/{quote(r['id'], safe='')}?$select={TAB_SELECT}" for r in wanted],
-        ids=False,
-    )
-    kept, unread = [], len(rows) - len(wanted)
-    for row, reply in zip(wanted, replies, strict=True):
-        body = reply.get("body") if isinstance(reply.get("body"), dict) else {}
-        read = body.get(TAB_SELECT) if 200 <= (reply.get("status") or 0) < 300 else None
-        if read not in VALID_CLASSIFICATIONS:
-            unread += 1
-        elif read == tab:
-            kept.append(row)
-    return kept, unread
 
 
 async def _sender_addresses(
