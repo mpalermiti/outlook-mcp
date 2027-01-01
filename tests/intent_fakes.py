@@ -211,8 +211,10 @@ REST = "rest-"
 
 
 def as_rest(row: dict) -> dict:
-    """``row`` as a `$search` returns it: its id in the regular family."""
-    return {**row, "id": REST + str(row.get("id"))}
+    """``row`` as a `$search` returns it: its id in the regular family, and its tab as
+    "focused" whatever it is (measured 2026-12-31; a listing and a read by id are right)."""
+    told = {"inferenceClassification": "focused"} if "inferenceClassification" in row else {}
+    return {**row, **told, "id": REST + str(row.get("id"))}
 
 
 # The Sent Items folder's id: a message there is one the owner really sent.

@@ -532,24 +532,33 @@ async def test_every_clause_at_once_is_taken_and_keeps_its_message(lookup):
         assert r.get("inferenceClassification") == selection.focused
 
 
-async def test_a_search_reply_carries_the_tab_for_the_local_check(lookup):
-    """`words` with `tab` keeps only search hits whose `inferenceClassification` is the
-    tab (selection.matches_locally): a reply without it would answer nothing_found."""
-    rows = (await _listed(lookup, MailSelection(folder="inbox"), 10)).get("value") or []
-    word = next((w for w in (_word_of(r.get("subject")) for r in rows) if w), None)
-    if word is None:
-        pytest.skip("no Inbox subject with a plain word")
+async def test_a_search_hits_tab_is_read_by_id(lookup):
+    """A `$search` says "focused" of every message, those in Other too (measured
+    2026-12-31), so `words` with `tab` reads each hit by id (`resolver._in_tab`). That
+    read must agree with a listing of the tab: the message the word came from, listed in
+    Other, is found there and not in Focused."""
+    other = MailSelection(folder="inbox", focused="other")
+    rows = (await _listed(lookup, other, 10)).get("value") or []
+    row = next((r for r in rows if _word_of(r.get("subject"))), None)
+    if row is None:
+        pytest.skip("no mail in Other with a plain word in its subject")
     body = await lookup.graph.get(
         "/me/mailFolders/inbox/messages",
         {
-            "$search": search_kql(MailSelection(words=word)),
-            "$select": resolver.MESSAGE_SELECT,
+            "$search": search_kql(MailSelection(words=_word_of(row["subject"]))),
+            "$select": resolver.SEARCH_MESSAGE_SELECT,
             "$top": resolver.SEARCH_TOP,
         },
     )
-    hits = body.get("value") or []
-    assert hits, f"a word from an Inbox subject found nothing: {word!r}"
-    assert all(r.get("inferenceClassification") in ("focused", "other") for r in hits)
+    hits = await resolver._immutable(lookup, body.get("value") or [])
+    listed = {r["id"] for r in rows}
+    hits = [r for r in hits if r["id"] in listed]
+    if not hits:
+        pytest.skip("the search found none of the messages listed in Other")
+    kept, unread = await resolver._in_tab(lookup, hits, "other")
+    assert unread == 0, "a search hit could not be read by id"
+    assert [r["id"] for r in kept] == [r["id"] for r in hits]
+    assert await resolver._in_tab(lookup, hits, "focused") == ([], 0)
 
 
 async def test_a_listings_dates_bound_it_both_ways(lookup):

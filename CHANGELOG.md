@@ -6,6 +6,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+- **`outlook_search_mail` no longer calls mail in Other "focused".** Microsoft Graph's search answers "focused" for every message, including the ones in Other; a listing, or a read of the message itself, gives the right answer (measured on a personal account). The tool passed that on as `classification` since 1.23.0. Its rows no longer have a `classification` key; everything else in them is as it was, and no request is added. **If your code reads `classification` from a search result, it will not find it:** the value was always "focused" and said nothing. `outlook_list_inbox` still reports it, and `classification="other"` lists what is in Other.
+- **`outlook_find` with words and a `tab` finds the right mail** (`intents` toolset). It trusted the same answer, so words with `tab="other"` found nothing, and words with `tab="focused"` also gave messages that are in Other. It now reads the tab of each message that fits everything else, one request each, within the 30 a call may make. A message whose tab couldn't be read is left out, and the answer says it is not complete. A listing by `tab`, without words, was right and hasn't changed.
+
 ## [1.40.0] — 2026-12-31
 
 ### Fixed

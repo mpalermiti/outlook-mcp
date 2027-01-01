@@ -12,6 +12,10 @@ roughly is checked again on what comes back (``matches_locally``):
 - the sender and attachments: applied locally too, so a search Graph evaluates
   loosely cannot return mail the selection excludes.
 
+The Inbox's tab (``focused``) is the one field neither can settle: KQL can't name it, and
+a ``$search`` says "focused" of every message (measured 2026-12-31). The caller reads it
+by id for the rows ``matches_locally`` keeps (``resolver._in_tab``).
+
 Without words it is a listing (``find``, 1.36.1): filter mode, one ``$filter``
 (``filter_query``), newest first and counted. ``tidy`` builds its own filter and
 scan listings.
@@ -156,7 +160,8 @@ def _field_parts(selection: MailSelection) -> list[str]:
 
 
 def matches_locally(row: dict, selection: MailSelection) -> bool:
-    """Whether a Graph message row meets the selection's exact fields."""
+    """Whether a row a ``$search`` returned meets the selection's exact fields, but for
+    ``focused``: what the row says of its tab is not so (see above)."""
     if selection.from_:
         address, _ = sender_of(row)
         if address is None or address not in {a.lower() for a in selection.from_}:
@@ -172,6 +177,4 @@ def matches_locally(row: dict, selection: MailSelection) -> bool:
     if selection.has_attachments is not None:
         if bool(row.get("hasAttachments")) is not selection.has_attachments:
             return False
-    if selection.focused is not None and row.get("inferenceClassification") != selection.focused:
-        return False  # KQL can't name the tab: a search checks it here (§4.2)
     return True

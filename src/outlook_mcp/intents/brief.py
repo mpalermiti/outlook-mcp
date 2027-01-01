@@ -123,8 +123,7 @@ TOPIC_CALENDARS = 5  # T2
 SUBJECT_WORDS = 6  # M3
 MESSAGE_SELECT = (
     "id,conversationId,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,"
-    "subject,bodyPreview,hasAttachments,isRead,flag,importance,parentFolderId,"
-    f"inferenceClassification,{MEETING_SELECT}"
+    f"subject,bodyPreview,hasAttachments,isRead,flag,importance,parentFolderId,{MEETING_SELECT}"
 )
 LETTER_SELECT = MESSAGE_SELECT + ",bccRecipients"
 CONTACT_SELECT = (

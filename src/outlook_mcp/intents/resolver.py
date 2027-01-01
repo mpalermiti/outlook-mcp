@@ -79,7 +79,12 @@ from outlook_mcp.intents.selection import (
 )
 from outlook_mcp.intents.transport import IntentGraph, build_url, counted
 from outlook_mcp.meeting_mail import MEETING_SELECT, meeting_of_row
-from outlook_mcp.tools.mail_read import RECEIVED_FLOOR, SUMMARY_SELECT
+from outlook_mcp.tools.mail_read import (
+    RECEIVED_FLOOR,
+    SEARCH_SELECT,
+    SUMMARY_SELECT,
+    VALID_CLASSIFICATIONS,
+)
 from outlook_mcp.tools.todo import fetch_all_task_lists
 from outlook_mcp.validation import (
     has_control_characters,
@@ -131,9 +136,14 @@ HEADER_READS = 5
 # is left out of message, thread and file results (``find(kind="draft")`` finds it).
 # `internetMessageHeaders` too: live (P-F5), lists and `$search` return it, so the sender
 # check reads it off the row instead of reading each message again.
-MESSAGE_SELECT = (
-    SUMMARY_SELECT + ",toRecipients,ccRecipients,parentFolderId,isDraft,internetMessageHeaders,"
-) + MEETING_SELECT
+_MORE_SELECT = (
+    ",toRecipients,ccRecipients,parentFolderId,isDraft,internetMessageHeaders," + MEETING_SELECT
+)
+MESSAGE_SELECT = SUMMARY_SELECT + _MORE_SELECT
+# A `$search` gets the tab wrong, so it isn't asked for it (`mail_read.SEARCH_SELECT`);
+# `_in_tab` reads it by id, with this.
+SEARCH_MESSAGE_SELECT = SEARCH_SELECT + _MORE_SELECT
+TAB_SELECT = "inferenceClassification"
 # A `$search` hands back regular ids whatever the request asked for (live round 1); this
 # turns them into the immutable ids every other reply carries, one request per search.
 TRANSLATE_PATH = "/me/translateExchangeIds"
@@ -1230,7 +1240,11 @@ async def _mail(
         has_attachments=True if kind == "file" else filters.has_file,
         focused=filters.tab,
     )
-    query = {"$search": search_kql(selection), "$select": select, "$top": SEARCH_TOP}
+    query = {
+        "$search": search_kql(selection),
+        "$select": SEARCH_MESSAGE_SELECT,
+        "$top": SEARCH_TOP,
+    }
     if kind == "draft":
         body = await lookup.graph.get(path, query)  # the owner's own: no sent table
     else:
@@ -1258,8 +1272,13 @@ async def _mail(
     rows = await _immutable(lookup, rows)
     sources = ["mail"]
 
-    # Provisional order, to choose whose headers are read.
+    # Provisional order, to choose whose tab and headers are read.
     rows.sort(key=lambda r: _mail_sort(r, words, table))
+    if filters.tab is not None:
+        rows, unread = await _in_tab(lookup, rows, filters.tab)
+        if unread:
+            one = "message" if unread == 1 else "messages"
+            not_searched.append(f"{unread} matching {one} whose tab (Focused or Other) wasn't read")
     if kind == "thread":
         threads: dict[str, list[dict]] = {}
         for row in rows:
@@ -1312,6 +1331,33 @@ async def _mail(
     reads = await _header_reads(lookup, _others(rows, table))
     ranked = [_mail_candidate(r, table, reads, words, filters.folder) for r in rows]
     return _Found(ranked=ranked, sources=sources, notes=notes, not_searched=not_searched)
+
+
+async def _in_tab(lookup: Lookup, rows: list[dict], tab: str) -> tuple[list[dict], int]:
+    """The ``rows`` of a ``$search`` that are in the Inbox's ``tab``, and how many of them
+    weren't read.
+
+    A ``$search`` says "focused" of every message, those in Other too (measured
+    2026-12-31), so each row is read by id, in ``$batch``. That is one counted request a
+    row, so it comes after every other check and takes what the call has left, less the
+    header reads still to come: the best matches first. A row that couldn't be read is in
+    neither tab: it is left out, never guessed, and the caller says so."""
+    headers = sum(1 for r in rows if header_read(r) is None)
+    room = max(0, lookup.graph.budget.remaining - min(HEADER_READS, headers))
+    wanted = rows[:room]
+    replies = await lookup.graph.batch(
+        [f"/me/messages/{quote(r['id'], safe='')}?$select={TAB_SELECT}" for r in wanted],
+        ids=False,
+    )
+    kept, unread = [], len(rows) - len(wanted)
+    for row, reply in zip(wanted, replies, strict=True):
+        body = reply.get("body") if isinstance(reply.get("body"), dict) else {}
+        read = body.get(TAB_SELECT) if 200 <= (reply.get("status") or 0) < 300 else None
+        if read not in VALID_CLASSIFICATIONS:
+            unread += 1
+        elif read == tab:
+            kept.append(row)
+    return kept, unread
 
 
 async def _sender_addresses(

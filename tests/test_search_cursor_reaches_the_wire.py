@@ -40,7 +40,7 @@ from msgraph_core import GraphClientFactory
 
 from outlook_mcp.pagination import decode_cursor_payload, encode_cursor_payload
 from outlook_mcp.tools import mail_read
-from outlook_mcp.tools.mail_read import SUMMARY_SELECT, search_mail
+from outlook_mcp.tools.mail_read import SEARCH_SELECT, search_mail
 
 ME = "https://graph.microsoft.com/v1.0/me"
 # Graph sends the token percent-encoded; it must come back out exactly as sent.
@@ -112,7 +112,7 @@ async def test_the_cursor_sends_graphs_skiptoken():
     assert str(url).startswith(f"{ME}/messages?"), url
     assert _query(url) == {
         "$search": ['"budget"'],
-        "$select": [SUMMARY_SELECT],
+        "$select": [SEARCH_SELECT],
         "$top": ["25"],
         "$skiptoken": [TOKEN],
     }, (

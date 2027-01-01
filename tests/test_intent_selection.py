@@ -206,8 +206,10 @@ def test_the_echo_of_a_listing_is_filter_mode():
     assert echo["query"] == f"{FLOOR} and isDraft eq false and inferenceClassification eq 'focused'"
 
 
-def test_the_local_check_applies_the_tab():
-    selection = MailSelection(words="x", focused="other")
-    assert matches_locally({**_row(), "inferenceClassification": "other"}, selection)
-    assert not matches_locally({**_row(), "inferenceClassification": "focused"}, selection)
-    assert not matches_locally(_row(), selection)  # not said: not shown as Other
+def test_the_local_check_never_goes_by_the_tab_on_a_row():
+    """A `$search` says "focused" of every message: the tab is read by id for the rows
+    this keeps (`test_search_tab.py`)."""
+    for tab in ("focused", "other"):
+        selection = MailSelection(words="x", focused=tab)
+        for says in ("focused", "other"):
+            assert matches_locally({**_row(), "inferenceClassification": says}, selection)

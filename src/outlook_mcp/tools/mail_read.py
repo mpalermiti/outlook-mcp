@@ -64,10 +64,16 @@ def _concise_summary(summary: dict) -> dict:
 # every message no matter what Focused Inbox had decided. A $select narrower
 # than its formatter is a silent lie — the caller cannot tell "not classified"
 # from "we forgot to ask".
-SUMMARY_SELECT = (
+#
+# A ``$search`` is the exception, and asks for everything but the tab. Graph answers it
+# with ``inferenceClassification: "focused"`` for every message, those in Other too; a
+# listing and a read by id say what is so (measured 2026-12-31). A search row therefore
+# has no ``classification`` key, rather than a wrong one or an empty one.
+SEARCH_SELECT = (
     "id,subject,from,receivedDateTime,isRead,importance,"
-    "bodyPreview,hasAttachments,categories,flag,conversationId,inferenceClassification"
+    "bodyPreview,hasAttachments,categories,flag,conversationId"
 )
+SUMMARY_SELECT = SEARCH_SELECT + ",inferenceClassification"
 
 
 # The read tools' `$select` for `include_sender_auth` (#130). Graph returns
@@ -85,10 +91,11 @@ _SENDER_AUTH_SELECT = (
 )
 
 
-def _format_message_summary(msg: Any) -> dict:
+def _format_message_summary(msg: Any, *, from_search: bool = False) -> dict:
     """Convert Graph SDK message to summary dict.
 
-    Module-level helper — also imported by thread tools (Tier 2).
+    Module-level helper — also imported by thread tools (Tier 2). ``from_search`` leaves
+    out ``classification``, which a ``$search`` gets wrong; see ``SEARCH_SELECT``.
     """
     from_addr = ""
     from_name = ""
@@ -115,7 +122,7 @@ def _format_message_summary(msg: Any) -> dict:
     if ic:
         classification = ic.value if hasattr(ic, "value") else str(ic)
 
-    return {
+    summary = {
         "id": msg.id,
         "subject": sanitize_output(msg.subject or "(no subject)"),
         "from_email": from_addr,
@@ -128,8 +135,10 @@ def _format_message_summary(msg: Any) -> dict:
         "categories": list(msg.categories or []),
         "flag": flag_status,
         "conversation_id": msg.conversation_id or "",
-        "classification": classification,
     }
+    if not from_search:
+        summary["classification"] = classification
+    return summary
 
 
 VALID_CLASSIFICATIONS = {"focused", "other"}
@@ -861,6 +870,9 @@ async def search_mail(
     concise: when True, drop ``preview`` and ``categories`` from each message
     (smaller payload for triage scans). Default False preserves the existing shape.
 
+    No message carries ``classification``: a search can't tell Focused from Other
+    (``SEARCH_SELECT``). ``list_inbox`` can, and filters by it.
+
     Graph pages a ``$search`` only with ``$skiptoken``, which ``get_page``
     sends. A cursor continues the search it came from: the folder is stored in
     it, so a later page neither re-resolves the name nor drifts to another
@@ -882,7 +894,7 @@ async def search_mail(
         raise ValueError("Invalid pagination cursor")
     query_params = apply_pagination({}, count, cursor)
     query_params["$search"] = safe_query
-    query_params["$select"] = SUMMARY_SELECT
+    query_params["$select"] = SEARCH_SELECT
 
     if "folder" in payload:
         # Caller-held state that goes into a URL path: validate, never trust.
@@ -917,7 +929,7 @@ async def search_mail(
             query_params,
         )
 
-    messages = [_format_message_summary(m) for m in (response.value or [])]
+    messages = [_format_message_summary(m, from_search=True) for m in (response.value or [])]
     # A `$search` answers with regular ids even in a process that asked for immutable
     # ones (live round 1): there, they are translated to the process's family (D2).
     # A process that doesn't load `intents` sends nothing more.
