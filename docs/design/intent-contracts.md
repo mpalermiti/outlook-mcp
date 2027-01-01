@@ -2096,13 +2096,13 @@ Every page uses the same conventions:
 | --- | --- |
 | person | 22 (2.6) |
 | message or thread with `sender` | 6 + 1 search + 1 id translation + up to 5 header reads for rows without headers = 13 |
-| message with words and a `tab` | as above, + 1 for each row whose tab is read (at most 25) = 30, the ceiling: the tab reads take only what is left |
 | file with `sender` | 6 + 1 + 1 + 10 attachment lists + up to 5 header reads = 23 |
 | event | 1 + 15 |
 | task | 1 + 8 |
 | draft | 1 search + 1 id translation = 2 |
 | rule | 1 |
 | folder | ≤ 2 |
+| message with words and a `tab` | the message row's, + 1 for each row whose tab is read (at most 25) = 30, the ceiling: the tab reads take only what is left |
 
 Maximum **30**, the ceiling, for a message search with a `tab` (on the fake: 28 with 25 hits, 30 when the sent table takes three pages too); **23** for every other kind. As built since step 7a step 0, a mail search and the sent table (Q1) go out in one `$batch` (1.8). As built since live round 1, every `$search` whose ids are handed out (Q2, and the message, thread, file and draft searches) is followed by one `POST /me/translateExchangeIds`: live, a `$search` returns regular ids while lists return immutable ones (P-SR1). The light path is then at most 6.
 
