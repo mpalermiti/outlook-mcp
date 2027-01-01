@@ -217,8 +217,8 @@ def as_rest(row: dict) -> dict:
 
 # With none of these in its `$select`, a message `$search` says
 # `inferenceClassification: "focused"` of every message, those in Other too. With one of
-# them, or no `$select`, every row is right (measured 2026-12-31, in the Inbox and over
-# all mail).
+# them, or no `$select`, every row is right (measured 2026-12-31, each in the Inbox;
+# over all mail the headers, and the two lists the tools send).
 MAKES_THE_TAB_RIGHT = frozenset(
     {
         "toRecipients",
