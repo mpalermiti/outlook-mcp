@@ -69,6 +69,15 @@ SUMMARY_SELECT = (
     "bodyPreview,hasAttachments,categories,flag,conversationId,inferenceClassification"
 )
 
+# ``search_mail``'s `$select`. Keep ``ccRecipients``, though no row shows it: it is what
+# makes ``classification`` right. With the summary's fields alone, a message `$search`
+# says "focused" of every message, those in Other too (and so did this tool, from 1.23.0
+# to 1.40.0). Graph seems to answer from its search index then: with any one of these as
+# well every row is right, in a folder and over all mail: toRecipients, ccRecipients,
+# bccRecipients, replyTo, internetMessageHeaders, body, uniqueBody. This is the smallest
+# (measured 2026-12-31).
+SEARCH_SELECT = SUMMARY_SELECT + ",ccRecipients"
+
 
 # The read tools' `$select` for `include_sender_auth` (#130). Graph returns
 # `internetMessageHeaders` only when `$select` names it, and once `$select` names
@@ -882,7 +891,7 @@ async def search_mail(
         raise ValueError("Invalid pagination cursor")
     query_params = apply_pagination({}, count, cursor)
     query_params["$search"] = safe_query
-    query_params["$select"] = SUMMARY_SELECT
+    query_params["$select"] = SEARCH_SELECT
 
     if "folder" in payload:
         # Caller-held state that goes into a URL path: validate, never trust.

@@ -130,7 +130,9 @@ HEADER_READS = 5
 # `isDraft` beyond the contract's list: a draft is not a message anyone sent, so it
 # is left out of message, thread and file results (``find(kind="draft")`` finds it).
 # `internetMessageHeaders` too: live (P-F5), lists and `$search` return it, so the sender
-# check reads it off the row instead of reading each message again.
+# check reads it off the row instead of reading each message again. These and the
+# recipients are also what makes a `$search` right about Focused and Other, which `tab`
+# goes by (`mail_read.SEARCH_SELECT`): one of them has to stay.
 MESSAGE_SELECT = (
     SUMMARY_SELECT + ",toRecipients,ccRecipients,parentFolderId,isDraft,internetMessageHeaders,"
 ) + MEETING_SELECT

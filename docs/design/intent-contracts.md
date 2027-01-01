@@ -2133,7 +2133,7 @@ Maximum **23**, under a ceiling of 30. As built since step 7a step 0, a mail sea
   - When the next one shares that second, it is a second later: the next page repeats those rather than skip one. That is progress only while the page reaches a newer second (`resolver.continuation`).
   - A page wholly inside one second with more of it to follow (more messages in a second than the page holds) cannot be continued: Graph gives whole seconds and no finer tie-break. A second later would list the same page forever (review S1). So `before` is that second, which goes on to older mail. `understood.crowded_second` names it, and the line says "Partial: more messages share the second … than this answer lists, so some of them are not listed (raise limit, up to 25, or narrow by sender, has_file or tab)". A `before` never lists the same page again.
   - When the size cap trims a listing, the same rule runs from the newest message left out. Trimmed to nothing, no `before` is named.
-- **`tab`** (`focused` or `other`, kind message): the Inbox's Focused or Other mail, §4.1's `focused`. With no folder it is the Inbox; another folder is refused. A listing sends it as the `inferenceClassification` clause. With words it is checked on what the search returned, like the sender and the dates: KQL can't name it.
+- **`tab`** (`focused` or `other`, kind message): the Inbox's Focused or Other mail, §4.1's `focused`. With no folder it is the Inbox; another folder is refused. A listing sends it as the `inferenceClassification` clause. With words it is checked on what the search returned, like the sender and the dates: KQL can't name it. That holds because `resolver.MESSAGE_SELECT` asks for the recipients and the headers: with only the fields of a mail summary in its `$select`, a `$search` says "focused" of every message, those in Other too, and with one of `toRecipients`, `ccRecipients`, `bccRecipients`, `replyTo`, `internetMessageHeaders`, `body` or `uniqueBody` every row is right (measured 2026-12-31, GET only, in the Inbox and over all mail). `tests/test_search_classification.py` holds every search that asks for the tab to that.
 - **The coverage line:**
   - Read clause: "Listed mail in that folder, newest first." Also "mail in every folder", "the Inbox's Other mail" or "every Inbox rule".
   - A search by words over all mail says "mail in every folder but Junk Email and Deleted Items (pass either as folder)": Graph's `$search` on `/me/messages` skips both (P-SC1, probe p51, 2026-12-14, personal account). A listing and a Message-ID lookup use `$filter` and `$orderby`, which read both (probe p52, same day), so they still say "every folder".
@@ -2153,7 +2153,7 @@ Maximum **23**, under a ceiling of 30. As built since step 7a step 0, a mail sea
   - the listing's `$filter` with `$count` and `$orderby` desc, in the Inbox and over all mail;
   - both date bounds, each tab, and the `from` and `hasAttachments` clauses;
   - Junk (H029's call), and every clause in one filter;
-  - a `$search` reply carrying `inferenceClassification`, which a search with `tab` checks;
+  - a `$search` giving mail in Other the tab a listing gives it, with the `$select`s of `outlook_search_mail` and of find, which reports it and goes by it;
   - find end to end through the batch: the batched `$count`, and a next page that skips nothing (a listing of six holds nothing the two pages of three left out).
 
 ### 12.2 `outlook_catch_up`

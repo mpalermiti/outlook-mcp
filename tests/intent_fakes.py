@@ -215,6 +215,36 @@ def as_rest(row: dict) -> dict:
     return {**row, "id": REST + str(row.get("id"))}
 
 
+# With none of these in its `$select`, a message `$search` says
+# `inferenceClassification: "focused"` of every message, those in Other too. With one of
+# them, or no `$select`, every row is right (measured 2026-12-31, in the Inbox and over
+# all mail).
+MAKES_THE_TAB_RIGHT = frozenset(
+    {
+        "toRecipients",
+        "ccRecipients",
+        "bccRecipients",
+        "replyTo",
+        "internetMessageHeaders",
+        "body",
+        "uniqueBody",
+    }
+)
+
+
+def tells_the_tab(select: str | None) -> bool:
+    """Whether a message `$search` with this `$select` is right about Focused and Other."""
+    return not select or not MAKES_THE_TAB_RIGHT.isdisjoint(select.split(","))
+
+
+def as_hit(row: dict, seen: Seen) -> dict:
+    """A message as the `$search` ``seen`` returns it."""
+    hit = as_rest(row)
+    if "inferenceClassification" in hit and not tells_the_tab(seen.params.get("$select")):
+        hit["inferenceClassification"] = "focused"
+    return hit
+
+
 # The Sent Items folder's id: a message there is one the owner really sent.
 SENT_FOLDER = "sent-id"
 
@@ -503,7 +533,7 @@ class Mailbox:
         if seen.search:
             # Live round 1: a Sent Items `$search` hands back regular ids too.
             hits = [r for r in self.sent if kql_matches(seen.search, r)]
-            return page([as_rest(r) for r in hits[: int(seen.params.get("$top") or 25)]])
+            return page([as_hit(r, seen) for r in hits[: int(seen.params.get("$top") or 25)]])
         rows = filtered(self.sent, seen.filter)
         newest = ordered(rows, seen, "sentDateTime")
         return _paged(newest, seen, "/me/mailFolders/sentitems/messages", 100)
@@ -522,7 +552,7 @@ class Mailbox:
             hits.sort(key=lambda r: r.get("receivedDateTime") or "", reverse=True)
             top = int(seen.params.get("$top") or 10)
             return page(
-                [as_rest(_select(r, seen, self.headers_on_lists)) for r in hits[:top]],
+                [as_hit(_select(r, seen, self.headers_on_lists), seen) for r in hits[:top]],
                 self._more(seen, len(hits) > top),
             )
         wanted = seen.filter or ""
@@ -571,7 +601,7 @@ class Mailbox:
         hits = [r for r in rows if not seen.search or kql_matches(seen.search, self._named(r))]
         chosen = hits[: int(seen.params.get("$top") or 10)]
         shown = [_select(r, seen, self.headers_on_lists) for r in chosen]
-        return page([as_rest(r) for r in shown] if seen.search else shown)
+        return page([as_hit(r, seen) for r in shown] if seen.search else shown)
 
     def _more(self, seen: Seen, more: bool) -> str | None:
         return f"{GRAPH}{seen.path}?$skiptoken=next" if more else None
