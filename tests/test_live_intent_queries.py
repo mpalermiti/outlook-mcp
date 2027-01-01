@@ -532,29 +532,50 @@ async def test_every_clause_at_once_is_taken_and_keeps_its_message(lookup):
         assert r.get("inferenceClassification") == selection.focused
 
 
+async def _search_hits_in_other(lookup, select: str) -> list[dict]:
+    """What a `$search` of the Inbox gives for messages a listing has in Other, or skip."""
+    other = MailSelection(folder="inbox", focused="other")
+    rows = (await _listed(lookup, other, 10)).get("value") or []
+    word = next((w for w in (_word_of(r.get("subject")) for r in rows) if w), None)
+    if word is None:
+        pytest.skip("no mail in Other with a plain word in its subject")
+    body = await lookup.graph.get(
+        "/me/mailFolders/inbox/messages",
+        {
+            "$search": search_kql(MailSelection(words=word)),
+            "$select": select,
+            "$top": resolver.SEARCH_TOP,
+        },
+    )
+    listed = {r["id"] for r in rows}
+    hits = await resolver._immutable(lookup, body.get("value") or [])
+    hits = [r for r in hits if r["id"] in listed]
+    if not hits:
+        pytest.skip("the search found none of the messages listed in Other")
+    return hits
+
+
+async def test_a_search_still_says_focused_of_mail_in_other(lookup):
+    """Why `words` with `tab` reads each hit by id: a `$search` says "focused" of every
+    message, those a listing has in Other too (measured 2026-12-31). A failure here is
+    good news, not a fault of ours."""
+    hits = await _search_hits_in_other(
+        lookup, f"{resolver.SEARCH_MESSAGE_SELECT},{resolver.TAB_SELECT}"
+    )
+    said = {r.get(resolver.TAB_SELECT) for r in hits}
+    assert said == {"focused"}, (
+        f"a $search now says {said} of mail in Other. If that is only 'other', Graph gives the "
+        "right tab on a search and the workaround can go: the reads by id (resolver._in_tab), "
+        "and search rows without `classification` in outlook_search_mail"
+    )
+
+
 async def test_a_search_hits_tab_is_read_by_id(lookup):
     """A `$search` says "focused" of every message, those in Other too (measured
     2026-12-31), so `words` with `tab` reads each hit by id (`resolver._in_tab`). That
     read must agree with a listing of the tab: the message the word came from, listed in
     Other, is found there and not in Focused."""
-    other = MailSelection(folder="inbox", focused="other")
-    rows = (await _listed(lookup, other, 10)).get("value") or []
-    row = next((r for r in rows if _word_of(r.get("subject"))), None)
-    if row is None:
-        pytest.skip("no mail in Other with a plain word in its subject")
-    body = await lookup.graph.get(
-        "/me/mailFolders/inbox/messages",
-        {
-            "$search": search_kql(MailSelection(words=_word_of(row["subject"]))),
-            "$select": resolver.SEARCH_MESSAGE_SELECT,
-            "$top": resolver.SEARCH_TOP,
-        },
-    )
-    hits = await resolver._immutable(lookup, body.get("value") or [])
-    listed = {r["id"] for r in rows}
-    hits = [r for r in hits if r["id"] in listed]
-    if not hits:
-        pytest.skip("the search found none of the messages listed in Other")
+    hits = await _search_hits_in_other(lookup, resolver.SEARCH_MESSAGE_SELECT)
     kept, unread = await resolver._in_tab(lookup, hits, "other")
     assert unread == 0, "a search hit could not be read by id"
     assert [r["id"] for r in kept] == [r["id"] for r in hits]

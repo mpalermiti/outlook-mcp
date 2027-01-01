@@ -17,7 +17,7 @@ With no words it lists instead (1.36.1, contracts §12.1 "As built"): mail by fi
 newest first, counted and at most ``LIST_MAX``, or every Inbox rule. That is an
 answer, ``answered``, not candidates to choose from; the coverage line names the
 ``before`` that lists the rest. ``tab`` narrows mail to the Inbox's Focused or
-Other mail, in a listing by filter and in a search on what came back.
+Other mail: in a listing by filter, in a search by reading each match by id.
 """
 
 from __future__ import annotations

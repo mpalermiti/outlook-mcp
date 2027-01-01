@@ -857,13 +857,13 @@ async def test_the_other_tab_lists_only_the_inboxs_other_mail(fake):
     assert "o0" not in ids_of(focused) and "m1" in ids_of(focused)
 
 
-async def test_tab_narrows_a_search_on_what_came_back(fake):
+async def test_tab_narrows_a_search_on_what_each_message_says(fake):
     box = mailbox()
     box.received[1]["inferenceClassification"] = "other"  # m2, "Budget offer"
     env = await run(fake, box, kind="message", words="budget", tab="other")
     assert ids_of(env) == ["m2"]
     (search,) = [s for s in fake.operations if s.search]
-    assert search.path == "/me/mailFolders/inbox/messages"  # KQL has no tab: checked here
+    assert search.path == "/me/mailFolders/inbox/messages"  # KQL has no tab: read by id
     fake.routes.clear()
     env = await run(fake, box, kind="message", words="budget", tab="focused")
     assert ids_of(env) == ["m1"]

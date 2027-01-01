@@ -2096,6 +2096,7 @@ Every page uses the same conventions:
 | --- | --- |
 | person | 22 (2.6) |
 | message or thread with `sender` | 6 + 1 search + 1 id translation + up to 5 header reads for rows without headers = 13 |
+| message with words and a `tab` | as above, + 1 for each row whose tab is read (at most 25) = 30, the ceiling: the tab reads take only what is left |
 | file with `sender` | 6 + 1 + 1 + 10 attachment lists + up to 5 header reads = 23 |
 | event | 1 + 15 |
 | task | 1 + 8 |
@@ -2103,7 +2104,7 @@ Every page uses the same conventions:
 | rule | 1 |
 | folder | ≤ 2 |
 
-Maximum **23**, under a ceiling of 30. As built since step 7a step 0, a mail search and the sent table (Q1) go out in one `$batch` (1.8). As built since live round 1, every `$search` whose ids are handed out (Q2, and the message, thread, file and draft searches) is followed by one `POST /me/translateExchangeIds`: live, a `$search` returns regular ids while lists return immutable ones (P-SR1). The light path is then at most 6.
+Maximum **30**, the ceiling, for a message search with a `tab` (on the fake: 28 with 25 hits, 30 when the sent table takes three pages too); **23** for every other kind. As built since step 7a step 0, a mail search and the sent table (Q1) go out in one `$batch` (1.8). As built since live round 1, every `$search` whose ids are handed out (Q2, and the message, thread, file and draft searches) is followed by one `POST /me/translateExchangeIds`: live, a `$search` returns regular ids while lists return immutable ones (P-SR1). The light path is then at most 6.
 
 **Docstring** (at most 450 characters): what each kind finds; that words are names or search words, never roles; that a single match is acted on only when it's an exact id or address or someone you've written to, and otherwise candidates come back.
 
@@ -2133,7 +2134,7 @@ Maximum **23**, under a ceiling of 30. As built since step 7a step 0, a mail sea
   - When the next one shares that second, it is a second later: the next page repeats those rather than skip one. That is progress only while the page reaches a newer second (`resolver.continuation`).
   - A page wholly inside one second with more of it to follow (more messages in a second than the page holds) cannot be continued: Graph gives whole seconds and no finer tie-break. A second later would list the same page forever (review S1). So `before` is that second, which goes on to older mail. `understood.crowded_second` names it, and the line says "Partial: more messages share the second … than this answer lists, so some of them are not listed (raise limit, up to 25, or narrow by sender, has_file or tab)". A `before` never lists the same page again.
   - When the size cap trims a listing, the same rule runs from the newest message left out. Trimmed to nothing, no `before` is named.
-- **`tab`** (`focused` or `other`, kind message): the Inbox's Focused or Other mail, §4.1's `focused`. With no folder it is the Inbox; another folder is refused. A listing sends it as the `inferenceClassification` clause. KQL can't name it, and a `$search` reply is wrong about it: measured on 2026-12-31 on the test account (read only), `inferenceClassification` is "focused" on every search hit, those in Other too, in a folder search and in one over all mail (6 of 6 each), while a listing and a read by id say "other". So with words, `resolver._in_tab` reads the field by id, in `$batch`, for the rows left after every other check, best match first: one counted request a row, as many as the call has left after the header reads still to come. A row that couldn't be read is in neither tab: it is left out, and `understood.not_searched` and the outcome say that the answer is not whole. No `$search` in the intent tools or in `outlook_search_mail` asks for the field any more, and search rows there have no `classification`. Until then, words with `tab="other"` found nothing and `tab="focused"` also gave mail in Other. The delta replies `outlook_catch_up` reads carry the field too; they have not been measured against a read by id.
+- **`tab`** (`focused` or `other`, kind message): the Inbox's Focused or Other mail, §4.1's `focused`. With no folder it is the Inbox; another folder is refused. A listing sends it as the `inferenceClassification` clause. KQL can't name it, and a `$search` reply is wrong about it: measured on 2026-12-31 on the test account (read only), `inferenceClassification` is "focused" on every search hit, those in Other too, in a folder search and in one over all mail (6 of 6 each), while a listing and a read by id say "other". So with words, `resolver._in_tab` reads the field by id, in `$batch`, for the rows left after every other check, best match first: one counted request a row, as many as the call has left after the header reads still to come. A row that couldn't be read is in neither tab: it is left out, and `understood.not_searched` and the outcome say that the answer is not whole. No `$search` in the intent tools or in `outlook_search_mail` asks for the field any more, and search rows there have no `classification`. Until then, words with `tab="other"` found nothing and `tab="focused"` also gave mail in Other. The delta replies `outlook_catch_up` reads are right: measured the same day (GET only), the rows that are in Other say "other".
 - **The coverage line:**
   - Read clause: "Listed mail in that folder, newest first." Also "mail in every folder", "the Inbox's Other mail" or "every Inbox rule".
   - A search by words over all mail says "mail in every folder but Junk Email and Deleted Items (pass either as folder)": Graph's `$search` on `/me/messages` skips both (P-SC1, probe p51, 2026-12-14, personal account). A listing and a Message-ID lookup use `$filter` and `$orderby`, which read both (probe p52, same day), so they still say "every folder".
@@ -2154,6 +2155,7 @@ Maximum **23**, under a ceiling of 30. As built since step 7a step 0, a mail sea
   - both date bounds, each tab, and the `from` and `hasAttachments` clauses;
   - Junk (H029's call), and every clause in one filter;
   - the tab of a search hit read by id, which a search with `tab` goes by, against a listing of Other;
+  - that a `$search` still says "focused" of mail a listing has in Other: when this one fails, Graph may have fixed it, and the reads by id can go;
   - find end to end through the batch: the batched `$count`, and a next page that skips nothing (a listing of six holds nothing the two pages of three left out).
 
 ### 12.2 `outlook_catch_up`
