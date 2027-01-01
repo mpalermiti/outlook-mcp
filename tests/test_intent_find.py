@@ -863,7 +863,7 @@ async def test_tab_narrows_a_search_on_what_came_back(fake):
     env = await run(fake, box, kind="message", words="budget", tab="other")
     assert ids_of(env) == ["m2"]
     (search,) = [s for s in fake.operations if s.search]
-    assert search.path == "/me/mailFolders/inbox/messages"  # KQL has no tab: checked here
+    assert search.path == "/me/mailFolders/inbox/messages"  # KQL has no tab: checked on the rows
     fake.routes.clear()
     env = await run(fake, box, kind="message", words="budget", tab="focused")
     assert ids_of(env) == ["m1"]

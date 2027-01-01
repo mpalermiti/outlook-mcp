@@ -246,6 +246,12 @@ _UNENROLLED = {
         "demand dropping two fields the refusal needs. The refusal tests in "
         "`test_calendar_write.py` pin all four selected fields instead."
     ),
+    "mail_read.SEARCH_SELECT": (
+        "`SUMMARY_SELECT`, which carries the row, and `ccRecipients`, which no formatter "
+        "reads: a `$search` needs it to answer `inferenceClassification` rightly, so the "
+        "second direction would demand dropping it. `test_search_classification.py` pins "
+        "it and what the rows then say."
+    ),
     "mail_read._SENDER_AUTH_SELECT": (
         "sent only with `include_sender_auth`, by both read paths, so it feeds two "
         "formatters and must name every field each reads, `internetMessageHeaders` "

@@ -6,6 +6,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+- **`outlook_search_mail` says "other" for mail in Other.** Since 1.23.0 it gave every message it found `classification: "focused"`, also the ones in Other. Microsoft Graph's search answers that way when it is asked only for the fields a result shows. The tool now asks for one more field (the Cc recipients, which it doesn't return), and then Graph gives the right answer. Results look the same as before, and a search makes no extra request. `outlook_list_inbox` and `outlook_find` were right all along.
+
 ## [1.40.0] — 2026-12-31
 
 ### Fixed

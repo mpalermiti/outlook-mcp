@@ -30,6 +30,7 @@ from outlook_mcp.intents.find import find_items
 from outlook_mcp.intents.people import parse_time, recipients, sender_of
 from outlook_mcp.intents.resolver import open_lookup
 from outlook_mcp.intents.selection import MailSelection, search_kql
+from outlook_mcp.tools import mail_read
 from outlook_mcp.tools.todo import fetch_all_task_lists
 
 pytestmark = [pytest.mark.live, pytest.mark.asyncio]
@@ -532,24 +533,40 @@ async def test_every_clause_at_once_is_taken_and_keeps_its_message(lookup):
         assert r.get("inferenceClassification") == selection.focused
 
 
-async def test_a_search_reply_carries_the_tab_for_the_local_check(lookup):
-    """`words` with `tab` keeps only search hits whose `inferenceClassification` is the
-    tab (selection.matches_locally): a reply without it would answer nothing_found."""
-    rows = (await _listed(lookup, MailSelection(folder="inbox"), 10)).get("value") or []
-    word = next((w for w in (_word_of(r.get("subject")) for r in rows) if w), None)
-    if word is None:
-        pytest.skip("no Inbox subject with a plain word")
-    body = await lookup.graph.get(
-        "/me/mailFolders/inbox/messages",
-        {
+@pytest.mark.parametrize("path", ["/me/mailFolders/inbox/messages", "/me/messages"])
+@pytest.mark.parametrize(
+    "select",
+    [mail_read.SEARCH_SELECT, resolver.MESSAGE_SELECT],
+    ids=["outlook_search_mail", "outlook_find"],
+)
+async def test_a_search_gives_mail_in_other_the_tab_a_listing_gives_it(lookup, select, path):
+    """`outlook_search_mail` reports a hit's `inferenceClassification`, and `outlook_find`
+    with `words` and `tab` keeps hits by it (selection.matches_locally). Graph says
+    "focused" of every hit when the `$select` names only the fields of a mail summary
+    (measured 2026-12-31), so each tool's own `$select` is held to a listing of Other."""
+    other = MailSelection(folder="inbox", focused="other")
+    rows = (await _listed(lookup, other, 10)).get("value") or []
+    words = list(dict.fromkeys(w for w in (_word_of(r.get("subject")) for r in rows) if w))
+    if not words:
+        pytest.skip("no mail in Other with a plain word in its subject")
+    listed = {r["id"] for r in rows}
+    for word in words[:4]:
+        query = {
             "$search": search_kql(MailSelection(words=word)),
-            "$select": resolver.MESSAGE_SELECT,
+            "$select": select,
             "$top": resolver.SEARCH_TOP,
-        },
+        }
+        body = await lookup.graph.get(path, query)
+        hits = await resolver._immutable(lookup, body.get("value") or [])
+        said = [r.get("inferenceClassification") for r in hits if r["id"] in listed]
+        if said:
+            break
+    else:
+        pytest.skip("the searches found none of the messages listed in Other")
+    assert set(said) == {"other"}, (
+        f"a $search says {said} of mail a listing has in Other: this `$select` no longer gets "
+        "the tab from Graph as it is (mail_read.SEARCH_SELECT says what made it right)"
     )
-    hits = body.get("value") or []
-    assert hits, f"a word from an Inbox subject found nothing: {word!r}"
-    assert all(r.get("inferenceClassification") in ("focused", "other") for r in hits)
 
 
 async def test_a_listings_dates_bound_it_both_ways(lookup):
