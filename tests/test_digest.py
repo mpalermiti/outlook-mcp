@@ -769,8 +769,8 @@ async def test_the_first_call_window_reaches_the_mail_request():
         result = await changes_since(_mock_graph_client(), fallback_window_hours=6)
 
     assert seen == [
-        "https://graph.microsoft.com/v1.0/me/mailFolders/INBOX_ID/messages/delta?$top=50"
-        f"&$filter=receivedDateTime%20ge%20{result['window']['from']}"
+        "https://graph.microsoft.com/v1.0/me/mailFolders/INBOX_ID/messages/delta"
+        f"?$filter=receivedDateTime%20ge%20{result['window']['from']}"
     ]
 
 

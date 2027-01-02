@@ -295,10 +295,13 @@ async def test_received_since_asks_graph_for_that_window_only():
         await list_inbox_delta(_mock_graph_client(), page_size=50, received_since=since)
 
     url = fake_client.get.call_args.args[0]
+    headers = fake_client.get.await_args.kwargs["headers"]
     assert url == (
         "https://graph.microsoft.com/v1.0/me/mailFolders/INBOX_ID/messages/delta"
-        "?$top=50&$filter=receivedDateTime%20ge%202026-05-21T06:00:00Z"
+        "?$filter=receivedDateTime%20ge%202026-05-21T06:00:00Z"
     )
+    assert "$top" not in url
+    assert headers["Prefer"] == "odata.maxpagesize=50"
 
 
 @pytest.mark.asyncio
@@ -330,3 +333,35 @@ class TestCompression:
 
         headers = fake_client.get.await_args.kwargs["headers"]
         assert headers["Accept-Encoding"] == "gzip"
+
+
+class TestPageSizing:
+    @pytest.mark.asyncio
+    async def test_initial_delta_uses_maxpagesize_header_without_top(self):
+        """$top caps total items returned by Graph on /messages/delta; Prefer sizes pages."""
+        body = {"value": [_raw_message(id="m1")], "@odata.deltaLink": f"{DELTA}?$deltatoken=abc"}
+        patch_client, fake_client = _async_client_with([_http_response(body)])
+        with _patch_resolve(), patch_client:
+            await list_inbox_delta(_mock_graph_client(), folder="inbox", page_size=25)
+
+        url = fake_client.get.call_args.args[0]
+        headers = fake_client.get.await_args.kwargs["headers"]
+        assert url == "https://graph.microsoft.com/v1.0/me/mailFolders/INBOX_ID/messages/delta"
+        assert "$top" not in url
+        assert headers["Prefer"] == "odata.maxpagesize=25"
+
+    @pytest.mark.asyncio
+    async def test_maxpagesize_combines_with_immutable_id_preference(self, monkeypatch):
+        """With intent tools loaded, Prefer carries both odata.maxpagesize and IdType."""
+        from outlook_mcp.intents import ids
+
+        monkeypatch.setattr(ids, "IMMUTABLE_IDS", True)
+        body = {"value": [], "@odata.deltaLink": f"{DELTA}?$deltatoken=abc"}
+        patch_client, fake_client = _async_client_with([_http_response(body)])
+        with _patch_resolve(), patch_client:
+            await list_inbox_delta(_mock_graph_client(), folder="inbox", page_size=40)
+
+        headers = fake_client.get.await_args.kwargs["headers"]
+        parts = [p.strip() for p in headers["Prefer"].split(",")]
+        assert "odata.maxpagesize=40" in parts
+        assert 'IdType="ImmutableId"' in parts
