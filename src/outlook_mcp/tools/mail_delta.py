@@ -86,7 +86,10 @@ async def list_inbox_delta(
         folder: Folder display name, well-known name, or Graph ID.
             Defaults to ``"inbox"``. Ignored when ``delta_token`` is set;
             the token already encodes the folder.
-        page_size: Items per Graph page (1-100). Mapped to ``$top``.
+        page_size: Items per Graph page (1-100). Mapped to
+            ``Prefer: odata.maxpagesize=N`` (``$top`` on ``/messages/delta``
+            caps the total result set and returns a final ``deltaLink``
+            instead of paginating).
         delta_token: Opaque cursor from a previous call. ``None`` on the
             first call.
         received_since: First call only: request messages received at or after
@@ -126,14 +129,13 @@ async def list_inbox_delta(
             GRAPH_BASE,
             f"me/mailFolders/{quote(folder_id, safe='')}/messages/delta",
         )
-        initial_url = f"{initial_url}?$top={page_size}"
         if received_since is not None:
             # `receivedDateTime ge|gt` is the only $filter message delta takes.
             # Graph encodes it into the nextLink and deltaLink, so the rest of
             # this round and every later one stay inside it. Percent-encoded:
             # `require_graph_url` refuses a URL with a space in it.
             bound = received_since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            initial_url += "&$filter=" + quote(f"receivedDateTime ge {bound}", safe=":")
+            initial_url += "?$filter=" + quote(f"receivedDateTime ge {bound}", safe=":")
 
     raw_items, next_token, has_more = await fetch_delta_pages(
         credential,
@@ -141,6 +143,7 @@ async def list_inbox_delta(
         delta_token=delta_token,
         page_size=page_size,
         resource="mail",
+        headers={"Prefer": f"odata.maxpagesize={page_size}"},
     )
 
     messages = [format_delta_item(item, _format_message_delta) for item in raw_items]
